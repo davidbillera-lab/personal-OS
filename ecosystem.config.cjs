@@ -36,7 +36,7 @@ module.exports = {
       // `npm run executor:net:status`. Fallback if Docker is down: 'claude' — but
       // that path is UNSANDBOXED (runs on the host) and is not the supported
       // production configuration.
-      DISPATCHER_EXECUTOR: 'docker',  
+      DISPATCHER_EXECUTOR: 'docker',
       // OFF (C6-P4, verified 2026-08-05): headless `claude -p` completes inside the
       // container without --dangerously-skip-permissions, so the workspace
       // .claude/settings.json deny-list (git push / gh / curl / rm) is genuinely
