@@ -36,6 +36,8 @@ vi.mock('@/lib/supabase', () => ({
         update: (p: Record<string, any>) => { op.op = 'update'; op.payload = p; return b },
         eq: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
         is: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
+        not: (c: string, _o: string, v: unknown) => { op.filters.push([c, v]); return b },
+        or: (v: string) => { op.filters.push(['or', v]); return b },
         maybeSingle: run,
         then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),
       }
@@ -69,6 +71,9 @@ beforeEach(() => {
     cloud_start_claimed_at: null, cloud_session_id: null,
   }
   for (const k of Object.keys(READY_ENV)) vi.stubEnv(k, '')
+  // The terminal tail pings Telegram; make sure a test can never send a real message.
+  vi.stubEnv('TELEGRAM_BOT_TOKEN', '')
+  vi.stubEnv('TELEGRAM_CHAT_ID', '')
 })
 afterEach(() => vi.unstubAllEnvs())
 

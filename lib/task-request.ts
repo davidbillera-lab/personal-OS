@@ -30,6 +30,7 @@ export type LinkedRequest = {
   plan: string | null
   plan_by: string | null
   updated_at: string
+  cloud_start_claimed_at?: string | null
 }
 
 export const FINISHED_STATUSES = ['completed', 'failed', 'cancelled']

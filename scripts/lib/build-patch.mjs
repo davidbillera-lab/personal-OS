@@ -12,7 +12,8 @@ import { spawnSync } from 'child_process'
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'fs'
 import { join, resolve } from 'path'
 import { tmpdir } from 'os'
-import { cloneAllowlist, isCredentialPath } from './clone-target.mjs'
+import { cloneAllowlist } from './clone-target.mjs'
+import { alwaysRefused } from './path-refusal.mjs'
 import {
   readWorkspaceHead, openTrusted, hardGit, isSha, provisionRecordPath, qcRecordPath, SAFE_DIFF, BUDGET,
 } from './trusted-git.mjs'
@@ -20,6 +21,7 @@ import {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const VERDICTS = new Set(['SHIP', 'FIX-FIRST']) // allowlist: anything else is refused
 
+export { alwaysRefused }
 export const githubCloneUrl = (slug) => `https://github.com/${slug}.git`
 
 // ---- argument validation (pure) ----
@@ -49,22 +51,6 @@ export function globToRegExp(glob) {
     else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&')
   }
   return new RegExp(`^${re}$`)
-}
-
-const REFUSED_DIRS = new Set(['.claude', '.github'])
-const REFUSED_NAMES = new Set([
-  'vercel.json', '.gitleaks.toml', 'package.json', 'claude.md', 'agents.md',
-  'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb', 'deno.lock',
-])
-
-/** Refused whatever --allow says. Returns the reason, or null. Any depth, case-insensitive. */
-export function alwaysRefused(path) {
-  const p = path.replace(/\\/g, '/')
-  if (isCredentialPath(p)) return 'credential path'
-  const segs = p.toLowerCase().split('/')
-  if (segs.slice(0, -1).some((s) => REFUSED_DIRS.has(s))) return 'protected directory'
-  if (REFUSED_NAMES.has(segs[segs.length - 1])) return 'protected file'
-  return null
 }
 
 /**

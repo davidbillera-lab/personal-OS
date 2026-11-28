@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabaseClient } from '@/lib/supabase'
+import { reconcileOnCron } from '@/lib/cloud-build'
 import {
   buildStuckJobsDigest,
   suppressAlreadySent,
@@ -9,6 +10,8 @@ import {
 } from '@/lib/alerts/stuck-jobs'
 
 export const runtime = 'nodejs'
+// Cloud-build reconcile runs after the alert work and has its own 280 s deadline measured from handler start.
+export const maxDuration = 300
 
 // Twice-daily Mission Control "jobs needing you" sweep → Telegram. Invoked by
 // Vercel Cron (Authorization: Bearer <CRON_SECRET>). Serverless backstop to the
@@ -21,12 +24,26 @@ export const runtime = 'nodejs'
 const STALE_PLANNED_MS = 2 * 60 * 60 * 1000
 
 export async function GET(req: NextRequest) {
+  const startedAt = Date.now()
   // 1. Fail-closed cron auth. No secret configured -> refuse everything.
   const cronSecret = process.env.CRON_SECRET
   if (!cronSecret) return NextResponse.json({ error: 'CRON_SECRET not configured' }, { status: 401 })
   if (req.headers.get('authorization') !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
   }
+
+  // The alert work comes first so a cloud-build backlog can never starve it. Reconcile never throws, its findings
+  // go out as their own message, and the response is exactly what the alert work returned.
+  const response = await sendAlerts()
+  try {
+    await reconcileOnCron(startedAt)
+  } catch (err) {
+    console.error('stuck-jobs: cloud reconcile failed', err instanceof Error ? err.message : 'error')
+  }
+  return response
+}
+
+async function sendAlerts(): Promise<NextResponse> {
 
   // 2. Runtime config — log only the missing name, never a value.
   const botToken = process.env.TELEGRAM_BOT_TOKEN

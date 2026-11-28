@@ -94,6 +94,9 @@ function fakeSupabase(handler: (op: Op) => Reply) {
       update: (p: Record<string, unknown>) => { op.op = 'update'; op.payload = p; return b },
       eq: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
       is: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
+      not: (c: string, _o: string, v: unknown) => { op.filters.push([c, v]); return b },
+      or: (v: string) => { op.filters.push(['or', v]); return b },
+      upsert: (p: Record<string, unknown>) => { op.op = 'insert'; op.payload = p; return b },
       maybeSingle: run,
       then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),
     }
@@ -145,14 +148,19 @@ describe('startCloudBuild', () => {
   it.each([400, 401, 403, 404, 422])('a %i from create blocks the row and writes no ledger row', async status => {
     const db = fakeSupabase(okHandler())
     const create = vi.fn(async () => { throw Object.assign(new Error('nope k-github'), { status }) })
-    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: READY })
+    const telegram = vi.fn(async () => true)
+    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: READY, finish: { telegram } })
     expect(res).toMatchObject({ ok: false, kind: 'blocked' })
     expect((res as { error: string }).error).not.toContain('k-github')
-    const update = db.ops.find(o => o.op === 'update')!
-    expect(update.payload).toMatchObject({ status: 'blocked' })
-    expect(update.payload!.cloud_finish_requested_at).toBeTruthy()
-    expect(String(update.payload!.result_summary)).toContain('Cloud build did not start')
-    expect(db.ops.some(o => o.table === 'cloud_sessions')).toBe(false)
+    // Goes through the terminal tail: marker, lease claim, saved outcome, ping, final status.
+    const updates = db.ops.filter(o => o.op === 'update')
+    expect(updates[0].payload!.cloud_finish_requested_at).toBeTruthy()
+    expect(updates[1].payload).toHaveProperty('cloud_finish_lease_id')
+    expect(updates.some(o => (o.payload as any).cloud_outcome?.status === 'blocked')).toBe(true)
+    expect(telegram).toHaveBeenCalledTimes(1)
+    const final = updates.find(o => (o.payload as any).status === 'blocked')!
+    expect(String(final.payload!.result_summary)).toContain('Cloud build did not start')
+    expect(db.ops.some(o => o.table === 'cloud_sessions' && o.op !== 'select')).toBe(false)
   })
 
   it.each([
@@ -179,7 +187,7 @@ describe('startCloudBuild', () => {
   it('blocks without calling Anthropic when the repo is not on the allowlist', async () => {
     const db = fakeSupabase(okHandler())
     const create = vi.fn()
-    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: { ...READY, CLOUD_BUILD_REPOS: 'other/repo' } })
+    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: { ...READY, CLOUD_BUILD_REPOS: 'other/repo' }, finish: { telegram: async () => true } })
     expect(res).toMatchObject({ ok: false, kind: 'blocked' })
     expect(create).not.toHaveBeenCalled()
   })
@@ -203,7 +211,7 @@ describe('startCloudBuild', () => {
 describe('blockStartFailure', () => {
   it('only touches an in_progress row that has no session', async () => {
     const db = fakeSupabase(() => ({}))
-    await blockStartFailure(db.client, ID, 'x')
+    await blockStartFailure(db.client, ID, 'x', { telegram: async () => true })
     expect(db.ops[0].filters).toEqual(expect.arrayContaining([['id', ID], ['status', 'in_progress'], ['cloud_session_id', null]]))
   })
 })

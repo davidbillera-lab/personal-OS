@@ -16,6 +16,7 @@ import {
   archiveProject,
   sendTaskToAgent,
   approvePlan,
+  retryCloudFinish,
   type RepoEntry,
 } from '@/app/(app)/projects/[id]/actions'
 import {
@@ -831,6 +832,27 @@ function PlanApproval({ request, projectId }: { request: LinkedRequest; projectI
   )
 }
 
+// Bare on purpose; piece 3 builds the real cloud card.
+function RetryFinish({ request, projectId }: { request: LinkedRequest; projectId: string }) {
+  const [isPending, startTransition] = useTransition()
+  const [message, setMessage] = useState<string | null>(null)
+  function handleRetry() {
+    setMessage(null)
+    startTransition(async () => {
+      const res = await retryCloudFinish({ id: request.id, projectId })
+      setMessage(res.ok ? `Finish ran: ${res.detail ?? res.state}` : res.error)
+    })
+  }
+  return (
+    <div className="flex items-center gap-2">
+      <button onClick={handleRetry} disabled={isPending} className="rounded bg-white/10 px-2 py-0.5 text-[11px] text-gray-200 hover:bg-white/20 disabled:opacity-40">
+        {isPending ? 'Retrying…' : 'Retry finish'}
+      </button>
+      {message && <span role="status" className="text-[11px] text-gray-400">{message}</span>}
+    </div>
+  )
+}
+
 function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; projectId: string }) {
   const prUrl = request.status === 'completed' ? firstPrUrl(request.artifact_refs) : null
   const planReady = request.status === 'submitted' && request.phase === 'planned' && !!request.plan
@@ -856,6 +878,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
         </a>
       )}
       {planReady && <PlanApproval request={request} projectId={projectId} />}
+      {request.status === 'in_progress' && !!request.cloud_start_claimed_at && <RetryFinish request={request} projectId={projectId} />}
     </div>
   )
 }

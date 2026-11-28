@@ -16,7 +16,7 @@ import {
 import { buildTaskRequest, isTaskRoute, routeWorker } from '@/lib/task-request'
 import { runCodexQCCore, rerunCodexQCCore, type QcResult } from '@/lib/codex-qc'
 import { fetchGitHubPrDiff, parsePrUrl } from '@/lib/github'
-import { cloudBuildReadyNow, repoAllowedNow, startCloudBuild } from '@/lib/cloud-build'
+import { defaultFinishDeps, finishCloudBuild, makeDeadline, repoAllowedNow, setFinishMarker, startCloudBuild, cloudBuildReadyNow } from '@/lib/cloud-build'
 import { revalidatePath } from 'next/cache'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
@@ -307,6 +307,45 @@ export async function approvePlan(input: {
     if (input.projectId) revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
     return startError ? { ok: false, error: startError } : { ok: true }
+  } catch (err) {
+    console.error(`[owner] ${tool} failed:`, err)
+    return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }
+  }
+}
+
+export type RetryFinishResult = { ok: true; state: string; detail?: string } | { ok: false; error: string }
+
+// Retry finish (spec § Where it runs, on demand): sets the finish marker if missing, then runs finishCloudBuild for this
+// one request with its own 280 s deadline (the page sets maxDuration 300). Runs regardless of CLOUD_BUILD_ENABLED.
+export async function retryCloudFinish(input: { id: string; projectId?: string }): Promise<RetryFinishResult> {
+  const tool = 'owner_cloud_retry_finish'
+  const startedAt = Date.now()
+  let id: string
+  try {
+    id = validateRequestId(input?.id)
+  } catch (err) {
+    return { ok: false, error: (err as Error).message }
+  }
+  try {
+    const supabase = createAdminSupabaseClient()
+    const refuse = async (error: string): Promise<RetryFinishResult> => {
+      await recordOwnerAudit(supabase, { tool, ok: false, error, request_id: id, detail: { cloud: true } })
+      return { ok: false, error }
+    }
+    if (!(await isOwner())) return refuse(NOT_AUTHORIZED.error)
+    const { data: row, error } = await supabase.from('mc_requests').select('id,status,cloud_start_claimed_at').eq('id', id).maybeSingle()
+    if (error) return refuse(`Lookup failed: ${error.message}`)
+    if (!row) return refuse('Request not found')
+    if (row.status !== 'in_progress' || !row.cloud_start_claimed_at) return refuse('Only a cloud build that is still in progress can be retried')
+
+    const deps = defaultFinishDeps({ supabase })
+    await setFinishMarker(supabase, id, deps.now())
+    const res = await finishCloudBuild(id, { deadline: makeDeadline(startedAt), deps })
+    const detail = res.state === 'finished' ? res.status : res.state === 'deferred' ? res.why : undefined
+    await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { cloud: true, state: res.state, result: detail ?? null } })
+    if (input.projectId) revalidatePath(`/projects/${input.projectId}`)
+    revalidatePath('/queue')
+    return { ok: true, state: res.state, detail }
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }
