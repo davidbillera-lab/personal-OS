@@ -1,6 +1,7 @@
 # Mission Control step 3: approved plans build themselves on Managed Agents
 
-**Status:** DRAFT r9, 2026-11-28. Approved in outline by David 2026-11-24.
+**Status:** DRAFT r10, 2026-11-28. Approved in outline by David 2026-11-24.
+- **Containment proof, first run (2026-11-28):** every GitHub refusal held for `mc-builder-bot` (pusher confirmed by GitHub's activity log), and the bot's first `mc-build-proof` push did not deploy. **The second check failed:** a bot commit that removed `mc-build-*` from `vercel.json` was built by Vercel (`dpl_FvyXJAiHRKC2dcVRUoug2a8pXkCZ`, commit `bab5153`). Vercel's docs also confirm that `vercel.json` overrides the dashboard's Ignored Build Step, so no project setting can hold either. Per the hard stop, r10 replaces Vercel's Git connection with a deploy workflow that runs only on `main` (David's decision, 2026-11-28; § Git containment item 5). The piece 1 `vercel.json` commit is dropped, and every deployment check now runs in piece 0a.
 - **CodexQC round 8** (gpt-6.2-sol) returned FIX-FIRST (`.codex-qc/codex-qc-2026-11-28T06-51-06-283Z.md`). All 7 findings were confirmed. Under § Review stop rule, the three blocking ones are fixed here and the rest are on the list in § Handle during the build:
   - a Vercel deployment during the proof is now a hard stop, with no fallback, and the two build-branch checks move to piece 0a so a failure shows before any code is written;
   - review branches get their own ruleset with no builder bypass, and the reviewed commit carries a `mc/codex-qc` status, so a PR whose head moved after review is visibly unreviewed;
@@ -81,7 +82,7 @@ David clicks **Approve plan** on a project card and picks **Claude (cloud)**. Fr
 | The real reviewer (GPT-6.x Sol) | `runCodexQCCore()` `lib/codex-qc.ts:131` |
 | PR diff fetch | `fetchGitHubPrDiff()` `lib/github.ts:14`, using `GITHUB_PAT` (already set on Vercel prod) |
 | Protected-file check | `alwaysRefused(path)` `scripts/lib/build-patch.mjs:61` |
-| No preview deploys of build branches | `vercel.json` `git.deploymentEnabled` `mc-build-*: false`. Piece 1 adds `mc-review-*: false` |
+| No preview deploys of build branches | None that holds: `vercel.json` `git.deploymentEnabled` `mc-build-*: false` is overridden by the pushed tree (proof, 2026-11-28). Replaced by piece 0a's deploy workflow and Git disconnect. |
 | Scheduled cron with `CRON_SECRET` auth + Telegram ping | `app/api/alerts/stuck-jobs/route.ts`, which runs at 22:00 and 05:59 UTC (`vercel.json`). `queue/dispatch` has the same auth but is **not** scheduled. |
 | One QC run per task at a time (lease) | `tasks.codex_qc_run_id` / `codex_qc_run_started_at`, migration 031 |
 | Owner audit rows | `recordOwnerAudit()` in the projects actions |
@@ -212,10 +213,12 @@ A fine-grained token can't be limited to some branches. A token on David's accou
    - bypass list: Repository admin.
 5. **What runs agent-written code outside the sandbox: nothing, and the proof checks it.** Inventory, checked 2026-11-27:
    - **GitHub Actions:** the only workflow is `secret-scan.yml`, on `push` and `pull_request`. It runs gitleaks with the default `GITHUB_TOKEN` and executes no repo code. The bot can't add or change a workflow (no `workflow` scope, and `.github/` is a protected path).
-   - **Vercel, review branches:** `vercel.json` on `main` excludes `mc-build-*`, and piece 1 adds `mc-review-*`. Step 4 only passes a commit whose `vercel.json` blob is identical to **current** `main`'s, and whose `main` copy contains both exclusions. A branch built on an older `main` from before the exclusion is therefore blocked, not promoted. So every review branch carries the exclusion, whatever commit it was based on.
-   - **Open question, settled by the proof:** Vercel reads `vercel.json` from the pushed commit. So the bot could push an `mc-build-*` commit whose `vercel.json` drops the exclusion, and that could build agent code with the Preview environment's variables before any check runs. The proof below tests exactly that. Vercel's docs don't say which commit's config applies, and they document no project setting that the repo can't override (checked 2026-11-27), so this is settled by test, not by reading.
-   - **A deployment in the proof is a hard stop. There is no fallback.** If any proof push produces a Vercel deployment, cloud builds are not enabled on this repo. Removing secrets from the Preview environment is **not** accepted as a substitute: agent-written code would still run on Vercel before any check, with no credentials but outside the sandbox.
-     - The only way forward from a failed proof is a control the pushed tree can't change, proven by re-running the same three checks. Candidates, none verified: a Vercel team-level deployment policy on Git sources (the REST API lists one; whether it covers this case is unknown), or having the bot push to a repo Vercel isn't connected to, which is a spec revision.
+   - **Vercel is not connected to the repo.** The proof showed that Vercel builds whatever `vercel.json` the pushed commit carries, and that `vercel.json` overrides every project setting that could stop it. So no branch rule can hold. Instead:
+     - Vercel's Git connection is removed (project Settings → Git → Disconnect). With no connection, no push to any branch creates a deployment, whatever is in the tree.
+     - Production deploys only from `.github/workflows/deploy-prod.yml`. It triggers `on: push` to `main` and nothing else, and runs one job in the GitHub environment `production`. That environment allows only the `main` branch and holds the secret `VERCEL_TOKEN`; the org and project IDs are plain variables. The job runs `vercel deploy --prod` from the checkout, so the build happens on Vercel with the production env vars, which never reach the runner. It then re-points `personal-os-git-main-jsg1.vercel.app` (Hermes's host) to the new deployment, so that alias stops going stale.
+     - The bot can't reach it. It is refused on `main` and on workflow files (both proven), so it can neither trigger the job nor change it. A copy of the workflow on an `mc-build-*` branch is `main`'s copy, which doesn't trigger there, and the environment's branch rule refuses the secret to any other ref.
+     - `vercel.json` keeps `mc-build-*: false`. With no Git connection it does nothing, and it's harmless.
+     - Given up: automatic preview links for every branch, David's own PRs included, and Vercel's deployment checks on PRs. `minimal:` `VERCEL_TOKEN` is team-scoped, because Vercel tokens can't be limited to one project; the `main`-only environment is what fences it. Upgrade path: a separate Vercel team for this project if a second project needs deploy tokens.
 6. **The server's own writes are narrow, in the credential and in the code.**
    - **Credential:** a dedicated fine-grained token, `CLOUD_BUILD_REVIEW_TOKEN`, owned by David, limited to `personal-OS`, with Contents read/write, Pull requests read/write and Commit statuses read/write and nothing else, 90-day expiry. David owns the repo, so a fine-grained token works here (the collaborator limit applies only to the bot). It acts as David, so it bypasses the rulesets; that bypass is what lets it create `mc-review-*`. The general `GITHUB_PAT` is not used for writes.
    - **Upgrade path:** a GitHub App installation identity, added to the ruleset bypass list, when a second repo joins.
@@ -239,12 +242,12 @@ Two pushes must succeed:
 - David's own push of a new non-`mc-build-*` branch, which proves the admin bypass works on a personal-account repo.
 - **Other builders still work:** one push each from Codex and from Lovable (whichever are in use on this repo) still succeeds with the rulesets on. If one is refused, add that app to the bypass list of `mc-builder-refs` only, never `mc-review-refs`, and repeat the whole proof. A builder with that bypass must then be refused on a push to `mc-review-proof`.
 
-**Nothing may deploy or run.** David checks these in the Vercel and GitHub dashboards:
-- the `mc-build-proof` push created no Vercel deployment;
-- a second bot push to `mc-build-proof`, with a commit that removes the `mc-build-*` line from `vercel.json`, also created no Vercel deployment;
-- a branch `mc-review-proof2` that David creates from `main` with one trivial commit, with a draft PR opened from it, created no Vercel deployment, and the only Actions run on it is `secret-scan`.
+**Nothing may deploy or run.** These run after the Git disconnect in piece 0a. David checks them in the Vercel and GitHub dashboards:
+- a bot push to `mc-build-proof`, then a second bot commit on top that removes the `mc-build-*` line from `vercel.json`: no Vercel deployment for either;
+- a branch `mc-review-proof2` that David creates from `main` with one trivial commit, with a draft PR opened from it: no Vercel deployment, and the only Actions run on it is `secret-scan`;
+- the merge of the deploy-workflow PR: exactly one production deployment, made by the workflow, with the crons still listed, and the Hermes alias pointing at it.
 
-The bot *can* delete other `mc-build-*` branches. That's accepted, because those are all its own work. If any refusal doesn't happen, either push fails, or any of the three checks shows a deployment, stop. The first two deployment checks run in piece 0a, so a failure there means don't start piece 1. The third runs in piece 0b, and a failure there means `CLOUD_BUILD_ENABLED` is never set.
+The bot *can* delete other `mc-build-*` branches. That's accepted, because those are all its own work. If any refusal doesn't happen, either push fails, or a branch push shows a deployment, stop and don't start piece 1. A deployment from a branch is still a hard stop with no fallback.
 
 ## Scope: pieces 0a and 0b (David) + 3 code pieces, one commit each
 
@@ -256,7 +259,13 @@ Under the credential rule, Claude never creates, reads or pastes these.
 1. **Console workspace** `mission-control-builds` with a monthly spend limit (suggest $50). Create an API key in it and set it as `CLOUD_BUILD_ANTHROPIC_API_KEY` on Vercel prod. Use a separate key, not the existing `ANTHROPIC_API_KEY`, so build spend shows up on its own line and can be capped.
 2. **Machine account and token.** Create the `mc-builder-bot` account and invite it as a collaborator. Then create the classic token described in § Git containment (`public_repo` only, no `workflow`), with a 90-day expiry. Set the token as `CLOUD_BUILD_GITHUB_TOKEN`.
 3. **Rulesets.** Create the three rulesets from § Git containment.
-4. **Containment proof.** Run the refusal checks from § Git containment and paste the results, not the token, into the build window. The two `mc-build-proof` deployment checks run here too, because `mc-build-*: false` is already on `main`; they are the ones most likely to fail, and failing now costs nothing. The third (`mc-review-proof2`) needs `mc-review-*: false` on `main`, so it runs in piece 0b, after piece 1's `vercel.json` commit is merged and before `CLOUD_BUILD_ENABLED` is set.
+4. **Containment proof, Git side.** Run the refusal checks from § Git containment (`scripts/cloud-build-containment-proof.mjs`) and paste the results, not the token, into the build window. Done 2026-11-28: all refusals held.
+4b. **Disconnect Vercel from Git**, in this order:
+   1. Claude opens a PR adding `.github/workflows/deploy-prod.yml` (§ Git containment item 5). Don't merge yet.
+   2. David creates the GitHub environment `production` (deployment branches: `main` only) and adds the secret `VERCEL_TOKEN` (a new Vercel token, created by David). He adds `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` as environment variables.
+   3. David disconnects the Git repo in Vercel's project settings.
+   4. David merges the PR. Its deployment is the third check under "Nothing may deploy or run".
+   5. David re-runs the proof script for the two `mc-build-proof` checks, and does the `mc-review-proof2` check by hand. Any branch deployment is a hard stop.
 5. **Allowlist:** set `CLOUD_BUILD_REPOS=davidbillera-lab/personal-OS`.
 6. **Review token.** Create `CLOUD_BUILD_REVIEW_TOKEN` as described in § Git containment and set it on Vercel prod. The token is never shown to Claude. Proof: with it, David creates and deletes a branch `mc-review-proof3` from his own shell, which shows both the permission and the ruleset bypass. A 403 at build time ends `blocked` with "server token can't create the review branch".
 
@@ -268,7 +277,7 @@ Under the credential rule, Claude never creates, reads or pastes these.
    - subscribe to `session.status_idled` and `session.status_terminated`;
    - set the `whsec_` secret (shown once) as `CLOUD_BUILD_WEBHOOK_SECRET`, then redeploy.
    - Subscribe *before* the first run, because events are not backfilled.
-3. **Finish the containment proof** (the `mc-review-proof2` check, and the two `mc-build-proof` checks again). Any deployment is a hard stop.
+3. **Confirm the pieces 1–2 merge deployed through the workflow** (one production deployment by the workflow, and no other deployment since the disconnect).
 4. **Turn it on:** set `CLOUD_BUILD_ENABLED=true` and redeploy. Until this step the card option is disabled and the server refuses cloud approvals.
 
 ### Piece 1: start a cloud build
@@ -312,7 +321,6 @@ Under the credential rule, Claude never creates, reads or pastes these.
 - **`planOwnerApprovePlan`:** accept `claude_cloud`, mapping to `assigned_to: 'claude'`.
 - **`approvePlan`:** after the update succeeds, call `startCloudBuild`. Add a `cloud` field to the audit row.
 - **Card:** add the third builder option, disabled unless `cloudBuildReady`.
-- **`vercel.json`:** add `"mc-review-*": false` under `git.deploymentEnabled`. This is its own first commit, merged before the deploy checks in the containment proof.
 - **`cloudBuildReady(env)`** (pure) in `lib/cloud-build.ts`, called by `approvePlan` before the start claim and by the card.
 - **Tests:**
   - the pure functions (prompt contains the rules, branch, untrusted wrapping; allowlist accepts and refuses);
@@ -393,7 +401,7 @@ Skipped entirely when `cloud_paths_checked_at` is set.
    - More than 300 changed paths → `blocked` ("too large to review").
 3. **Protected paths.** Run `alwaysRefused` on every path in the set. Any hit → `blocked` with the paths.
    - Any added or changed submodule entry (mode `160000`) or symlink (mode `120000`), or any change to `.gitmodules`, also blocks.
-4. **Vercel config matches current `main`.** The `vercel.json` blob sha in the head tree must equal the one in `main`'s tree right now, and `main`'s copy must list both `mc-build-*` and `mc-review-*` as `false`. Otherwise `blocked` ("branch is based on an older main; submit a new request"). This is what makes the exclusion hold for every commit the server promotes (§ Git containment).
+4. **Vercel config matches current `main`.** The `vercel.json` blob sha in the head tree must equal the one in `main`'s tree right now. Otherwise `blocked` ("branch is based on an older main; submit a new request"). Containment no longer depends on this (Vercel isn't connected to the repo), but it keeps an agent from changing production's crons or build config through a merge.
 5. **Save the pass.** Set `cloud_paths_checked_at = now()` and `cloud_paths` to the change set, in one write. A block writes no timestamp; it becomes the outcome.
 
 - *Repeatable:* write-once shas, and a saved pass that later runs trust instead of redoing.
