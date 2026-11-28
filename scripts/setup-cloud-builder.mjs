@@ -27,8 +27,7 @@ const agent =
   (await findByName(client.beta.agents.list(), AGENT_NAME)) ??
   (await client.beta.agents.create({
     name: AGENT_NAME,
-    // minimal: SDK 0.95.1's model config type has no `effort`; the API accepts it (SDK 1.x types it), so it
-    // rides along untyped. Tier 2 per the operator routing rules.
+    // Tier 2 per the operator routing rules.
     model: { id: 'claude-sonnet-5-5', effort: 'medium' },
     // Nobody is watching to answer prompts, so always_ask would stall every run. Power is bounded by the
     // sandbox, the network allowlist and GitHub's rulesets instead. Web tools off. No MCP servers, no multiagent.

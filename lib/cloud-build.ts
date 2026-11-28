@@ -107,14 +107,6 @@ export type CloudStartResult =
   | { ok: true; sessionId: string }
   | { ok: false; kind: 'blocked' | 'unclear'; error: string }
 
-// minimal: SDK 0.95.1's SessionCreateParams has no `budget` or `initial_events` (they exist in the API and in
-// SDK 1.x). The SDK spreads the body through untouched, so we send them via this widened type.
-// Upgrade path: bump @anthropic-ai/sdk and drop this type.
-type CreateBody = SessionCreateParams & {
-  budget: { type: 'limit'; max_list_cost: { amount: string; currency: 'USD' } }
-  initial_events: Array<{ type: 'user.message'; content: Array<{ type: 'text'; text: string }> }>
-}
-
 function errStatus(err: unknown): number | null {
   const s = (err as { status?: unknown } | null)?.status
   return typeof s === 'number' ? s : null
@@ -173,7 +165,7 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
 
     const client = deps.client ?? (new Anthropic({ apiKey: env.CLOUD_BUILD_ANTHROPIC_API_KEY }) as unknown as CloudClient)
     const branch = cloudBranchFor(requestId)
-    const body: CreateBody = {
+    const body: SessionCreateParams = {
       agent: env.CLOUD_BUILD_AGENT_ID!,
       environment_id: env.CLOUD_BUILD_ENVIRONMENT_ID!,
       resources: [{
@@ -192,7 +184,7 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
 
     let session: { id: string; created_at?: string }
     try {
-      // maxRetries: 0 always. SDK 0.95.1 sends no idempotency header (idempotencyKey is a no-op: the client
+      // maxRetries: 0 always. The SDK sends no idempotency header (idempotencyKey is a no-op: the client
       // sets no idempotencyHeader), so an SDK retry could start a second paid session.
       session = await client.beta.sessions.create(body, { maxRetries: 0, timeout: 60_000 })
     } catch (err) {
