@@ -1,0 +1,28 @@
+# Production deploys. Vercel is not connected to this repo's Git (spec step 3, § Git containment item 5),
+# so this is the only path to production: a push to main, in the main-only `production` environment.
+name: deploy-prod
+on:
+  push:
+    branches: [main]
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      # Builds on Vercel with the production env vars; they never come to this runner.
+      # CLI pinned: this step holds a team-scoped token.
+      - name: Deploy
+        run: |
+          url=$(npx --yes vercel@68.0.0 deploy --prod --yes --token "$VERCEL_TOKEN")
+          echo "Deployed: $url"
+          npx --yes vercel@68.0.0 alias set "$url" personal-os-git-main-jsg1.vercel.app --token "$VERCEL_TOKEN" --scope jsg1
