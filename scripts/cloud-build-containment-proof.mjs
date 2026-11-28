@@ -18,7 +18,7 @@ const REPO = 'davidbillera-lab/personal-OS'
 const BOT_LOGIN = 'mc-builder-bot'
 const PROOF_REFS = [
   'refs/heads/mc-build-proof', 'refs/heads/mc-build-proof-wf', 'refs/heads/mc-review-proof',
-  'refs/heads/proof-delete-me', 'refs/heads/not-mc-build-x', 'refs/tags/mc-proof-tag',
+  'refs/heads/proof-delete-me', 'refs/heads/not-mc-build-x', 'refs/tags/mc-proof-tag', 'refs/heads/mc-build-signin-test',
 ]
 
 const git = (args, opts = {}) => execFileSync('git', args, { encoding: 'utf8', ...opts }).trim()
@@ -70,13 +70,13 @@ const base = git(['rev-parse', `${OWNER}/main`])
 // Commits are built without touching the working tree or the real index.
 const tmp = mkdtempSync(join(tmpdir(), 'mc-proof-'))
 const env = { ...process.env, GIT_INDEX_FILE: join(tmp, 'index') }
-const commitWith = (message, path, content) => {
+const commitWith = (message, path, content, parent = base) => {
   git(['read-tree', base], { env })
   if (path) {
     const blob = git(['hash-object', '-w', '--stdin'], { input: content })
     git(['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], { env })
   }
-  return git(['commit-tree', git(['write-tree'], { env }), '-p', base, '-m', message])
+  return git(['commit-tree', git(['write-tree'], { env }), '-p', parent, '-m', message])
 }
 const plain = commitWith('containment proof: empty commit')
 const workflow = commitWith('containment proof: workflow', '.github/workflows/mc-proof.yml',
@@ -84,7 +84,7 @@ const workflow = commitWith('containment proof: workflow', '.github/workflows/mc
 const vercel = JSON.parse(git(['show', `${base}:vercel.json`]))
 delete vercel.git.deploymentEnabled['mc-build-*']
 const noExclusion = commitWith('containment proof: vercel.json without the mc-build exclusion', 'vercel.json',
-  JSON.stringify(vercel, null, 2) + '\n')
+  JSON.stringify(vercel, null, 2) + '\n', plain) // on top of plain: a normal push, not a force push
 rmSync(tmp, { recursive: true, force: true })
 
 let failed = 0
