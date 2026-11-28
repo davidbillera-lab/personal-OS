@@ -221,10 +221,32 @@ describe('planOwnerApprovePlan', () => {
     expect(p).toEqual({
       ok: true,
       updates: { status: 'queued', assigned_to: 'codex', preferred_worker: 'codex', phase: null, latest_progress: 'Plan approved by owner; waiting for codex to pick it up.' },
-      detail: { builder: 'codex', plan_by: 'hermes', plan_submitted_at: '2026-11-08', plan_length: 8 },
+      detail: { builder: 'codex', cloud: false, plan_by: 'hermes', plan_submitted_at: '2026-11-08', plan_length: 8 },
     })
     expect(p.ok && 'plan' in p.updates).toBe(false)
     expect(planOwnerApprovePlan(planned, 'claude').ok).toBe(true)
+  })
+
+  describe('claude_cloud', () => {
+    const cloudRow = { ...planned, task_id: 'task-1' }
+    it('takes the start claim in the same update and maps to claude', () => {
+      const p = planOwnerApprovePlan(cloudRow, 'claude_cloud', NOW)
+      expect(p).toMatchObject({
+        ok: true,
+        updates: { status: 'in_progress', assigned_to: 'claude', preferred_worker: 'claude', phase: null, cloud_start_claimed_at: NOW.toISOString() },
+        detail: { builder: 'claude_cloud', cloud: true },
+      })
+    })
+    it('refuses any builder once a cloud start was claimed (one attempt per request)', () => {
+      for (const b of ['codex', 'claude', 'claude_cloud']) {
+        const p = planOwnerApprovePlan({ ...cloudRow, cloud_start_claimed_at: NOW.toISOString() }, b)
+        expect(p).toEqual({ ok: false, reason: 'Cloud builds are one attempt per request; submit a new request to retry' })
+      }
+    })
+    it('refuses a request with no linked task', () => {
+      expect(planOwnerApprovePlan({ ...planned, task_id: null }, 'claude_cloud').ok).toBe(false)
+      expect(planOwnerApprovePlan({ ...planned, task_id: null }, 'codex').ok).toBe(true)
+    })
   })
 
   it.each([
