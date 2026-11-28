@@ -43,9 +43,15 @@ if (process.argv.includes('--cleanup')) {
 
 // The token comes from the clipboard: pasting into a hidden prompt froze the terminal (2026-11-28).
 const clip = cmd => spawnSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8' })
-const pasted = (clip('Get-Clipboard').stdout || '').trim()
-if (!pasted.startsWith('ghp_')) {
-  console.error(`Copy the ${BOT_LOGIN} classic token first (it starts with ghp_), then run this again. Nothing was pushed.`)
+const clipText = (clip('Get-Clipboard').stdout || '').trim()
+const pasted = (clipText.match(/ghp_[A-Za-z0-9]{30,}/) || [''])[0]
+if (!pasted) {
+  // Says what kind of thing is on the clipboard, never what it is.
+  const kind = !clipText ? 'is empty'
+    : /github_pat_/.test(clipText) ? 'holds a fine-grained token (github_pat_). A classic one (ghp_) is needed'
+    : /^node /.test(clipText) ? 'holds the node command, not the token. Copy the token last'
+    : `holds ${clipText.length} characters with no ghp_ token in them`
+  console.error(`No classic token found: the clipboard ${kind}. Nothing was pushed.`)
   process.exit(2)
 }
 clip("Set-Clipboard -Value ' '")
