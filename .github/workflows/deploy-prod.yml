@@ -20,9 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Builds on Vercel with the production env vars; they never come to this runner.
-      # CLI pinned: this step holds a team-scoped token.
+      # CLI pinned: this step holds a deploy token. Production domains move to each --prod deploy on their own.
       - name: Deploy
         run: |
           url=$(npx --yes vercel@68.0.0 deploy --prod --yes --token "$VERCEL_TOKEN")
           echo "Deployed: $url"
-          npx --yes vercel@68.0.0 alias set "$url" personal-os-git-main-jsg1.vercel.app --token "$VERCEL_TOKEN" --scope jsg1
