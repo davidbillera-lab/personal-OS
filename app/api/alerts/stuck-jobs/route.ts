@@ -33,8 +33,15 @@ export async function GET(req: NextRequest) {
   }
 
   // The alert work comes first so a cloud-build backlog can never starve it. Reconcile never throws, its findings
-  // go out as their own message, and the response is exactly what the alert work returned.
-  const response = await sendAlerts()
+  // go out as their own message, and the response is exactly what the alert work returned. An alert failure (a
+  // Telegram or database outage) is a 500 for the alert work only: reconcile still runs.
+  let response: NextResponse
+  try {
+    response = await sendAlerts()
+  } catch (err) {
+    console.error('stuck-jobs: alert work failed', err instanceof Error ? err.message : 'error')
+    response = NextResponse.json({ error: 'alert work failed' }, { status: 500 })
+  }
   try {
     await reconcileOnCron(startedAt)
   } catch (err) {
@@ -116,6 +123,7 @@ async function sendAlerts(): Promise<NextResponse> {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text: message, disable_web_page_preview: true }),
+    signal: AbortSignal.timeout(20_000), // bounded: reconcile's 280 s deadline counts from handler start
   })
 
   if (!resp.ok) {

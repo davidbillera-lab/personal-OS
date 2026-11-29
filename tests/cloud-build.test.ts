@@ -110,12 +110,14 @@ const REQUEST_ROW = {
   id: ID, title: 'T', request_text: 'R', plan: 'P', project_id: 'proj-1', status: 'in_progress',
   cloud_start_claimed_at: '2026-11-28T00:00:00Z', cloud_session_id: null as string | null, cloud_repo: 'davidbillera-lab/personal-OS' as string | null,
 }
-const okHandler = (over: Partial<typeof REQUEST_ROW> = {}) => (op: Op): Reply => {
-  if (op.table === 'mc_requests' && op.op === 'select') return { data: { ...REQUEST_ROW, ...over } }
+// Remembers a saved outcome, so the tail's replay (blockStartFailure saves it first) reads it back.
+const okHandler = (over: Partial<typeof REQUEST_ROW> = {}) => { let saved: unknown = null; return (op: Op): Reply => {
+  if (op.table === 'mc_requests' && op.op === 'update' && op.payload && 'cloud_outcome' in op.payload) saved = op.payload.cloud_outcome
+  if (op.table === 'mc_requests' && op.op === 'select') return { data: { ...REQUEST_ROW, cloud_outcome: saved, ...over } }
   if (op.table === 'projects') return { data: { repo_url: 'https://github.com/davidbillera-lab/personal-OS' } }
   if (op.table === 'mc_requests' && op.op === 'update') return { data: { id: ID } }
   return {}
-}
+} }
 const fakeClient = (create: CloudClient['beta']['sessions']['create']) => ({ beta: { sessions: { create } } }) as CloudClient
 
 describe('startCloudBuild', () => {

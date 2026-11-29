@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto'
 
 // Proof that the diff sent to the reviewer is the whole change (spec § step 6). For every changed path: take the base
 // blob (empty for an added file), apply that file's hunks from the exact diff text, hash the result the way git does,
-// and compare with the head tree's blob sha. Pure: blobs come in through `readBlob`.
+// and compare with the head tree's blob sha, and check each block's mode headers against the tree modes. Pure: blobs
+// come in through `readBlob`.
+// Fail-closed by design (each returns a reason, never a pass): binary files (no hunk text), copies, paths git quotes
+// (tabs, quotes, non-ASCII) or that contain " b/", non-UTF-8 content (decoded lossily, so the hash cannot match), and
+// any file GitHub cut short. Binary and non-UTF-8 files will block ordinary builds; spec § Handle during the build.
 
 export const EMPTY_BLOB_SHA = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
 
@@ -11,7 +15,9 @@ export function gitBlobSha(content: Buffer): string {
   return createHash('sha1').update(`blob ${content.byteLength}\0`).update(content).digest('hex')
 }
 
-export type ReviewChange = { path: string; old_sha: string | null; new_sha: string | null }
+// Modes come from the pinned trees (null = the path does not exist on that side). They are checked too: a mode change
+// (an executable bit, say) ships with the commit, so the reviewer must have been shown it.
+export type ReviewChange = { path: string; old_sha: string | null; new_sha: string | null; old_mode: string | null; new_mode: string | null }
 
 export type Hunk = { oldStart: number; oldCount: number; lines: Array<{ op: ' ' | '+' | '-'; text: string; noNl: boolean }> }
 type Fail = { ok: false; reason: string }
@@ -89,6 +95,27 @@ export function applyHunks(base: string, hunks: Hunk[]): { ok: true; content: st
 
 type Block = { a: string; b: string; body: string[] }
 
+// The block's mode headers must say exactly what the trees say: `new file mode` for an added path, `deleted file mode`
+// for a removed one, `old mode` + `new mode` for a mode change, and none of them otherwise (where an `index` line that
+// carries a mode must carry the unchanged one). Anything missing, extra or different is a reason; null = they agree.
+function modeProblem(blk: Block, oldMode: string | null, newMode: string | null): string | null {
+  const first = blk.body.findIndex(l => l.startsWith('@@ '))
+  const head = first < 0 ? blk.body : blk.body.slice(0, first)
+  const one = (prefix: string): string | null | undefined => { // undefined = the header appears more than once
+    const hits = head.filter(l => l.startsWith(prefix))
+    return hits.length === 0 ? null : hits.length === 1 ? hits[0].slice(prefix.length).trim() : undefined
+  }
+  const om = one('old mode '), nm = one('new mode '), nf = one('new file mode '), df = one('deleted file mode ')
+  const indexMode = head.find(l => l.startsWith('index '))?.match(/^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/)?.[1] ?? null
+  if (oldMode === null) return nf === newMode && om === null && nm === null && df === null ? null : `expected "new file mode ${newMode}"`
+  if (newMode === null) return df === oldMode && om === null && nm === null && nf === null ? null : `expected "deleted file mode ${oldMode}"`
+  if (oldMode !== newMode) {
+    return om === oldMode && nm === newMode && nf === null && df === null ? null : `expected "old mode ${oldMode}" and "new mode ${newMode}"`
+  }
+  if (om !== null || nm !== null || nf !== null || df !== null) return `mode headers for a path whose mode (${newMode}) did not change`
+  return indexMode === null || indexMode === newMode ? null : `index line mode ${indexMode}, the trees say ${newMode}`
+}
+
 function splitBlocks(diff: string): Block[] | null {
   const lines = diff.split('\n')
   const blocks: Block[] = []
@@ -127,6 +154,9 @@ export async function verifyReviewInput(
     if (!target) return incomplete(`${blk.b} is not in the change set`)
     const source = rename ? byPath.get(blk.a) : target
     if (!source) return incomplete(`${blk.a} is not in the change set`)
+    // A rename's old side is the removed path's base mode; its new side is the added path's head mode.
+    const modeWhy = modeProblem(blk, rename ? source.old_mode : target.old_mode, target.new_mode)
+    if (modeWhy) return incomplete(`${blk.b}: file mode in the diff does not match the pushed trees (${modeWhy})`)
     jobs.push({
       block: blk,
       baseSha: rename ? source.old_sha : target.old_sha, // null = the file did not exist at base

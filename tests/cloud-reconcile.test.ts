@@ -44,6 +44,7 @@ function world(opts: { callMs?: number } = {}) {
     api, supabase: db, env: ENV, now: () => clock.t, uuid: () => `lease-${++n}`,
     telegram: async text => { tick(callMs); sent.push(text); return true },
     qc: async () => { tick(40_000); return { verdict: 'SHIP', notes: 'n' } },
+    completeTask: async () => ({ completed: true }),
     github: {
       branchHead: async (_r, branch) => { tick(callMs); return branch.startsWith('mc-review-') && made.has(branch) ? HEAD : null },
       mergeBase: async () => { throw new Error('not expected') },

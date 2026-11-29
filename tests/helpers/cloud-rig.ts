@@ -36,6 +36,7 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
     let sort: { col: string; asc: boolean; nullsFirst: boolean } | null = null
     let max = Infinity
     let signal: AbortSignal | null = null
+    let wantCount = false
     const filters: Array<(r: Row) => boolean> = []
     const cmp = (r: Row, c: string, op: string, v: string) => {
       if (op === 'is') return r[c] == null
@@ -64,7 +65,7 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
           return (x < y ? -1 : x > y ? 1 : 0) * (s.asc ? 1 : -1)
         })
       }
-      return { data: hit.slice(0, max).map(r => ({ ...r })), error: null }
+      return { data: hit.slice(0, max).map(r => ({ ...r })), error: null, ...(wantCount ? { count: hit.length } : {}) }
     }
     const settle = (): Promise<{ data: any; error: any }> => {
       if (opts.hang?.(name, mode, patch)) {
@@ -76,14 +77,14 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
       return Promise.resolve(run())
     }
     const b: any = {
-      select: () => b,
+      select: (_cols?: string, o?: { count?: string }) => { if (o?.count) wantCount = true; return b },
       insert: (p: any) => { mode = 'insert'; patch = p; return b },
       upsert: (p: any) => { mode = 'upsert'; patch = p; return b },
       update: (p: any) => { mode = 'update'; patch = p; return b },
       eq: (c: string, v: unknown) => { filters.push(r => r[c] === v); return b },
       is: (c: string, v: unknown) => { filters.push(r => (v === null ? r[c] == null : r[c] === v)); return b },
       not: (c: string, op: string, v: unknown) => {
-        if (op === 'in' && typeof v === 'string') { const set = v.replace(/^\(|\)$/g, '').split(',').filter(Boolean); filters.push(r => !set.includes(String(r[c]))); return b }
+        if (op === 'in' && typeof v === 'string') { const set = v.replace(/^\(|\)$/g, '').split(',').filter(Boolean).map(s => s.replace(/^"|"$/g, '')); filters.push(r => !set.includes(String(r[c]))); return b }
         if (op !== 'is' || v !== null) throw new Error('fake: not')
         filters.push(r => r[c] != null)
         return b
@@ -99,6 +100,7 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
       order: (col: string, o: { ascending?: boolean; nullsFirst?: boolean } = {}) => { sort = { col, asc: o.ascending !== false, nullsFirst: !!o.nullsFirst }; return b },
       limit: (n: number) => { max = n; return b },
       maybeSingle: () => settle().then(r => ({ data: Array.isArray(r.data) ? (r.data[0] ?? null) : r.data, error: r.error })),
+      single: () => settle().then(r => ({ data: Array.isArray(r.data) ? (r.data[0] ?? null) : r.data, error: r.error })),
       then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => settle().then(res, rej),
     }
     return b
@@ -227,10 +229,14 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
   }
   const sent: string[] = []
   const tg = { ok: true }
+  // Task completion (the review -> done transition): records each call; completes once per task, like the real one.
+  const completions: any[] = []
+  const completed = new Set<string>()
   let n = 0
   const deps = (over: Partial<FinishDeps> = {}): FinishDeps => ({
     api, supabase: x.db, github, env: x.env, now: () => clock.t, uuid: () => `lease-${++n}`,
     qc: async a => { qc.calls.push(a); tick(callMs); return qc.impl(a) },
+    completeTask: async a => { completions.push(a); const first = !completed.has(a.taskId); completed.add(a.taskId); return { completed: first } },
     telegram: async text => { tick(callMs); sent.push(text); return tg.ok },
     ...over,
   })
@@ -261,13 +267,13 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
   const costRows = () => tables.model_costs
 
   Object.assign(x, {
-    sessions, calls, hooks, api, g, github, qc, sent, tg, deps, seedBuild, row, costRows,
+    sessions, calls, hooks, api, g, github, qc, sent, tg, deps, seedBuild, row, costRows, completions,
     setList: (f: typeof listImpl) => { listImpl = f },
   })
   return x as {
     clock: { t: number }; tick: (ms: number) => void; tables: Record<string, Row[]>; env: Record<string, string | undefined>; fault: Fault | null; hang: null | ((t: string, m: string, p: any) => boolean); db: any
     sessions: Map<string, any>; calls: typeof calls; hooks: typeof hooks; api: CloudApi; g: typeof g; github: FinishDeps['github']; qc: typeof qc
-    sent: string[]; tg: { ok: boolean }; deps: (over?: Partial<FinishDeps>) => FinishDeps
+    sent: string[]; tg: { ok: boolean }; deps: (over?: Partial<FinishDeps>) => FinishDeps; completions: any[]
     seedBuild: (k?: number, over?: Row, session?: Row) => { id: string; sid: string }
     row: (id: string) => Row; costRows: () => Row[]; setList: (f: typeof listImpl) => void
   }

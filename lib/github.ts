@@ -48,9 +48,21 @@ async function fetchDiff(apiUrl: string, accept = 'application/vnd.github.diff')
 // ---- cloud builds (step 3, piece 2) ------------------------------------------------------------
 // Reads use GITHUB_PAT. The only writes are in cloudReviewWrite below, which uses the review token.
 
+// `throttled`: GitHub's answer was a rate limit, not a verdict on the request. GitHub uses 429 and also 403 for this
+// (primary limit: x-ratelimit-remaining 0; secondary limit: retry-after and/or a "secondary rate limit" message).
+// A throttled error is always transient: callers defer, never turn it into an outcome.
 export class GitHubHttpError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+    public rateLimit: { remaining: string | null; retryAfter: string | null; secondary: boolean } = { remaining: null, retryAfter: null, secondary: false },
+  ) {
     super(message)
+  }
+
+  get throttled(): boolean {
+    if (this.status === 429) return true
+    return this.status === 403 && (this.rateLimit.remaining === '0' || this.rateLimit.retryAfter !== null || this.rateLimit.secondary)
   }
 }
 
@@ -82,7 +94,12 @@ async function ghRequest(path: string, accept: string, opts: GhOpts, init: { met
 }
 
 async function httpError(res: Response): Promise<GitHubHttpError> {
-  return new GitHubHttpError(res.status, `GitHub API error ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`)
+  const body = await res.text().catch(() => '')
+  return new GitHubHttpError(res.status, `GitHub API error ${res.status}: ${body.slice(0, 200)}`, {
+    remaining: res.headers.get('x-ratelimit-remaining'),
+    retryAfter: res.headers.get('retry-after'),
+    secondary: /secondary rate limit/i.test(body),
+  })
 }
 
 async function ghJson<T>(path: string, opts: GhOpts, allow404 = false): Promise<T | null> {
@@ -137,7 +154,10 @@ export async function readTree(repo: string, sha: string, opts: GhOpts = {}): Pr
   assertRepo(repo)
   if (!SHA_RE.test(sha)) throw new Error('tree read needs a full 40-character sha')
   const t = await ghJson<{ tree?: GitTreeEntry[]; truncated?: boolean }>(`/repos/${repo}/git/trees/${sha}?recursive=1`, opts)
-  return { entries: t?.tree ?? [], truncated: t?.truncated === true }
+  // A body without a tree is not an empty tree: read as empty, every base path would look removed. Throw (transient).
+  const tree = t?.tree
+  if (!Array.isArray(tree)) throw new Error('GitHub returned a tree in an unexpected form')
+  return { entries: tree, truncated: t?.truncated === true }
 }
 
 export type PullInfo = {

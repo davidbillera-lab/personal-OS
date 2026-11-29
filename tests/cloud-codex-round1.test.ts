@@ -275,12 +275,13 @@ describe('review slot budget', () => {
     expect(REVIEW_SLOT_MIN_MS).toBe(QC_ADMISSION_MS + REVIEW_PRE_QC_CALLS * CAP_API_MS)
   })
 
-  it('a request admitted at exactly the minimum still reaches the reviewer with every pre-reviewer call taking its full 20 s', async () => {
+  it('a request admitted at the minimum (+1 s for the input reads) still reaches the reviewer with every pre-reviewer call taking its full 20 s', async () => {
     const r = rig({ callMs: CAP_API_MS })
     freeReads(r)
     reviewReady(r)
-    // 30 s into the invocation: the slot's own deadline (280 - 20 reserve) leaves exactly REVIEW_SLOT_MIN_MS.
-    await reconcile(r, makeDeadline(r.clock.t - 30_000))
+    // 29 s into the invocation: the slot's own deadline (280 - 20 reserve) leaves REVIEW_SLOT_MIN_MS + 1 s. The input
+    // reads are bounded to end by the reviewer's admission point, and a call needs at least 1 s (round 2: verifyBy).
+    await reconcile(r, makeDeadline(r.clock.t - 29_000))
     expect(r.qc.calls).toHaveLength(1)
     expect(r.row(ID).cloud_qc).toMatchObject({ verdict: 'SHIP' }) // and the verdict was saved
   })

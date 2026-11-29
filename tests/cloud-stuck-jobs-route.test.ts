@@ -1,10 +1,10 @@
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const h = vi.hoisted(() => ({ reconcile: vi.fn() }))
+const h = vi.hoisted(() => ({ reconcile: vi.fn(), dbDown: false }))
 vi.mock('@/lib/supabase', async () => {
   const { memDb } = await import('./helpers/cloud-rig')
-  return { createAdminSupabaseClient: () => memDb({ mc_requests: [] }) }
+  return { createAdminSupabaseClient: () => { if (h.dbDown) throw new Error('db down'); return memDb({ mc_requests: [] }) } }
 })
 vi.mock('@/lib/cloud-build', () => ({ reconcileOnCron: (...a: unknown[]) => h.reconcile(...a) }))
 
@@ -17,6 +17,7 @@ const call = async () => {
 
 beforeEach(() => {
   h.reconcile.mockReset()
+  h.dbDown = false
   vi.stubEnv('CRON_SECRET', 'cron-test')
   vi.stubEnv('TELEGRAM_BOT_TOKEN', 'tg')
   vi.stubEnv('TELEGRAM_CHAT_ID', '1')
@@ -40,6 +41,14 @@ describe('stuck-jobs calls reconcile after its alert work', () => {
     h.reconcile.mockResolvedValue(null)
     const res = await call()
     expect(res.status).toBe(503)
+    expect(h.reconcile).toHaveBeenCalledTimes(1)
+  })
+
+  it('an alert-work failure (a database or Telegram outage) is a 500 for the alerts only: reconcile still runs', async () => {
+    h.dbDown = true
+    h.reconcile.mockResolvedValue(null)
+    const res = await call()
+    expect(res).toEqual({ status: 500, body: { error: 'alert work failed' } })
     expect(h.reconcile).toHaveBeenCalledTimes(1)
   })
 
