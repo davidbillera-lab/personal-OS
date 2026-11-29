@@ -16,6 +16,7 @@ import {
   archiveProject,
   sendTaskToAgent,
   approvePlan,
+  retryCloudFinish,
   type RepoEntry,
 } from '@/app/(app)/projects/[id]/actions'
 import {
@@ -781,14 +782,17 @@ function PlanApproval({ request, projectId }: { request: LinkedRequest; projectI
   const [builder, setBuilder] = useState('codex')
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   function handleApprove() {
     setError(null)
+    setNotice(null)
     startTransition(async () => {
       const res = await approvePlan({
         id: request.id, projectId, expectedStatus: request.status, expectedUpdatedAt: request.updated_at, builder,
       })
       if (!res.ok) setError(res.error)
+      else if (res.pending) setNotice(res.pending)
     })
   }
 
@@ -827,6 +831,28 @@ function PlanApproval({ request, projectId }: { request: LinkedRequest; projectI
         <span className="text-[10px] text-gray-500">To reject it, close it in the queue.</span>
       </div>
       {error && <p role="alert" className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">{error}</p>}
+      {notice && <p role="status" className="text-[11px] text-amber-300 bg-amber-900/20 rounded px-2 py-1">{notice}</p>}
+    </div>
+  )
+}
+
+// Bare on purpose; piece 3 builds the real cloud card.
+function RetryFinish({ request, projectId }: { request: LinkedRequest; projectId: string }) {
+  const [isPending, startTransition] = useTransition()
+  const [message, setMessage] = useState<string | null>(null)
+  function handleRetry() {
+    setMessage(null)
+    startTransition(async () => {
+      const res = await retryCloudFinish({ id: request.id, projectId })
+      setMessage(res.ok ? `Finish ran: ${res.detail ?? res.state}` : res.error)
+    })
+  }
+  return (
+    <div className="flex items-center gap-2">
+      <button onClick={handleRetry} disabled={isPending} className="rounded bg-white/10 px-2 py-0.5 text-[11px] text-gray-200 hover:bg-white/20 disabled:opacity-40">
+        {isPending ? 'Retrying…' : 'Retry finish'}
+      </button>
+      {message && <span role="status" className="text-[11px] text-gray-400">{message}</span>}
     </div>
   )
 }
@@ -856,6 +882,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
         </a>
       )}
       {planReady && <PlanApproval request={request} projectId={projectId} />}
+      {request.status === 'in_progress' && !!request.cloud_start_claimed_at && <RetryFinish request={request} projectId={projectId} />}
     </div>
   )
 }

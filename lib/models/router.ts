@@ -22,9 +22,9 @@ type AdapterResult = { text: string; tokens_in: number; tokens_out: number; fini
 async function callModel(
   prompt: string,
   model: string,
-  options?: { system?: string; max_tokens?: number }
+  options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
 ): Promise<AdapterResult> {
-  if (ANTHROPIC_TIERS.has(model)) return callAnthropic(prompt, model, { system: options?.system })
+  if (ANTHROPIC_TIERS.has(model)) return callAnthropic(prompt, model, { system: options?.system, signal: options?.signal })
   if (model.startsWith('gpt') || model.startsWith('codex')) return callOpenAI(prompt, model, options)
   if (model.startsWith('gemini')) return callGemini(prompt, model, options)
   throw new Error(`Unknown model: ${model}`)
@@ -43,6 +43,8 @@ async function logCost(
     brain_dump_id?: string
   }
 ) {
+  // Deliberate, for every caller: an insert error is not retried or thrown, so a failed cost row never discards a model
+  // answer that was already paid for. Under the cloud finisher's bounded client a hung insert is aborted the same way.
   await supabase.from('model_costs').insert({
     model: fields.model,
     provider: (fields.model.startsWith('gpt') || fields.model.startsWith('codex')) ? 'openai'
@@ -70,13 +72,14 @@ export interface RouteTaskInput {
   allow_escalate?: boolean
   no_fallback?: boolean       // throw if the requested model fails instead of dropping a tier
   max_tokens?: number         // OpenAI only
+  signal?: AbortSignal        // aborts the provider request (callers that must be able to cancel, e.g. cloud-build QC)
   supabase: SupabaseClient
 }
 
 export async function routeTask(input: RouteTaskInput): Promise<{ text: string; model: string; cost_usd: number; finish_reason?: string }> {
   const {
     prompt, complexity_tier, purpose, model: modelOverride,
-    system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, supabase,
+    system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, signal, supabase,
   } = input
 
   const primaryModel = modelOverride ?? TIER_MODEL[complexity_tier]
@@ -85,8 +88,8 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
   // Tier 3: race Opus vs GPT-4o in parallel
   if (complexity_tier === 3 && !modelOverride) {
     const [opusResult, gptResult] = await Promise.allSettled([
-      callModel(prompt, 'claude-opus-4-7', { system }),
-      callModel(prompt, 'gpt-4o', { system }),
+      callModel(prompt, 'claude-opus-4-7', { system, signal }),
+      callModel(prompt, 'gpt-4o', { system, signal }),
     ])
 
     let winner: AdapterResult
@@ -117,7 +120,7 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
 
   // Tiers 1, 2, 4: try primary, fall back one tier down, optionally escalate
   try {
-    const result = await callModel(prompt, primaryModel, { system, max_tokens })
+    const result = await callModel(prompt, primaryModel, { system, max_tokens, signal })
     const cost_usd = calcCost(primaryModel, result.tokens_in, result.tokens_out)
     await logCost(supabase, { ...sharedLogFields, model: primaryModel, ...result, cost_usd })
     return { text: result.text, model: primaryModel, cost_usd, finish_reason: result.finish_reason }
@@ -131,7 +134,7 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
     if (fallbackModel === primaryModel) throw primaryErr // already at tier 1
 
     try {
-      const result = await callModel(prompt, fallbackModel, { system })
+      const result = await callModel(prompt, fallbackModel, { system, signal })
       const cost_usd = calcCost(fallbackModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` })
       return { text: result.text, model: fallbackModel, cost_usd }
@@ -141,7 +144,7 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
       // Escalate: one tier up from primary
       const escalateTier = Math.min(3, complexity_tier + 1) as ComplexityTier
       const escalateModel = TIER_MODEL[escalateTier]
-      const result = await callModel(prompt, escalateModel, { system })
+      const result = await callModel(prompt, escalateModel, { system, signal })
       const cost_usd = calcCost(escalateModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: escalateModel, ...result, cost_usd, purpose: `${purpose}:escalation` })
       return { text: result.text, model: escalateModel, cost_usd }

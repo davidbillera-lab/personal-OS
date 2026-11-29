@@ -22,7 +22,7 @@
     "rig:sleep": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rig-sleep.ps1"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.95.1",
+    "@anthropic-ai/sdk": "^1.14.0",
     "@base-ui/react": "^1.4.1",
     "@google/generative-ai": "^0.24.1",
     "@supabase/ssr": "^0.10.3",

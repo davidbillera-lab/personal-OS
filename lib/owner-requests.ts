@@ -163,8 +163,9 @@ export type PlanBuilder = 'codex' | 'claude' | 'claude_cloud'
 
 // Approving a Hermes plan hands the row to a builder; there is no separate "approved" state.
 // approved_by/approved_at are not used: they belong to the push-approval gate.
-// claude_cloud also takes the start claim (in_progress + cloud_start_claimed_at) in the same update.
-export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now: Date = new Date()): OwnerPlan {
+// claude_cloud also takes the start claim (in_progress + cloud_start_claimed_at) in the same update, and fixes the approved
+// repo (cloud_repo, canonical owner/name, already checked against the allowlist by the caller) on the row in that same update.
+export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now: Date = new Date(), cloudRepo?: string | null): OwnerPlan {
   if (builder !== 'codex' && builder !== 'claude' && builder !== 'claude_cloud') return fail('Builder must be codex, claude or claude_cloud')
   if (row.cloud_start_claimed_at) return fail('Cloud builds are one attempt per request; submit a new request to retry')
   if (row.status !== 'submitted') return fail(`Can only approve a submitted plan (this request is ${row.status})`)
@@ -181,6 +182,7 @@ export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now:
   if (builder === 'claude_cloud') {
     // QC records against the task (migration 031's lease lives on tasks).
     if (!row.task_id) return fail('Cloud builds need a request linked to a task')
+    if (!cloudRepo) return fail('Cloud builds need an approved repo')
     return {
       ok: true,
       updates: {
@@ -189,6 +191,7 @@ export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now:
         preferred_worker: 'claude',
         phase: null,
         cloud_start_claimed_at: now.toISOString(),
+        cloud_repo: cloudRepo,
         latest_progress: 'Cloud build starting.',
       },
       detail,

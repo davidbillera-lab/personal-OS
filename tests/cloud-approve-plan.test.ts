@@ -36,6 +36,9 @@ vi.mock('@/lib/supabase', () => ({
         update: (p: Record<string, any>) => { op.op = 'update'; op.payload = p; return b },
         eq: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
         is: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
+        not: (c: string, _o: string, v: unknown) => { op.filters.push([c, v]); return b },
+        or: (v: string) => { op.filters.push(['or', v]); return b },
+        abortSignal: () => b,
         maybeSingle: run,
         then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),
       }
@@ -69,6 +72,9 @@ beforeEach(() => {
     cloud_start_claimed_at: null, cloud_session_id: null,
   }
   for (const k of Object.keys(READY_ENV)) vi.stubEnv(k, '')
+  // The terminal tail pings Telegram; make sure a test can never send a real message.
+  vi.stubEnv('TELEGRAM_BOT_TOKEN', '')
+  vi.stubEnv('TELEGRAM_CHAT_ID', '')
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -102,6 +108,8 @@ describe('approvePlan claude_cloud', () => {
     const claim = requestUpdates()[0]
     expect(claim.payload).toMatchObject({ status: 'in_progress', assigned_to: 'claude' })
     expect(claim.payload!.cloud_start_claimed_at).toBeTruthy()
+    // The approved repo is fixed on the row in the same conditional update as the claim.
+    expect(claim.payload!.cloud_repo).toBe('davidbillera-lab/personal-OS')
     expect(claim.filters).toEqual(expect.arrayContaining([['status', 'submitted'], ['updated_at', 'u1']]))
     expect(h.create).toHaveBeenCalledTimes(1)
     expect(h.create.mock.calls[0][1]).toMatchObject({ maxRetries: 0 })
@@ -117,10 +125,10 @@ describe('approvePlan claude_cloud', () => {
     expect(h.row.status).toBe('blocked')
   })
 
-  it('a 5xx leaves the row in_progress with no session (recovery settles it)', async () => {
+  it('a 5xx leaves the row in_progress with no session (recovery settles it) and says pending, not plain success', async () => {
     stubReady()
     h.create.mockRejectedValue(Object.assign(new Error('boom'), { status: 503 }))
-    expect(await approvePlan(input())).toEqual({ ok: true })
+    expect(await approvePlan(input())).toEqual({ ok: true, pending: 'Cloud start pending confirmation (recovery will settle it)' })
     expect(h.row.status).toBe('in_progress')
     expect(h.row.cloud_session_id).toBeNull()
   })

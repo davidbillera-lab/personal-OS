@@ -1,3 +1,4 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { routeTask } from '@/lib/models/router'
 import { revalidatePath } from 'next/cache'
@@ -48,19 +49,43 @@ function isModelUnavailable(err: unknown): boolean {
     || /model.*(does not exist|not found|not available|do not have access)/i.test(e?.message ?? '')
 }
 
+const CANCELLED = 'The review was cancelled.'
+
+// `transient`: the failure was infrastructure (a database error, a provider 429/5xx or connection failure), not an answer
+// about the change. Only the cloud finisher reads it (it defers instead of ending the build); other callers show the error.
+// `runId`: this run's codex_qc_run_id on the task (the cloud finisher binds the task's completion to it).
 export type QcResult =
-  | { status: 'passed' | 'issues_found' | 'loop_detected'; notes: string; model: string; verdict: QcVerdict | null; error?: undefined }
-  | { error: string }
+  | { status: 'passed' | 'issues_found' | 'loop_detected'; notes: string; model: string; verdict: QcVerdict | null; runId: string; error?: undefined }
+  | { error: string; transient?: boolean }
+
+// A provider failure that says nothing about the change. Our own abort (a timeout) is checked before this and is not one.
+// 'OutOfTime' is the cloud finisher's bounded client refusing a call it has no time for (lib/cloud-build.ts): a defer.
+function isTransientProviderError(err: unknown): boolean {
+  const e = err as { status?: unknown; name?: unknown; message?: unknown } | null
+  if (e?.name === 'OutOfTime') return true
+  const s = typeof e?.status === 'number' ? e.status : null
+  if (s !== null) return s === 429 || s >= 500
+  return /connection|ECONNRESET|ETIMEDOUT|fetch failed|socket/i.test(`${String(e?.name ?? '')} ${String(e?.message ?? '')}`)
+}
+
+// Cloud mode (the cloud finisher only). `db`: a deadline-bounded client used for every QC database call (task lookup,
+// lease claim, verdict write, the router's cost insert). `cleanupDb`: the plain client, used only to release the QC lease,
+// under its own short timeout, so the release still happens when the bounded client has no time left.
+export type CloudQcMode = { db?: SupabaseClient; cleanupDb?: SupabaseClient }
+type QcOpts = { rerun: boolean; reviewedSha?: string; signal?: AbortSignal; cloud?: CloudQcMode }
+const QC_RELEASE_MS = 8_000
 
 // reviewedSha: the immutable head the diff was taken at (PR reviews), recorded in the report.
-async function runQc(taskId: string, projectId: string, diff: string, commitUrl: string | undefined, rerun: boolean, reviewedSha?: string): Promise<QcResult> {
+async function runQc(taskId: string, projectId: string, diff: string, commitUrl: string | undefined, o: QcOpts): Promise<QcResult> {
+  const { signal } = o
+  if (signal?.aborted) return { error: CANCELLED }
   if (!diff.trim()) return { error: 'The diff is empty; nothing to review.' }
   if (diff.length > MAX_DIFF_CHARS) {
     return { error: `The diff is ${diff.length.toLocaleString()} characters, over the ${MAX_DIFF_CHARS.toLocaleString()} limit. Review it with /CodexQC locally or split the PR.` }
   }
-  const supabase = createAdminSupabaseClient()
+  const supabase: SupabaseClient = o.cloud?.db ?? createAdminSupabaseClient()
   const { data: task, error: taskError } = await supabase.from('tasks').select('title, generated_spec, codex_qc_status').eq('id', taskId).maybeSingle()
-  if (taskError) return { error: `Task lookup failed: ${taskError.message}` }
+  if (taskError) return { error: `Task lookup failed: ${taskError.message}`, transient: true }
   if (!task) return { error: 'Task not found' }
 
   // Claim the task: refused while another run holds an unexpired lease.
@@ -70,24 +95,31 @@ async function runQc(taskId: string, projectId: string, diff: string, commitUrl:
     .update({ codex_qc_run_id: runId, codex_qc_run_started_at: new Date().toISOString() })
     .eq('id', taskId).or(`codex_qc_run_started_at.is.null,codex_qc_run_started_at.lt.${leaseCutoff}`)
     .select('id').maybeSingle()
-  if (claimError) return { error: `Could not start the review: ${claimError.message}` }
+  if (claimError) return { error: `Could not start the review: ${claimError.message}`, transient: true }
   if (!claimed) return { error: 'A QC review is already running for this task. Wait for it to finish, then re-run.' }
 
   try {
-    return await reviewAndRecord(supabase, task, runId, taskId, projectId, diff, commitUrl, rerun, reviewedSha)
+    return await reviewAndRecord(supabase, task, runId, taskId, projectId, diff, commitUrl, o)
   } finally {
-    await supabase.from('tasks').update({ codex_qc_run_started_at: null }).eq('id', taskId).eq('codex_qc_run_id', runId)
+    const cleanup = o.cloud?.cleanupDb
+    const release = (cleanup ?? supabase).from('tasks').update({ codex_qc_run_started_at: null }).eq('id', taskId).eq('codex_qc_run_id', runId)
+    if (cleanup) {
+      const { error } = await release.abortSignal(AbortSignal.timeout(QC_RELEASE_MS))
+      if (error) console.error('[codex-qc] could not release the QC lease:', error.message)
+    } else await release
   }
 }
 
 async function reviewAndRecord(
-  supabase: ReturnType<typeof createAdminSupabaseClient>, task: { generated_spec: string | null; codex_qc_status: string | null },
-  runId: string, taskId: string, projectId: string, diff: string, commitUrl: string | undefined, rerun: boolean, reviewedSha?: string,
+  supabase: SupabaseClient, task: { generated_spec: string | null; codex_qc_status: string | null },
+  runId: string, taskId: string, projectId: string, diff: string, commitUrl: string | undefined, o: QcOpts,
 ): Promise<QcResult> {
+  const { rerun, reviewedSha, signal } = o
+  const cloud = !!o.cloud
   const prompt = `Original spec:\n${task.generated_spec ?? '(no spec recorded)'}\n\nChange under review: ${commitUrl ?? 'not provided'}\n\nGit diff:\n${diff}`
   const call = (model: string) => routeTask({
     prompt, system: REVIEWER_PROMPT, complexity_tier: 4, model, no_fallback: true, max_tokens: MAX_REPORT_TOKENS,
-    purpose: rerun ? 'codex_qc_rerun' : 'codex_qc', project_id: projectId, task_id: taskId, supabase,
+    purpose: rerun ? 'codex_qc_rerun' : 'codex_qc', project_id: projectId, task_id: taskId, supabase, signal,
   })
   let result: Awaited<ReturnType<typeof routeTask>>
   try {
@@ -98,8 +130,12 @@ async function reviewAndRecord(
       result = await call(QC_FALLBACK_MODEL)
     }
   } catch (err) {
-    return { error: err instanceof Error ? err.message : 'QC model call failed' }
+    if (signal?.aborted) return { error: CANCELLED }
+    return { error: err instanceof Error ? err.message : 'QC model call failed', transient: isTransientProviderError(err) }
   }
+
+  // A cancelled run (the caller timed out) must not publish anything: no verdict, no status, no board, no revalidate.
+  if (signal?.aborted) return { error: CANCELLED }
 
   // A report cut off at the token cap can carry a SHIP header without its findings: never record it.
   if (result.finish_reason && result.finish_reason !== 'stop') {
@@ -110,35 +146,93 @@ async function reviewAndRecord(
   const status = qcStatusFor(result.text)
   const finalStatus = rerun && task.codex_qc_status === 'issues_found' && status === 'issues_found' ? 'loop_detected' : status
   const notes = `_Reviewed by ${result.model}${reviewedSha ? ` at ${reviewedSha.slice(0, 7)}` : ''}_\n\n${result.text}`
+  // Cloud mode records the verdict but never completes the task: the task stays in review whatever the verdict, and the
+  // completion half (completePassedTask) runs only when the cloud request reaches its approval state (lib/cloud-build.ts).
   const { data: saved, error: saveError } = await supabase.from('tasks').update({
     codex_qc_status: finalStatus,
     codex_qc_notes: notes,
-    status: finalStatus === 'passed' ? 'done' : 'review',
+    status: !cloud && finalStatus === 'passed' ? 'done' : 'review',
   }).eq('id', taskId).eq('codex_qc_run_id', runId).select('id').maybeSingle()
   if (saveError || !saved) {
-    return { error: `The review finished (${verdict ?? 'no verdict'}) but saving it failed: ${saveError?.message ?? 'a newer review took over this task'}. Nothing else changed.` }
+    return { error: `The review finished (${verdict ?? 'no verdict'}) but saving it failed: ${saveError?.message ?? 'a newer review took over this task'}. Nothing else changed.`, transient: true }
   }
-  if (commitUrl && finalStatus === 'passed') {
-    await supabase.from('agent_handoffs').update({ status: 'done', github_commit_url: commitUrl, completed_at: new Date().toISOString() }).eq('task_id', taskId)
-  }
-  if (finalStatus === 'passed') {
-    await runProjectShipAdvisoryBoard(projectId)
-  }
+  if (!cloud && finalStatus === 'passed') await completePassedTask(supabase, { taskId, projectId, commitUrl })
   revalidatePath(`/projects/${projectId}`)
-  return { status: finalStatus, notes, model: result.model, verdict }
+  return { status: finalStatus, notes, model: result.model, verdict, runId }
 }
 
-export function runCodexQCCore(taskId: string, projectId: string, diff: string, commitUrl?: string, reviewedSha?: string) {
-  return runQc(taskId, projectId, diff, commitUrl, false, reviewedSha)
+// The completion half of a passing review: the task is done, its handoff closed, and the project's ship board runs.
+// Local QC calls it right after its verdict write (which already set the task done in the same guarded update).
+// The cloud finisher calls it with `fromReview` once the request's awaiting_approval + SHIP outcome is saved, bound to the
+// exact review run (`qcRunId`, the task's codex_qc_run_id when the cloud verdict was written):
+//   1. the task moves review -> done only while codex_qc_run_id = qcRunId and codex_qc_status = 'passed' (the once-guard);
+//   2. only the call that made that transition runs the board, so a replay never runs it twice;
+//   3. then this task's OPEN handoff is closed. A replay that finds the task already done under the same run closes it
+//      again (idempotent: a crash between 1 and 3 is repaired) and skips the board. If the task's run id is another
+//      one (a later review took over), neither the task nor the handoff is touched: `superseded`, for the caller to report.
+// Database errors throw (the caller defers and replays). `boardSignal: null` skips the board (no time left for it). A
+// board failure never fails the completion.
+export async function completePassedTask(
+  supabase: SupabaseClient,
+  a: { taskId: string; projectId: string; commitUrl?: string; fromReview?: boolean; qcRunId?: string; boardSignal?: AbortSignal | null },
+): Promise<{ completed: boolean; superseded?: boolean }> {
+  const closeHandoff = () => supabase.from('agent_handoffs')
+    .update({ status: 'done', github_commit_url: a.commitUrl, completed_at: new Date().toISOString() }).eq('task_id', a.taskId)
+  if (!a.fromReview) {
+    if (a.commitUrl) await closeHandoff()
+    await runProjectShipAdvisoryBoard(a.projectId)
+    return { completed: true }
+  }
+
+  if (!a.qcRunId) throw new Error('Could not complete the task: no review run to bind it to')
+  const closeOpenHandoff = async () => {
+    if (!a.commitUrl) return
+    const { error } = await supabase.from('agent_handoffs')
+      .update({ status: 'done', github_commit_url: a.commitUrl, completed_at: new Date().toISOString() })
+      .eq('task_id', a.taskId).in('status', ['in_progress', 'review'])
+    if (error) throw new Error(`Could not close the handoff: ${error.message}`)
+  }
+  const { data, error } = await supabase.from('tasks').update({ status: 'done' })
+    .eq('id', a.taskId).eq('status', 'review').eq('codex_qc_status', 'passed').eq('codex_qc_run_id', a.qcRunId).select('id').maybeSingle()
+  if (error) throw new Error(`Could not complete the task: ${error.message}`)
+  if (!data) {
+    const { data: t, error: tErr } = await supabase.from('tasks').select('status,codex_qc_run_id').eq('id', a.taskId).maybeSingle()
+    if (tErr) throw new Error(`Could not read the task: ${tErr.message}`)
+    if (t && t.codex_qc_run_id !== a.qcRunId) return { completed: false, superseded: true }
+    if (t?.status === 'done') await closeOpenHandoff() // our own earlier transition: repair a handoff a crash left open
+    return { completed: false } // already done by an earlier run (or changed by hand): no board
+  }
+  if (!a.boardSignal) {
+    console.error('[codex-qc] ship board skipped: no time left in this run')
+  } else {
+    // minimal: a board skipped for time (or lost to a crash right after the transition) is not retried; it is advisory and
+    // runs again when the next task of the project completes. Upgrade path: a board-pending flag on projects.
+    try {
+      const board = await runProjectShipAdvisoryBoard(a.projectId, { supabase, signal: a.boardSignal })
+      if ('error' in board && board.error) console.error('[codex-qc] ship board failed:', String(board.error).slice(0, 200))
+    } catch (err) {
+      console.error('[codex-qc] ship board failed:', err instanceof Error ? err.message.slice(0, 200) : 'error')
+    }
+  }
+  await closeOpenHandoff()
+  return { completed: true }
+}
+
+// `signal` (optional): abort cancels the provider call; an aborted run writes nothing but still releases its own lease.
+// `cloud` (optional, the cloud finisher only): record the verdict on the task but leave the task in review (see
+// completePassedTask), with every database call on the clients given (CloudQcMode).
+export function runCodexQCCore(taskId: string, projectId: string, diff: string, commitUrl?: string, reviewedSha?: string, signal?: AbortSignal, cloud?: CloudQcMode) {
+  return runQc(taskId, projectId, diff, commitUrl, { rerun: false, reviewedSha, signal, cloud })
 }
 
 // Re-run keeps loop detection: issues_found twice in a row becomes loop_detected.
 export function rerunCodexQCCore(taskId: string, projectId: string, diff: string, commitUrl?: string, reviewedSha?: string) {
-  return runQc(taskId, projectId, diff, commitUrl, true, reviewedSha)
+  return runQc(taskId, projectId, diff, commitUrl, { rerun: true, reviewedSha })
 }
 
-export async function runProjectShipAdvisoryBoard(projectId: string) {
-  const supabase = createAdminSupabaseClient()
+// `o` (optional, the cloud finisher only): a bounded client and a signal that cancels the board's model call.
+export async function runProjectShipAdvisoryBoard(projectId: string, o: { supabase?: SupabaseClient; signal?: AbortSignal } = {}) {
+  const supabase = o.supabase ?? createAdminSupabaseClient()
 
   // Only run if all tasks are done — bail fast for intermediate completions
   const { count } = await supabase
@@ -187,7 +281,7 @@ All tasks are done. Is this project ready to ship?`
   try {
     result = await routeTask({
       prompt, system, complexity_tier: 2, purpose: 'ship_advisory_board',
-      project_id: projectId, supabase,
+      project_id: projectId, supabase, signal: o.signal,
     })
   } catch (err) {
     return { error: err instanceof Error ? err.message : 'Ship advisory board model call failed' }

@@ -11,14 +11,14 @@ function client() {
 export async function callAnthropic(
   prompt: string,
   model: string,
-  options?: { system?: string }
+  options?: { system?: string; signal?: AbortSignal }
 ): Promise<AdapterResponse> {
   const response = await client().messages.create({
     model,
     max_tokens: 1024,
     system: options?.system,
     messages: [{ role: 'user', content: prompt }],
-  })
+  }, options?.signal ? { signal: options.signal } : undefined)
 
   const text = response.content
     .filter(b => b.type === 'text')

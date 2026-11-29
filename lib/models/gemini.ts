@@ -10,14 +10,14 @@ function client() {
 export async function callGemini(
   prompt: string,
   model: string,
-  options?: { system?: string }
+  options?: { system?: string; signal?: AbortSignal }
 ): Promise<AdapterResponse> {
   const genModel = client().getGenerativeModel({
     model,
     systemInstruction: options?.system,
   })
 
-  const result = await genModel.generateContent(prompt)
+  const result = await genModel.generateContent(prompt, options?.signal ? { signal: options.signal } : undefined)
   const response = result.response
   const usage = response.usageMetadata
 
