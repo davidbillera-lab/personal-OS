@@ -17,6 +17,9 @@ export type OwnerRequestRow = {
   approval_required: boolean | null
   reviewed_sha: string | null
   workspace_ref: string | null
+  // Read only by planOwnerApprovePlan (cloud builds); absent on rows from callers that don't select them.
+  task_id?: string | null
+  cloud_start_claimed_at?: string | null
 }
 
 export type OwnerWorker = 'claude' | 'hermes' | 'codex' | null
@@ -156,16 +159,41 @@ export function planOwnerReassign(row: OwnerRequestRow, worker: OwnerWorker): Ow
   }
 }
 
-export type PlanBuilder = 'codex' | 'claude'
+export type PlanBuilder = 'codex' | 'claude' | 'claude_cloud'
 
 // Approving a Hermes plan hands the row to a builder; there is no separate "approved" state.
 // approved_by/approved_at are not used: they belong to the push-approval gate.
-export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string): OwnerPlan {
-  if (builder !== 'codex' && builder !== 'claude') return fail('Builder must be codex or claude')
+// claude_cloud also takes the start claim (in_progress + cloud_start_claimed_at) in the same update.
+export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now: Date = new Date()): OwnerPlan {
+  if (builder !== 'codex' && builder !== 'claude' && builder !== 'claude_cloud') return fail('Builder must be codex, claude or claude_cloud')
+  if (row.cloud_start_claimed_at) return fail('Cloud builds are one attempt per request; submit a new request to retry')
   if (row.status !== 'submitted') return fail(`Can only approve a submitted plan (this request is ${row.status})`)
   if (row.assigned_to !== 'hermes') return fail('Only a Hermes plan can be approved')
   if (row.phase !== 'planned') return fail('This request has no finished plan yet')
   if (row.plan == null) return fail('This request has no plan')
+  const detail = {
+    builder,
+    cloud: builder === 'claude_cloud',
+    plan_by: row.plan_by,
+    plan_submitted_at: row.plan_submitted_at,
+    plan_length: row.plan.length,
+  }
+  if (builder === 'claude_cloud') {
+    // QC records against the task (migration 031's lease lives on tasks).
+    if (!row.task_id) return fail('Cloud builds need a request linked to a task')
+    return {
+      ok: true,
+      updates: {
+        status: 'in_progress',
+        assigned_to: 'claude',
+        preferred_worker: 'claude',
+        phase: null,
+        cloud_start_claimed_at: now.toISOString(),
+        latest_progress: 'Cloud build starting.',
+      },
+      detail,
+    }
+  }
   return {
     ok: true,
     updates: {
@@ -175,12 +203,7 @@ export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string): Own
       phase: null,
       latest_progress: `Plan approved by owner; waiting for ${builder} to pick it up.`,
     },
-    detail: {
-      builder,
-      plan_by: row.plan_by,
-      plan_submitted_at: row.plan_submitted_at,
-      plan_length: row.plan.length,
-    },
+    detail,
   }
 }
 

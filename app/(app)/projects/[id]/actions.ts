@@ -16,6 +16,7 @@ import {
 import { buildTaskRequest, isTaskRoute, routeWorker } from '@/lib/task-request'
 import { runCodexQCCore, rerunCodexQCCore, type QcResult } from '@/lib/codex-qc'
 import { fetchGitHubPrDiff, parsePrUrl } from '@/lib/github'
+import { cloudBuildReadyNow, repoAllowedNow, startCloudBuild } from '@/lib/cloud-build'
 import { revalidatePath } from 'next/cache'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
@@ -270,22 +271,42 @@ export async function approvePlan(input: {
     if (typeof input.expectedStatus !== 'string' || typeof input.expectedUpdatedAt !== 'string') return refuse('Missing expected version')
 
     const { data, error } = await supabase.from('mc_requests')
-      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref')
+      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at')
       .eq('id', id).maybeSingle()
     if (error) return refuse(`Lookup failed: ${error.message}`)
     if (!data) return refuse('Request not found')
-    const row = data as unknown as OwnerRequestRow & { task_id: string | null }
+    const row = data as unknown as OwnerRequestRow & { task_id: string | null; project_id: string | null }
     if (row.status !== input.expectedStatus || row.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
 
+    const cloud = input.builder === 'claude_cloud'
+    if (cloud) {
+      // Before any write, so a refusal never spends the request's one attempt.
+      const why = { task_id: row.task_id, builder: input.builder, cloud }
+      if (!cloudBuildReadyNow()) return refuse("Cloud builds aren't set up yet", why)
+      const { data: project, error: projectError } = await supabase.from('projects').select('repo_url').eq('id', row.project_id).maybeSingle()
+      if (projectError) return refuse(`Lookup failed: ${projectError.message}`)
+      if (!repoAllowedNow(project?.repo_url as string | null | undefined)) return refuse("This project's repo isn't on the cloud build allowlist", why)
+    }
+
     const planned = planOwnerApprovePlan(row, input.builder)
-    if (!planned.ok) return refuse(planned.reason, { task_id: row.task_id, builder: input.builder })
+    if (!planned.ok) return refuse(planned.reason, { task_id: row.task_id, builder: input.builder, cloud })
     const applied = await applyOwnerAction(supabase, id, input.expectedStatus, input.expectedUpdatedAt, planned.updates, {
       tool, detail: { task_id: row.task_id, ...planned.detail },
     })
     if (!applied.ok) return { ok: false, error: applied.error }
+    let startError: string | null = null
+    if (cloud) {
+      // The start claim is already saved. An unclear failure leaves the row in_progress for recovery (piece 2).
+      const started = await startCloudBuild(id, { supabase })
+      await recordOwnerAudit(supabase, {
+        tool: 'owner_cloud_start', ok: started.ok, error: started.ok ? undefined : started.error, request_id: id,
+        detail: { task_id: row.task_id, cloud: true, outcome: started.ok ? 'started' : started.kind },
+      })
+      if (!started.ok && started.kind === 'blocked') startError = `Cloud build did not start: ${started.error}`
+    }
     if (input.projectId) revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
-    return { ok: true }
+    return startError ? { ok: false, error: startError } : { ok: true }
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }

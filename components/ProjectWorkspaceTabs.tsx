@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useEffect, useMemo } from 'react'
+import { createContext, useContext, useState, useTransition, useEffect, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   runAdvisoryBoard,
@@ -90,7 +90,11 @@ interface Props {
   health: ProjectHealth | null
   killCriteriaChecks: KillCriteriaCheck[]
   linkedRequests: Record<string, LinkedRequest>
+  // Computed server-side from env; the client only ever sees this boolean.
+  cloudReady: boolean
 }
+
+const CloudReadyContext = createContext(false)
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -773,6 +777,7 @@ const REQUEST_STATUS_COLOR: Record<string, string> = {
 }
 
 function PlanApproval({ request, projectId }: { request: LinkedRequest; projectId: string }) {
+  const cloudReady = useContext(CloudReadyContext)
   const [builder, setBuilder] = useState('codex')
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
@@ -807,7 +812,11 @@ function PlanApproval({ request, projectId }: { request: LinkedRequest; projectI
         >
           <option value="codex">Codex builds</option>
           <option value="claude">Claude builds</option>
+          <option value="claude_cloud" disabled={!cloudReady}>Claude (cloud){cloudReady ? '' : ' - not set up'}</option>
         </select>
+        {builder === 'claude_cloud' && (
+          <span className="text-[10px] text-amber-400">The request and plan may end up in a public branch.</span>
+        )}
         <button
           onClick={handleApprove}
           disabled={isPending}
@@ -1104,6 +1113,7 @@ export function ProjectWorkspaceTabs({
   health,
   killCriteriaChecks,
   linkedRequests,
+  cloudReady,
 }: Props) {
   const router = useRouter()
   const [activeStage, setActiveStage] = useState<ActiveStage>('dumps')
@@ -1176,6 +1186,7 @@ export function ProjectWorkspaceTabs({
   ]
 
   return (
+    <CloudReadyContext.Provider value={cloudReady}>
     <div className="flex flex-col gap-4">
       {/* Page header */}
       <div className="flex items-start justify-between gap-4">
@@ -1656,5 +1667,6 @@ export function ProjectWorkspaceTabs({
 
       </div>
     </div>
+    </CloudReadyContext.Provider>
   )
 }
