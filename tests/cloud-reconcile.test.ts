@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 vi.mock('@/lib/supabase', () => ({ createAdminSupabaseClient: () => { throw new Error('inject a client') } }))
 
 import { alertBucket } from '@/lib/alerts/stuck-jobs'
-import { memDb, type Row } from './helpers/cloud-rig'
+import { A1, A2, memDb, type Row } from './helpers/cloud-rig'
 import {
   makeDeadline, reconcileCloudBuilds, sdkCloudApi, START_NOT_FOUND_REASON,
   type CloudApi, type FinishDeps, type SessionLite,
@@ -16,7 +16,7 @@ const BASE = 'b'.repeat(40)
 const AGENT = 'agent_1'
 const ENV = {
   CLOUD_BUILD_ANTHROPIC_API_KEY: 'k1', CLOUD_BUILD_GITHUB_TOKEN: 'k2', CLOUD_BUILD_REVIEW_TOKEN: 'k3', CLOUD_BUILD_AGENT_ID: AGENT,
-  CLOUD_BUILD_ENVIRONMENT_ID: 'env_1', CLOUD_BUILD_WEBHOOK_SECRET: 'k4', CLOUD_BUILD_REPOS: 'davidbillera-lab/personal-OS',
+  CLOUD_BUILD_ENVIRONMENT_ID: 'env_1', CLOUD_BUILD_WEBHOOK_SECRET: 'k4', CLOUD_BUILD_REPOS: 'davidbillera-lab/personal-OS', GITHUB_PAT: 'k5',
 }
 const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const iso = (t: number) => new Date(t).toISOString()
@@ -47,6 +47,7 @@ function world(opts: { callMs?: number } = {}) {
     github: {
       branchHead: async (_r, branch) => { tick(callMs); return branch.startsWith('mc-review-') && made.has(branch) ? HEAD : null },
       mergeBase: async () => { throw new Error('not expected') },
+      blob: async (_r, sha) => { tick(callMs); return Buffer.from(sha === A1 ? 'a\n' : 'b\n') },
       tree: async () => { throw new Error('not expected') },
       compareDiff: async () => { tick(callMs); return 'diff --git a/lib/a.ts b/lib/a.ts\nindex 1..2 100644\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-a\n+b\n' },
       pulls: async () => { tick(callMs); return [] },
@@ -166,9 +167,9 @@ describe('Handle-during item 1: a review-ready request reaches its reviewer', ()
     for (const n of [1, 2]) {
       rows.push({
         id: uid(n), title: `R${n}`, project_id: 'p1', task_id: `t${n}`, status: 'in_progress', cloud_start_claimed_at: iso(T0 - 3_600_000),
-        cloud_session_id: `sess_${n}`, cloud_branch: `mc-build-${uid(n)}`, cloud_head_sha: HEAD, cloud_base_sha: BASE,
+        cloud_session_id: `sess_${n}`, cloud_repo: 'davidbillera-lab/personal-OS', cloud_branch: `mc-build-${uid(n)}`, cloud_head_sha: HEAD, cloud_base_sha: BASE,
         cloud_finish_requested_at: iso(T0 - 600_000), cloud_finish_lease_id: null, cloud_finish_lease_at: null,
-        cloud_paths_checked_at: iso(T0 - 500_000), cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: '1', new_sha: '2', old_mode: '100644', new_mode: '100644' }],
+        cloud_paths_checked_at: iso(T0 - 500_000), cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644' }],
         cloud_qc: null, cloud_pr_url: null, cloud_notified_at: null, cloud_outcome: null,
       })
       w.sessions.set(`sess_${n}`, { id: `sess_${n}`, status: 'idle', archived_at: null, usage: { list_cost: { amount: '125', currency: 'USD' } }, final: summary } as any)

@@ -16,7 +16,7 @@ import {
 import { buildTaskRequest, isTaskRoute, routeWorker } from '@/lib/task-request'
 import { runCodexQCCore, rerunCodexQCCore, type QcResult } from '@/lib/codex-qc'
 import { fetchGitHubPrDiff, parsePrUrl } from '@/lib/github'
-import { defaultFinishDeps, finishCloudBuild, makeDeadline, repoAllowedNow, setFinishMarker, startCloudBuild, cloudBuildReadyNow } from '@/lib/cloud-build'
+import { approvedRepoNow, defaultFinishDeps, finishCloudBuild, makeDeadline, setFinishMarker, startCloudBuild, cloudBuildReadyNow } from '@/lib/cloud-build'
 import { revalidatePath } from 'next/cache'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
@@ -247,7 +247,9 @@ export async function sendTaskToAgent(taskId: string, projectId: string, route: 
   }
 }
 
-export type ApprovePlanResult = { ok: true } | { ok: false; error: string }
+// `pending`: the cloud start was inconclusive (the claim is saved, recovery settles it); the card says so instead of plain success.
+export type ApprovePlanResult = { ok: true; pending?: string } | { ok: false; error: string }
+const CLOUD_START_PENDING = 'Cloud start pending confirmation (recovery will settle it)'
 
 // Approve a Hermes plan from the task card: hands the row to the chosen builder, plan kept.
 // Same compare-and-set as the /queue owner actions. Never throws.
@@ -279,22 +281,26 @@ export async function approvePlan(input: {
     if (row.status !== input.expectedStatus || row.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
 
     const cloud = input.builder === 'claude_cloud'
+    let cloudRepo: string | null = null
     if (cloud) {
       // Before any write, so a refusal never spends the request's one attempt.
       const why = { task_id: row.task_id, builder: input.builder, cloud }
       if (!cloudBuildReadyNow()) return refuse("Cloud builds aren't set up yet", why)
       const { data: project, error: projectError } = await supabase.from('projects').select('repo_url').eq('id', row.project_id).maybeSingle()
       if (projectError) return refuse(`Lookup failed: ${projectError.message}`)
-      if (!repoAllowedNow(project?.repo_url as string | null | undefined)) return refuse("This project's repo isn't on the cloud build allowlist", why)
+      // The canonical repo is fixed on the row in the claim below; start and finishing use that, never projects.repo_url again.
+      cloudRepo = approvedRepoNow(project?.repo_url as string | null | undefined)
+      if (!cloudRepo) return refuse("This project's repo isn't on the cloud build allowlist", why)
     }
 
-    const planned = planOwnerApprovePlan(row, input.builder)
+    const planned = planOwnerApprovePlan(row, input.builder, new Date(), cloudRepo)
     if (!planned.ok) return refuse(planned.reason, { task_id: row.task_id, builder: input.builder, cloud })
     const applied = await applyOwnerAction(supabase, id, input.expectedStatus, input.expectedUpdatedAt, planned.updates, {
       tool, detail: { task_id: row.task_id, ...planned.detail },
     })
     if (!applied.ok) return { ok: false, error: applied.error }
     let startError: string | null = null
+    let pending: string | undefined
     if (cloud) {
       // The start claim is already saved. An unclear failure leaves the row in_progress for recovery (piece 2).
       const started = await startCloudBuild(id, { supabase })
@@ -303,10 +309,11 @@ export async function approvePlan(input: {
         detail: { task_id: row.task_id, cloud: true, outcome: started.ok ? 'started' : started.kind },
       })
       if (!started.ok && started.kind === 'blocked') startError = `Cloud build did not start: ${started.error}`
+      else if (!started.ok) pending = CLOUD_START_PENDING
     }
     if (input.projectId) revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
-    return startError ? { ok: false, error: startError } : { ok: true }
+    return startError ? { ok: false, error: startError } : pending ? { ok: true, pending } : { ok: true }
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }

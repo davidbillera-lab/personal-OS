@@ -248,11 +248,16 @@ describe('the ledger sweep', () => {
     const { sid: healthy } = finished(r, 11)
     const out1 = await run(r)
     expect(out1.swept).toBe(0)
-    expect(ledger(r, healthy).ended_at).toBeNull() // the sweep ran out of its 50 s on the failing rows
-    expect(failing.filter(s => ledger(r, s).last_attempt_at).length).toBeLessThan(10)
-    r.clock.t += 12 * HOUR
-    const out2 = await run(r)
-    expect(out2.swept).toBe(1)
+    expect(ledger(r, healthy).ended_at).toBeNull() // the sweep ran out of its window on the failing rows
+    const tried = () => failing.filter(s => ledger(r, s).last_attempt_at).length
+    expect(tried()).toBeLessThan(10)
+    // Each run starts with the rows never tried, so the failing ones rotate to the back and the healthy row is reached.
+    let swept = 0
+    for (let i = 0; i < 12 && !swept; i++) {
+      r.clock.t += 12 * HOUR
+      swept = (await run(r)).swept
+    }
+    expect(swept).toBe(1)
     expect(ledger(r, healthy).ended_at && ledger(r, healthy).cost_recorded_at).toBeTruthy()
   })
 
@@ -278,7 +283,7 @@ describe('reconcile findings and the orphan scan budget', () => {
   })
 
   it('an orphan scan that never completes raises the alert and still lets the sweep finish its known rows', async () => {
-    const r = rig({ callMs: 10_000 })
+    const r = rig({ callMs: 2000 })
     const { sid } = r.seedBuild(1, { status: 'blocked', cloud_finish_requested_at: null }, { status: 'running' })
     r.setList(() => ({ data: [], nextPage: 'more' }))
     const out = await run(r)
@@ -287,17 +292,15 @@ describe('reconcile findings and the orphan scan budget', () => {
     expect(r.sent.find(t => t.startsWith('Cloud builds: '))).toContain('orphan scan overflow')
   })
 
-  it('a missing cloud credential is reported by name only, and only when there is cloud work', async () => {
-    const env = { ...ENV, CLOUD_BUILD_GITHUB_TOKEN: undefined }
-    const idle = rig({ env })
-    expect((await run(idle)).findings).toEqual([])
-    expect(idle.sent).toEqual([])
-    const busy = rig({ env })
-    busy.seedBuild()
-    const out = await run(busy)
-    expect(out.findings).toEqual(['missing cloud credential: CLOUD_BUILD_GITHUB_TOKEN'])
-    expect(busy.sent[0]).not.toContain(ENV.CLOUD_BUILD_ANTHROPIC_API_KEY!)
-    expect(busy.calls.list).toEqual([]) // it stops before touching Anthropic
+  it('a missing start credential (the builder GitHub token) no longer stops Anthropic cleanup', async () => {
+    // Archiving sessions and recording cost need the Anthropic key, not the token the build session clones with.
+    const r = rig({ env: { ...ENV, CLOUD_BUILD_GITHUB_TOKEN: undefined } })
+    const { sid } = r.seedBuild(1, { status: 'blocked', cloud_finish_requested_at: null }, { status: 'running' })
+    const out = await run(r)
+    expect(out.findings).toEqual([]) // nothing skipped: no phase needs that token
+    expect(out.swept).toBe(1)
+    expect(ledger(r, sid).ended_at && ledger(r, sid).cost_recorded_at).toBeTruthy()
+    expect(r.calls.list).not.toEqual([]) // the orphan scan ran too
   })
 
   it('with CLOUD_BUILD_ENABLED off, reconcile still runs', async () => {

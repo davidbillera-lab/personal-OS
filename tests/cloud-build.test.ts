@@ -97,6 +97,7 @@ function fakeSupabase(handler: (op: Op) => Reply) {
       not: (c: string, _o: string, v: unknown) => { op.filters.push([c, v]); return b },
       or: (v: string) => { op.filters.push(['or', v]); return b },
       upsert: (p: Record<string, unknown>) => { op.op = 'insert'; op.payload = p; return b },
+      abortSignal: () => b,
       maybeSingle: run,
       then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),
     }
@@ -107,7 +108,7 @@ function fakeSupabase(handler: (op: Op) => Reply) {
 
 const REQUEST_ROW = {
   id: ID, title: 'T', request_text: 'R', plan: 'P', project_id: 'proj-1', status: 'in_progress',
-  cloud_start_claimed_at: '2026-11-28T00:00:00Z', cloud_session_id: null as string | null,
+  cloud_start_claimed_at: '2026-11-28T00:00:00Z', cloud_session_id: null as string | null, cloud_repo: 'davidbillera-lab/personal-OS' as string | null,
 }
 const okHandler = (over: Partial<typeof REQUEST_ROW> = {}) => (op: Op): Reply => {
   if (op.table === 'mc_requests' && op.op === 'select') return { data: { ...REQUEST_ROW, ...over } }
@@ -142,7 +143,35 @@ describe('startCloudBuild', () => {
     expect(writeBack).toBeGreaterThan(ledger)
     expect(db.ops[ledger].payload).toMatchObject({ session_id: 'sesn_1', request_id: ID })
     expect(db.ops[writeBack].payload).toMatchObject({ cloud_session_id: 'sesn_1', cloud_branch: `mc-build-${ID}` })
-    expect(db.ops[writeBack].filters).toContainEqual(['cloud_session_id', null])
+    // Guarded by the claim and the state, not just the null session id.
+    expect(db.ops[writeBack].filters).toEqual(expect.arrayContaining([
+      ['cloud_session_id', null], ['status', 'in_progress'], ['cloud_start_claimed_at', '2026-11-28T00:00:00Z'],
+    ]))
+  })
+
+  it('uses the repo fixed at approval (cloud_repo) and never reads the project', async () => {
+    const db = fakeSupabase(op => { if (op.table === 'projects') throw new Error('projects must not be read'); return okHandler({ cloud_repo: 'davidbillera-lab/personal-OS' })(op) })
+    const create = vi.fn(async () => ({ id: 'sesn_1' }))
+    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: READY })
+    expect(res).toEqual({ ok: true, sessionId: 'sesn_1' })
+    expect((create.mock.calls[0] as unknown as [Record<string, any>])[0].resources[0].url).toBe('https://github.com/davidbillera-lab/personal-OS')
+    expect(db.ops.some(o => o.table === 'projects')).toBe(false)
+  })
+
+  it.each([['none recorded', null], ['not allowlisted', 'someone/else']])('blocks without calling Anthropic when the approved repo is %s', async (_n, cloudRepo) => {
+    const db = fakeSupabase(okHandler({ cloud_repo: cloudRepo }))
+    const create = vi.fn()
+    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: READY, finish: { telegram: async () => true } })
+    expect(res).toMatchObject({ ok: false, kind: 'blocked', error: expect.stringMatching(/no approved repo/) })
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('a write-back that matches no row (the request changed under it) leaves it to recovery: unclear, ledger row already written', async () => {
+    const db = fakeSupabase(op => (op.table === 'mc_requests' && op.op === 'update' ? { data: null } : okHandler()(op)))
+    const create = vi.fn(async () => ({ id: 'sesn_9' }))
+    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: READY })
+    expect(res).toMatchObject({ ok: false, kind: 'unclear', error: expect.stringMatching(/recovery will settle it/) })
+    expect(db.ops.some(o => o.table === 'cloud_sessions' && o.op === 'insert')).toBe(true)
   })
 
   it.each([400, 401, 403, 404, 422])('a %i from create blocks the row and writes no ledger row', async status => {
@@ -213,5 +242,18 @@ describe('blockStartFailure', () => {
     const db = fakeSupabase(() => ({}))
     await blockStartFailure(db.client, ID, 'x', { telegram: async () => true })
     expect(db.ops[0].filters).toEqual(expect.arrayContaining([['id', ID], ['status', 'in_progress'], ['cloud_session_id', null]]))
+  })
+
+  it('reports false when its write matched no row, and true when it did', async () => {
+    expect(await blockStartFailure(fakeSupabase(() => ({ data: null })).client, ID, 'x', { telegram: async () => true })).toBe(false)
+    expect(await blockStartFailure(fakeSupabase(() => ({ data: null, error: { message: 'down' } })).client, ID, 'x', { telegram: async () => true })).toBe(false)
+    expect(await blockStartFailure(fakeSupabase(() => ({ data: { id: ID } })).client, ID, 'x', { telegram: async () => true })).toBe(true)
+  })
+
+  it('a clear start failure whose write matched no row is reported unclear, not blocked', async () => {
+    const db = fakeSupabase(op => (op.table === 'mc_requests' && op.op === 'update' ? { data: null } : okHandler()(op)))
+    const create = vi.fn(async () => { throw Object.assign(new Error('nope'), { status: 400 }) })
+    const res = await startCloudBuild(ID, { supabase: db.client, client: fakeClient(create), env: READY, finish: { telegram: async () => true } })
+    expect(res).toMatchObject({ ok: false, kind: 'unclear' })
   })
 })

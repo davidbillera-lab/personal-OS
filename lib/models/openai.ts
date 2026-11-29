@@ -10,7 +10,7 @@ function client() {
 export async function callOpenAI(
   prompt: string,
   model: string,
-  options?: { system?: string; max_tokens?: number }
+  options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
 ): Promise<AdapterResponse> {
   const messages: OpenAI.Chat.ChatCompletionMessageParam[] = []
   if (options?.system) messages.push({ role: 'system', content: options.system })
@@ -19,7 +19,7 @@ export async function callOpenAI(
   // gpt-5+ reasoning models reject max_tokens and spend part of the budget on reasoning.
   const limit = options?.max_tokens ?? 1024
   const tokenField = /^gpt-([5-9]|\d{2})/.test(model) ? { max_completion_tokens: limit } : { max_tokens: limit }
-  const response = await client().chat.completions.create({ model, messages, ...tokenField })
+  const response = await client().chat.completions.create({ model, messages, ...tokenField }, options?.signal ? { signal: options.signal } : undefined)
 
   return {
     text: response.choices[0]?.message?.content ?? '',

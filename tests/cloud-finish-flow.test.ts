@@ -5,7 +5,7 @@ vi.mock('@/lib/supabase', () => ({ createAdminSupabaseClient: () => { throw new 
 
 import { closeOutSession, defaultFinishDeps, finishCloudBuild, makeDeadline, uuidV5 } from '@/lib/cloud-build'
 import {
-  BASE, ENV, HEAD, MAIN2, REPO, T0, baseTree, diffOf, ent, headTree, hunk, iso, rig, summaryText, uid, type Rig,
+  BASE, ENV, HEAD, MAIN2, REPO, T0, baseTree, diffOf, ent, headTree, iso, rig, sha1, summaryText, uid, type Rig,
 } from './helpers/cloud-rig'
 
 const ID = uid(1)
@@ -323,7 +323,11 @@ describe('step 6: review input and the merge gate', () => {
   it('a diff over 300,000 characters goes to the reviewer unclipped and its refusal blocks', async () => {
     const r = rig()
     r.seedBuild()
-    const big = `${hunk('lib/a.ts')}${'+'.repeat(300_001)}\n`
+    // A real big change: lib/a.ts becomes 300,001 characters, and the diff really produces it (so the proof passes).
+    const bigText = `${'x'.repeat(300_000)}\n`
+    r.g.blobs.set(sha1(bigText), Buffer.from(bigText))
+    setHead(r, [ent('lib/a.ts', sha1(bigText)), ent('package.json', 'p1'), ent('vercel.json', 'v1')])
+    const big = `diff --git a/lib/a.ts b/lib/a.ts\nindex 1..2 100644\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1 +1 @@\n-a\n+${bigText}`
     r.g.diff = big
     let seen = ''
     const spy = vi.fn(async (a: any) => { seen = a.diff; return { error: 'The diff is 300,030 characters, over the 300,000 limit.' } })
@@ -377,8 +381,10 @@ describe('step 6: review input and the merge gate', () => {
   it('out of time before the first call never writes an outcome', async () => {
     const r = rig()
     r.seedBuild()
-    expect(await fin(r, ID, makeDeadline(r.clock.t - 275_000))).toEqual({ state: 'deferred', why: 'deadline' })
-    expect(r.row(ID)).toMatchObject({ status: 'in_progress', cloud_outcome: null, cloud_finish_lease_id: null })
+    // Too little time to checkpoint and release: nothing is claimed at all (no lease, no calls), and no outcome.
+    expect(await fin(r, ID, makeDeadline(r.clock.t - 275_000))).toEqual({ state: 'deferred', why: 'no_time' })
+    expect(r.row(ID)).toMatchObject({ status: 'in_progress', cloud_outcome: null, cloud_finish_lease_id: null, cloud_finish_lease_at: null })
+    expect(r.calls.get).toEqual([])
     expect(r.sent).toEqual([])
   })
 

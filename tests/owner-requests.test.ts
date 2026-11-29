@@ -230,10 +230,11 @@ describe('planOwnerApprovePlan', () => {
   describe('claude_cloud', () => {
     const cloudRow = { ...planned, task_id: 'task-1' }
     it('takes the start claim in the same update and maps to claude', () => {
-      const p = planOwnerApprovePlan(cloudRow, 'claude_cloud', NOW)
+      const p = planOwnerApprovePlan(cloudRow, 'claude_cloud', NOW, 'owner/name')
       expect(p).toMatchObject({
         ok: true,
-        updates: { status: 'in_progress', assigned_to: 'claude', preferred_worker: 'claude', phase: null, cloud_start_claimed_at: NOW.toISOString() },
+        // The approved repo is fixed on the row in the same update as the claim.
+        updates: { status: 'in_progress', assigned_to: 'claude', preferred_worker: 'claude', phase: null, cloud_start_claimed_at: NOW.toISOString(), cloud_repo: 'owner/name' },
         detail: { builder: 'claude_cloud', cloud: true },
       })
     })
@@ -242,6 +243,9 @@ describe('planOwnerApprovePlan', () => {
         const p = planOwnerApprovePlan({ ...cloudRow, cloud_start_claimed_at: NOW.toISOString() }, b)
         expect(p).toEqual({ ok: false, reason: 'Cloud builds are one attempt per request; submit a new request to retry' })
       }
+    })
+    it('refuses a cloud approval with no approved repo', () => {
+      expect(planOwnerApprovePlan(cloudRow, 'claude_cloud', NOW).ok).toBe(false)
     })
     it('refuses a request with no linked task', () => {
       expect(planOwnerApprovePlan({ ...planned, task_id: null }, 'claude_cloud').ok).toBe(false)

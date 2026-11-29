@@ -1,3 +1,5 @@
+import { gitBlobSha } from '@/lib/review-diff'
+
 export async function fetchGitHubDiff(commitUrl: string): Promise<string> {
   const match = commitUrl.match(/github\.com\/([^/]+)\/([^/]+)\/commit\/([a-f0-9]+)/i)
   if (!match) throw new Error(`Invalid GitHub commit URL: ${commitUrl}`)
@@ -113,6 +115,20 @@ export async function readMergeBase(repo: string, base: string, head: string, op
   const cmp = await ghJson<{ merge_base_commit?: { sha?: string } }>(
     `/repos/${repo}/compare/${encodeURIComponent(base)}...${head}?per_page=1`, opts, true)
   return cmp?.merge_base_commit?.sha ?? null
+}
+
+// Exact bytes of a git blob by sha (base64 body). Checks the byte length and re-hashes the bytes, so a wrong or
+// truncated body throws instead of being trusted. Used to prove the reviewer's diff (lib/review-diff.ts).
+export async function readBlob(repo: string, sha: string, opts: GhOpts = {}): Promise<Buffer> {
+  assertRepo(repo)
+  if (!SHA_RE.test(sha)) throw new Error('blob read needs a full 40-character sha')
+  const b = await ghJson<{ content?: string; encoding?: string; size?: number }>(`/repos/${repo}/git/blobs/${sha}`, opts)
+  if (!b || b.encoding !== 'base64' || typeof b.content !== 'string') throw new GitHubHttpError(422, 'GitHub returned a blob in an unexpected form')
+  const bytes = Buffer.from(b.content, 'base64')
+  if ((typeof b.size === 'number' && b.size !== bytes.byteLength) || gitBlobSha(bytes) !== sha) {
+    throw new GitHubHttpError(422, 'GitHub returned a blob that does not match its sha')
+  }
+  return bytes
 }
 
 export type GitTreeEntry = { path: string; mode: string; type: string; sha: string }

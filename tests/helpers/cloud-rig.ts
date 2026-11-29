@@ -3,6 +3,7 @@
 // uses, plus a stateful Anthropic and GitHub world on a fake clock. Not a test file (vitest only runs *.test.ts).
 import { GitHubHttpError, reviewBranchFor, type PullInfo } from '@/lib/github'
 import type { CloudApi, FinishDeps, SessionLite } from '@/lib/cloud-build'
+import { gitBlobSha } from '@/lib/review-diff'
 
 export const T0 = Date.parse('2026-11-28T12:00:00Z')
 export const HEAD = 'a'.repeat(40)
@@ -12,7 +13,7 @@ export const AGENT = 'agent_1'
 export const REPO = 'davidbillera-lab/personal-OS'
 export const ENV: Record<string, string | undefined> = {
   CLOUD_BUILD_ANTHROPIC_API_KEY: 'k1', CLOUD_BUILD_GITHUB_TOKEN: 'k2', CLOUD_BUILD_REVIEW_TOKEN: 'k3', CLOUD_BUILD_AGENT_ID: AGENT,
-  CLOUD_BUILD_ENVIRONMENT_ID: 'env_1', CLOUD_BUILD_WEBHOOK_SECRET: 'k4', CLOUD_BUILD_REPOS: REPO,
+  CLOUD_BUILD_ENVIRONMENT_ID: 'env_1', CLOUD_BUILD_WEBHOOK_SECRET: 'k4', CLOUD_BUILD_REPOS: REPO, GITHUB_PAT: 'k5',
 }
 export const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 export const iso = (t: number) => new Date(t).toISOString()
@@ -24,7 +25,9 @@ export type Row = Record<string, any>
 export type Fault = (table: string, mode: string, patch: any) => string | null
 const PK: Record<string, string> = { cloud_sessions: 'session_id', cloud_build_events: 'event_id' }
 
-export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault } = {}) {
+// `hang`: return true to make this one operation never answer on its own; it resolves with an abort error when the
+// caller's abortSignal fires (the way supabase-js reports a timed-out request). The callback should consume itself.
+export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang?: (table: string, mode: string, patch: any) => boolean } = {}) {
   const from = (name: string) => {
     const rows = (tables[name] ??= [])
     const pk = PK[name] ?? 'id'
@@ -32,6 +35,7 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault } = {
     let patch: any
     let sort: { col: string; asc: boolean; nullsFirst: boolean } | null = null
     let max = Infinity
+    let signal: AbortSignal | null = null
     const filters: Array<(r: Row) => boolean> = []
     const cmp = (r: Row, c: string, op: string, v: string) => {
       if (op === 'is') return r[c] == null
@@ -62,6 +66,15 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault } = {
       }
       return { data: hit.slice(0, max).map(r => ({ ...r })), error: null }
     }
+    const settle = (): Promise<{ data: any; error: any }> => {
+      if (opts.hang?.(name, mode, patch)) {
+        return new Promise(resolve => {
+          const done = () => resolve({ data: null, error: { message: 'AbortError: The operation was aborted' } })
+          if (signal?.aborted) done(); else signal?.addEventListener('abort', done)
+        })
+      }
+      return Promise.resolve(run())
+    }
     const b: any = {
       select: () => b,
       insert: (p: any) => { mode = 'insert'; patch = p; return b },
@@ -69,7 +82,13 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault } = {
       update: (p: any) => { mode = 'update'; patch = p; return b },
       eq: (c: string, v: unknown) => { filters.push(r => r[c] === v); return b },
       is: (c: string, v: unknown) => { filters.push(r => (v === null ? r[c] == null : r[c] === v)); return b },
-      not: (c: string, op: string, v: unknown) => { if (op !== 'is' || v !== null) throw new Error('fake: not'); filters.push(r => r[c] != null); return b },
+      not: (c: string, op: string, v: unknown) => {
+        if (op === 'in' && typeof v === 'string') { const set = v.replace(/^\(|\)$/g, '').split(',').filter(Boolean); filters.push(r => !set.includes(String(r[c]))); return b }
+        if (op !== 'is' || v !== null) throw new Error('fake: not')
+        filters.push(r => r[c] != null)
+        return b
+      },
+      abortSignal: (sg: AbortSignal) => { signal = sg; return b },
       lt: (c: string, v: string) => { filters.push(r => r[c] != null && r[c] < v); return b },
       in: (c: string, vs: unknown[]) => { filters.push(r => vs.includes(r[c])); return b },
       or: (s: string) => {
@@ -79,8 +98,8 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault } = {
       },
       order: (col: string, o: { ascending?: boolean; nullsFirst?: boolean } = {}) => { sort = { col, asc: o.ascending !== false, nullsFirst: !!o.nullsFirst }; return b },
       limit: (n: number) => { max = n; return b },
-      maybeSingle: () => { const r = run(); return Promise.resolve({ data: Array.isArray(r.data) ? (r.data[0] ?? null) : r.data, error: r.error }) },
-      then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(run()).then(res, rej),
+      maybeSingle: () => settle().then(r => ({ data: Array.isArray(r.data) ? (r.data[0] ?? null) : r.data, error: r.error })),
+      then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => settle().then(res, rej),
     }
     return b
   }
@@ -90,8 +109,13 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault } = {
 // ---- diff / tree / summary fixtures ---------------------------------------------------------------
 
 export const ent = (path: string, sha: string, mode = '100644', type = 'blob') => ({ path, sha, mode, type })
-export const baseTree = () => [ent('lib/a.ts', '1'), ent('package.json', 'p1'), ent('vercel.json', 'v1')]
-export const headTree = () => [ent('lib/a.ts', '2'), ent('package.json', 'p1'), ent('vercel.json', 'v1')]
+// lib/a.ts is "a\n" at base and "b\n" at head: the one-hunk diff below really turns one into the other, so the
+// review-input proof (lib/review-diff.ts) passes on the happy path. Blob ids are real git ids.
+export const sha1 = (text: string) => gitBlobSha(Buffer.from(text, 'utf8'))
+export const A1 = sha1('a\n')
+export const A2 = sha1('b\n')
+export const baseTree = () => [ent('lib/a.ts', A1), ent('package.json', 'p1'), ent('vercel.json', 'v1')]
+export const headTree = () => [ent('lib/a.ts', A2), ent('package.json', 'p1'), ent('vercel.json', 'v1')]
 export const hunk = (path: string) => `diff --git a/${path} b/${path}\nindex 1..2 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-a\n+b\n`
 export const diffOf = (paths: string[]) => paths.map(hunk).join('')
 export const summaryText = (o: { head?: string; notes?: string; tests?: string; changed?: string } = {}) =>
@@ -109,8 +133,8 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
     mc_requests: [], cloud_sessions: [], model_costs: [], cloud_build_events: [], tasks: [{ id: 't1', codex_qc_status: null }],
     projects: [{ id: 'p1', repo_url: `https://github.com/${REPO}` }],
   }
-  const x: any = { clock, tick, tables, env: o.env ?? ENV, fault: null as Fault | null }
-  x.db = memDb(tables, { fault: (t, m, p) => x.fault?.(t, m, p) ?? null })
+  const x: any = { clock, tick, tables, env: o.env ?? ENV, fault: null as Fault | null, hang: null as null | ((t: string, m: string, p: any) => boolean) }
+  x.db = memDb(tables, { fault: (t, m, p) => x.fault?.(t, m, p) ?? null, hang: (t, m, p) => x.hang?.(t, m, p) ?? false })
 
   // Anthropic
   const sessions = new Map<string, any>()
@@ -142,33 +166,41 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
   // GitHub
   const g = {
     branches: new Map<string, string>([['main', BASE]]),
+    blobs: new Map<string, Buffer>([[A1, Buffer.from('a\n')], [A2, Buffer.from('b\n')]]),
+    repos: new Set<string>(),
     trees: new Map<string, { entries: any[]; truncated: boolean }>([[BASE, { entries: baseTree(), truncated: false }], [HEAD, { entries: headTree(), truncated: false }]]),
     mergeBase: BASE as string | null,
     diff: diffOf(['lib/a.ts']) as string | Error,
     prs: [] as Array<PullInfo & { title?: string; body?: string }>,
     statuses: [] as Array<{ sha: string; state: string; description: string }>,
-    calls: { branchHead: [] as string[], mergeBase: 0, tree: [] as string[], compare: [] as Array<[string, string]>, writes: [] as string[] },
+    calls: { branchHead: [] as string[], mergeBase: 0, tree: [] as string[], compare: [] as Array<[string, string]>, writes: [] as string[], blobs: [] as string[] },
     faults: new Set<string>(),
     onPr: null as null | (() => void),
   }
   const crash = (k: string) => { if (g.faults.delete(k)) throw new Error(`crash:${k}`) }
   const github: FinishDeps['github'] = {
-    branchHead: async (_r, branch) => { tick(callMs); g.calls.branchHead.push(branch); return g.branches.get(branch) ?? null },
-    mergeBase: async () => { tick(callMs); g.calls.mergeBase++; return g.mergeBase },
-    tree: async (_r, sha) => {
-      tick(callMs); g.calls.tree.push(sha)
+    branchHead: async (r, branch) => { tick(callMs); g.repos.add(r); g.calls.branchHead.push(branch); return g.branches.get(branch) ?? null },
+    mergeBase: async r => { tick(callMs); g.repos.add(r); g.calls.mergeBase++; return g.mergeBase },
+    blob: async (r, sha) => {
+      tick(callMs); g.repos.add(r); g.calls.blobs.push(sha)
+      const b = g.blobs.get(sha)
+      if (!b) throw new GitHubHttpError(404, 'no such blob')
+      return b
+    },
+    tree: async (r, sha) => {
+      tick(callMs); g.repos.add(r); g.calls.tree.push(sha)
       const t = g.trees.get(sha)
       if (!t) throw new Error(`fake: no tree for ${sha}`)
       return t
     },
-    compareDiff: async (_r, base, head) => {
-      tick(callMs); g.calls.compare.push([base, head]); crash('compare')
+    compareDiff: async (r, base, head) => {
+      tick(callMs); g.repos.add(r); g.calls.compare.push([base, head]); crash('compare')
       if (g.diff instanceof Error) throw g.diff
       return g.diff
     },
-    pulls: async (_r, branch) => { tick(callMs); return g.prs.filter(p => p.head_ref === branch) },
+    pulls: async (r, branch) => { tick(callMs); g.repos.add(r); return g.prs.filter(p => p.head_ref === branch) },
     write: async (op: any, ctx: any) => {
-      tick(callMs); g.calls.writes.push(op.kind)
+      tick(callMs); g.repos.add(ctx.repo); g.calls.writes.push(op.kind)
       const rb = reviewBranchFor(ctx.requestId)
       if (op.kind === 'create_ref') {
         if (g.branches.has(rb)) throw new GitHubHttpError(422, 'Reference already exists')
@@ -209,8 +241,8 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
     const sid = `sess_${k}`
     tables.mc_requests.push({
       id, title: `Build ${k}`, request_text: 'SECRET-REQUEST-TEXT @everyone', plan: 'SECRET-PLAN', project_id: 'p1', task_id: 't1', status: 'in_progress',
-      cloud_start_claimed_at: iso(T0 - 600_000), cloud_session_id: sid, cloud_branch: `mc-build-${id}`, cloud_head_sha: null, cloud_base_sha: null,
-      cloud_finish_requested_at: iso(T0 - 1000), cloud_finish_lease_id: null, cloud_finish_lease_at: null,
+      cloud_start_claimed_at: iso(T0 - 600_000), cloud_repo: REPO, cloud_session_id: sid, cloud_branch: `mc-build-${id}`, cloud_head_sha: null, cloud_base_sha: null,
+      cloud_finish_requested_at: iso(T0 - 1000), cloud_finish_lease_id: null, cloud_finish_lease_at: null, cloud_probed_at: null,
       cloud_paths_checked_at: null, cloud_paths: null, cloud_qc: null, cloud_pr_url: null, cloud_notified_at: null, cloud_outcome: null,
       blocker: null, result_summary: null,
       ...over,
@@ -233,7 +265,7 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
     setList: (f: typeof listImpl) => { listImpl = f },
   })
   return x as {
-    clock: { t: number }; tick: (ms: number) => void; tables: Record<string, Row[]>; env: Record<string, string | undefined>; fault: Fault | null; db: any
+    clock: { t: number }; tick: (ms: number) => void; tables: Record<string, Row[]>; env: Record<string, string | undefined>; fault: Fault | null; hang: null | ((t: string, m: string, p: any) => boolean); db: any
     sessions: Map<string, any>; calls: typeof calls; hooks: typeof hooks; api: CloudApi; g: typeof g; github: FinishDeps['github']; qc: typeof qc
     sent: string[]; tg: { ok: boolean }; deps: (over?: Partial<FinishDeps>) => FinishDeps
     seedBuild: (k?: number, over?: Row, session?: Row) => { id: string; sid: string }

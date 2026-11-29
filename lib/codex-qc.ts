@@ -48,12 +48,15 @@ function isModelUnavailable(err: unknown): boolean {
     || /model.*(does not exist|not found|not available|do not have access)/i.test(e?.message ?? '')
 }
 
+const CANCELLED = 'The review was cancelled.'
+
 export type QcResult =
   | { status: 'passed' | 'issues_found' | 'loop_detected'; notes: string; model: string; verdict: QcVerdict | null; error?: undefined }
   | { error: string }
 
 // reviewedSha: the immutable head the diff was taken at (PR reviews), recorded in the report.
-async function runQc(taskId: string, projectId: string, diff: string, commitUrl: string | undefined, rerun: boolean, reviewedSha?: string): Promise<QcResult> {
+async function runQc(taskId: string, projectId: string, diff: string, commitUrl: string | undefined, rerun: boolean, reviewedSha?: string, signal?: AbortSignal): Promise<QcResult> {
+  if (signal?.aborted) return { error: CANCELLED }
   if (!diff.trim()) return { error: 'The diff is empty; nothing to review.' }
   if (diff.length > MAX_DIFF_CHARS) {
     return { error: `The diff is ${diff.length.toLocaleString()} characters, over the ${MAX_DIFF_CHARS.toLocaleString()} limit. Review it with /CodexQC locally or split the PR.` }
@@ -74,7 +77,7 @@ async function runQc(taskId: string, projectId: string, diff: string, commitUrl:
   if (!claimed) return { error: 'A QC review is already running for this task. Wait for it to finish, then re-run.' }
 
   try {
-    return await reviewAndRecord(supabase, task, runId, taskId, projectId, diff, commitUrl, rerun, reviewedSha)
+    return await reviewAndRecord(supabase, task, runId, taskId, projectId, diff, commitUrl, rerun, reviewedSha, signal)
   } finally {
     await supabase.from('tasks').update({ codex_qc_run_started_at: null }).eq('id', taskId).eq('codex_qc_run_id', runId)
   }
@@ -82,12 +85,12 @@ async function runQc(taskId: string, projectId: string, diff: string, commitUrl:
 
 async function reviewAndRecord(
   supabase: ReturnType<typeof createAdminSupabaseClient>, task: { generated_spec: string | null; codex_qc_status: string | null },
-  runId: string, taskId: string, projectId: string, diff: string, commitUrl: string | undefined, rerun: boolean, reviewedSha?: string,
+  runId: string, taskId: string, projectId: string, diff: string, commitUrl: string | undefined, rerun: boolean, reviewedSha?: string, signal?: AbortSignal,
 ): Promise<QcResult> {
   const prompt = `Original spec:\n${task.generated_spec ?? '(no spec recorded)'}\n\nChange under review: ${commitUrl ?? 'not provided'}\n\nGit diff:\n${diff}`
   const call = (model: string) => routeTask({
     prompt, system: REVIEWER_PROMPT, complexity_tier: 4, model, no_fallback: true, max_tokens: MAX_REPORT_TOKENS,
-    purpose: rerun ? 'codex_qc_rerun' : 'codex_qc', project_id: projectId, task_id: taskId, supabase,
+    purpose: rerun ? 'codex_qc_rerun' : 'codex_qc', project_id: projectId, task_id: taskId, supabase, signal,
   })
   let result: Awaited<ReturnType<typeof routeTask>>
   try {
@@ -98,8 +101,12 @@ async function reviewAndRecord(
       result = await call(QC_FALLBACK_MODEL)
     }
   } catch (err) {
+    if (signal?.aborted) return { error: CANCELLED }
     return { error: err instanceof Error ? err.message : 'QC model call failed' }
   }
+
+  // A cancelled run (the caller timed out) must not publish anything: no verdict, no status, no board, no revalidate.
+  if (signal?.aborted) return { error: CANCELLED }
 
   // A report cut off at the token cap can carry a SHIP header without its findings: never record it.
   if (result.finish_reason && result.finish_reason !== 'stop') {
@@ -128,8 +135,9 @@ async function reviewAndRecord(
   return { status: finalStatus, notes, model: result.model, verdict }
 }
 
-export function runCodexQCCore(taskId: string, projectId: string, diff: string, commitUrl?: string, reviewedSha?: string) {
-  return runQc(taskId, projectId, diff, commitUrl, false, reviewedSha)
+// `signal` (optional): abort cancels the provider call; an aborted run writes nothing but still releases its own lease.
+export function runCodexQCCore(taskId: string, projectId: string, diff: string, commitUrl?: string, reviewedSha?: string, signal?: AbortSignal) {
+  return runQc(taskId, projectId, diff, commitUrl, false, reviewedSha, signal)
 }
 
 // Re-run keeps loop detection: issues_found twice in a row becomes loop_detected.
