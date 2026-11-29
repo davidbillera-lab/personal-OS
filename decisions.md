@@ -939,3 +939,67 @@ Containment confirmed end to end: new key generated client-side via CSPRNG and n
 - What we give up: per-run cloud spend and some control over the sandbox.
 
 **Made by:** David (option A, on Claude's recommendation)
+
+### 2026-11-29 — Step 3 pieces 1–2 (cloud builds): how sessions end, and the SDK pin
+
+**Decision:** Cloud builds run on Claude Managed Agents through `@anthropic-ai/sdk` 1.14 (bumped from 0.95.1 for the typed session budget, `list_cost` and `budget_reached`). A session is ended with `user.interrupt` (only if running), then `sessions.archive`, then a re-fetch. `sessions.list` is always called with `include_archived: true`, and `mc_request_id` is matched client-side. Session creation uses `maxRetries: 0`.
+
+**Reasoning:**
+- SDK 1.14 has no terminate or cancel call, and `sessions.list` has no metadata filter and hides archived sessions by default (checked in the SDK source).
+- A retried create could launch a second paid session, so creation is never retried; recovery discovers sessions instead.
+- Archive-after-interrupt is unverified live and is settled at the smoke check. If archive refuses, close-out leaves `ended_at` null and retries, and the 24 h report fires.
+
+**Made by:** David / Claude
+
+### 2026-11-29 — Step 3: what the cloud review gate binds, and in what order
+
+**Decision:**
+- The repo is snapshotted at approval (`mc_requests.cloud_repo`, migration 034). Nothing after the claim re-reads `projects.repo_url`.
+- The reviewer gets the compare diff only after a whole-change proof: every changed file is rebuilt from its base blob plus the exact diff, and its git blob sha and mode must match the pushed tree. The verified input is checkpointed (`cloud_review_input`, migration 035), keyed by repo, base and head.
+- Step 7 order: validate any existing PR, open the draft, save its URL, then post `mc/codex-qc` naming the reviewed range.
+- A cloud SHIP completes the task only after the request's `awaiting_approval` outcome is saved, and only while the task's `codex_qc_run_id` is that cloud review's run.
+
+**Reasoning:**
+- CodexQC rounds 1–3 on PR #54 showed each weaker version could let a review or a pass mark cover something other than what merges: a changed project URL, a diff missing hunks or mode changes, a green mark on a commit with no PR, a local review completing a cloud task.
+- A failure after the PR exists leaves the PR with no status, which the merge rule reads as unreviewed: the safe direction.
+- What we give up: binary files, non-UTF-8 text and more than 100 changed files fail closed (blocked with a reason). Piece 3 decides per case (spec § Handle during the build, item 5).
+
+**Consequence:** The `mc/codex-qc` status is per commit, not per PR. What ties it to the PR is that the review branch is server-created at the reviewed sha and builder-immutable (ruleset `mc-review-refs`, verified in piece 0b), plus David merging by the merge rule. Don't describe it as a stronger guarantee, and don't move the status write before the PR write.
+
+**Made by:** David / Claude
+
+### 2026-11-29 — Step 3: reconcile timing budget and "errors never become outcomes"
+
+**Decision:** The cron reconcile runs in a 280 s deadline: ledger sweep 20 s, orphan scan 10 s, probes and stall cleanup 10 + their own window, the review slot 210 s (reviewer admission 150 s + six pre-review calls capped at 10 s each), start recovery 20 s. A slot call that fails at its 10 s cap is retried in the same run at the normal 20 s cap. Every database call goes through `boundedDb`. A timeout, 5xx, rate limit, abort or database error always defers; only a definitive answer becomes an outcome. A finish that keeps deferring is reported after 24 h, never auto-blocked. Each phase needs only its own credentials.
+
+**Reasoning:**
+- Counting every call on the reviewer's path at 20 s gives 320 s, over the limit, so the slot caps calls at 10 s. Without the same-run retry, calls taking 10–20 s would defer a request on every run.
+- Turning a transient error into "blocked" throws away a paid build; turning it into nothing hides stuck work. Deferring plus the 24 h report does neither.
+
+**Consequence:** Changing any phase window or call cap means redoing the arithmetic comment in `lib/cloud-build.ts` (search `REVIEW_SLOT_MIN_MS`). Keep the sum under 280 s.
+
+**Made by:** David / Claude
+
+### 2026-11-29 — CodexQC loop on large code PRs: pre-review audit, then merge without round N+1
+
+**Decision:** On PR #54, CodexQC returned FIX-FIRST three rounds running. From round 2 the fix legs also ran a pre-review audit: every function was checked against the 11 patterns the reviewer kept raising, with decision comments at deliberate limits (the reviewer sees the diff, not the spec). After round 3 the code merged without a fourth round, because cloud builds stay off until piece 0b and the smoke check plus two live runs are the real gate. Any later round's findings go to piece 3.
+
+**Reasoning:**
+- Blocking findings narrowed each round (wrong repo or incomplete review in round 1, rare interleavings by round 3), but a reviewer this thorough will keep finding edge cases in about 6,000 lines of retry and recovery code.
+- Deferring an item that could leave a build stuck got it escalated to blocking the next round. Rule since: nothing that can leave a request or session with no path to a final state, or spend money unseen, is deferred.
+- The relay stop-loss (3 sessions) was exceeded (piece 1, three piece 2 legs, three fix legs). David re-scoped explicitly at each fix leg.
+
+**Consequence:** For a future large PR, put the audit patterns into the first build brief, not after round 1. They are:
+- side effects before the gate;
+- reported before durable;
+- transient vs terminal errors;
+- starvation and shared caps;
+- budget arithmetic;
+- mutable inputs;
+- proof completeness;
+- concurrency and replay;
+- cancellation;
+- credential gating;
+- deliberate boundaries, which get a decision comment.
+
+**Made by:** David (on Claude's recommendation)
