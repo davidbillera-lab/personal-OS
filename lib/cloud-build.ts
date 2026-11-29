@@ -149,21 +149,10 @@ export async function blockStartFailure(
   try {
     const deps = defaultFinishDeps({ ...finish, supabase })
     const now = deps.now()
-    const nowIso = new Date(now).toISOString()
-    // No session was created, so there is no cost to report: the outcome is complete without the ledger.
-    const outcome = composeOutcome({ status: 'blocked', reason: `Cloud build did not start: ${message}` }, { id: requestId, title, costs: [] })
-    const { data: marked, error } = await supabase.from('mc_requests')
-      .update({ cloud_finish_requested_at: nowIso, cloud_outcome: outcome, updated_at: nowIso })
-      .eq('id', requestId).eq('status', 'in_progress').is('cloud_session_id', null).is('cloud_outcome', null)
-      .select('id').maybeSingle()
-    if (error) { console.error('[cloud-build] could not record start failure:', error.message); return false }
-    if (!marked) {
-      // Saved by an earlier call (a retried start): that outcome stands and is replayed below. Anything else: not recorded.
-      const { data: cur, error: curErr } = await supabase.from('mc_requests').select('status,cloud_session_id,cloud_outcome').eq('id', requestId).maybeSingle()
-      if (curErr || !cur || cur.cloud_session_id || !cur.cloud_outcome) return false
-      if (cur.status !== 'in_progress') return true // already finished
-    }
+    const saved = await saveNoSessionOutcome(supabase, requestId, `Cloud build did not start: ${message}`, title, now)
+    if (saved === 'lost') return false
     recorded = true // the outcome is on the row: from here recovery replays it even if this run cannot
+    if (saved === 'finished') return true
     const leaseId = deps.uuid()
     const row = await claimFinishLease(supabase, requestId, leaseId, now)
     if (!row) return true // whoever holds the lease (or recovery) replays it
@@ -179,6 +168,30 @@ export async function blockStartFailure(
     console.error('[cloud-build] could not record start failure:', err instanceof Error ? err.message : err)
     return recorded
   }
+}
+
+// The one transition that settles a request with no session: marker and outcome in one conditional write, only on a row
+// still in_progress with no session AND no outcome. Adoption (start write-back, start recovery) is guarded by the same two
+// columns, so exactly one of them wins: a settlement that loses ('lost', a session was attached) leaves the row to the
+// regular finisher; an adoption that loses leaves its session as an extra, which the close-out ends. No session means no
+// cost to report, so the outcome is complete without the ledger. 'saved' = this call wrote it; 'pending' = an earlier call
+// saved it and it still needs replaying; 'finished' = already settled. A database error throws.
+export async function saveNoSessionOutcome(
+  sb: SupabaseClient, requestId: string, reason: string, title: string | null, nowMs: number,
+): Promise<'saved' | 'pending' | 'finished' | 'lost'> {
+  const nowIso = new Date(nowMs).toISOString()
+  const outcome = composeOutcome({ status: 'blocked', reason }, { id: requestId, title, costs: [] })
+  const { data: marked, error } = await sb.from('mc_requests')
+    .update({ cloud_finish_requested_at: nowIso, cloud_outcome: outcome, updated_at: nowIso })
+    .eq('id', requestId).eq('status', 'in_progress').is('cloud_session_id', null).is('cloud_outcome', null)
+    .select('id').maybeSingle()
+  if (error) throw new Error(`Could not save the outcome: ${error.message}`)
+  if (marked) return 'saved'
+  // Saved by an earlier call (a retried start): that outcome stands and is replayed. A session on the row: we lost.
+  const { data: cur, error: curErr } = await sb.from('mc_requests').select('status,cloud_session_id,cloud_outcome').eq('id', requestId).maybeSingle()
+  if (curErr) throw new Error(`Could not read the request: ${curErr.message}`)
+  if (!cur || cur.cloud_session_id || !cur.cloud_outcome) return 'lost'
+  return cur.status === 'in_progress' ? 'pending' : 'finished'
 }
 
 // Never throws and never re-creates: a second call on a row that already has a session returns that session.
@@ -200,10 +213,12 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
 
   try {
     const { data: row, error: rowErr } = await supabase.from('mc_requests')
-      .select('id,title,request_text,plan,project_id,status,cloud_start_claimed_at,cloud_session_id,cloud_repo')
+      .select('id,title,request_text,plan,project_id,status,cloud_start_claimed_at,cloud_session_id,cloud_repo,cloud_outcome')
       .eq('id', requestId).maybeSingle()
     if (rowErr || !row) return unclear(`Lookup failed: ${rowErr?.message ?? 'request not found'}`)
     if (row.cloud_session_id) return { ok: true, sessionId: row.cloud_session_id as string }
+    // Already settled with no session (a recorded start failure, or recovery's "not found"): never start a paid session.
+    if (row.cloud_outcome) return { ok: false, kind: 'blocked', error: String((row.cloud_outcome as StoredOutcome).reason) }
     if (!row.cloud_start_claimed_at || row.status !== 'in_progress') return unclear('Request has no start claim')
 
     // The repo fixed at approval. projects.repo_url is never read here: it may have changed since.
@@ -255,9 +270,10 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
         latest_progress: 'Cloud build running.',
         updated_at: new Date().toISOString(),
       })
-      // Guarded by the claim and the state, so a request another action has since changed is never stamped running.
+      // Guarded by the claim and the state, so a request another action has since changed is never stamped running, and
+      // by no saved outcome, so it cannot attach a session to a row already settled with no session (saveNoSessionOutcome).
       // No row matched = leave it to recovery (the ledger row above already names the session).
-      .eq('id', requestId).eq('status', 'in_progress').eq('cloud_start_claimed_at', claimedAt).is('cloud_session_id', null)
+      .eq('id', requestId).eq('status', 'in_progress').eq('cloud_start_claimed_at', claimedAt).is('cloud_session_id', null).is('cloud_outcome', null)
       .select('id').maybeSingle()
     if (setErr || !won) return unclear(`Session started but the request write did not apply (${setErr?.message ?? 'the row changed'}); recovery will settle it`)
     return { ok: true, sessionId: session.id }
@@ -270,9 +286,12 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
 
 // ---- time: one deadline per invocation, every external call bounded by what is left ----------
 
-export type Deadline = { at: number }
+// `capMs`: the per-call cap for API and database calls under this deadline (default CAP_API_MS). The review slot sets a
+// tighter one so its whole pre-reviewer path fits the invocation at the cap (see the arithmetic block above reviewSlot).
+export type Deadline = { at: number; capMs?: number }
 export const INVOCATION_MS = 280_000
 export const CAP_API_MS = 20_000 // Anthropic and GitHub calls
+export const SLOT_CALL_MS = 10_000 // the same calls inside the review slot
 export const CAP_QC_MS = 120_000
 const CAP_BOARD_MS = 30_000 // the project's ship board, run once when a cloud SHIP completes the task
 export const QC_ADMISSION_MS = 150_000 // the reviewer starts only with this much time left
@@ -287,8 +306,9 @@ export const timeLeft = (d: Deadline, now: number = Date.now()): number => d.at 
 export const callTimeout = (d: Deadline, capMs: number, now: number = Date.now()): number => Math.min(capMs, timeLeft(d, now) - SAFETY_MS)
 
 // Thrown when a call cannot start in time. Never an outcome: the run releases its lease, keeps the marker, returns.
+// The name is read by lib/codex-qc.ts (no import, to avoid a cycle) so the QC core treats it as transient too.
 export class OutOfTime extends Error {
-  constructor() { super('out of time') }
+  constructor() { super('out of time'); this.name = 'OutOfTime' }
 }
 
 // ---- pure helpers ----------------------------------------------------------------------------
@@ -485,14 +505,19 @@ export type CloudRow = {
   cloud_finish_lease_at: string | null
   cloud_paths_checked_at: string | null
   cloud_paths: PathChange[] | null
-  cloud_qc: { repo: string; base_sha: string; head_sha: string; verdict: string; notes: string } | null
+  // qc_run_id: the QC core's run id for this review (tasks.codex_qc_run_id). Completion is bound to it.
+  cloud_qc: CloudQc | null
+  // The whole-change proof's checkpoint (migration 035): set once the proof passed for this repo, these shas and this diff.
+  cloud_review_input: ReviewInputCheckpoint | null
   cloud_pr_url: string | null
   cloud_notified_at: string | null
   cloud_outcome: StoredOutcome | null
 }
+export type CloudQc = { repo: string; base_sha: string; head_sha: string; verdict: string; notes: string; qc_run_id?: string | null }
+export type ReviewInputCheckpoint = { repo: string; base_sha: string; head_sha: string; diff_sha256: string; verified_at: string }
 
 const ROW_COLS = 'id,title,project_id,task_id,status,cloud_start_claimed_at,cloud_repo,cloud_session_id,cloud_branch,cloud_head_sha,cloud_base_sha,'
-  + 'cloud_finish_requested_at,cloud_finish_lease_id,cloud_finish_lease_at,cloud_paths_checked_at,cloud_paths,cloud_qc,cloud_pr_url,'
+  + 'cloud_finish_requested_at,cloud_finish_lease_id,cloud_finish_lease_at,cloud_paths_checked_at,cloud_paths,cloud_qc,cloud_review_input,cloud_pr_url,'
   + 'cloud_notified_at,cloud_outcome'
 
 // Spec § finishCloudBuild step 1 "Claim": one conditional update. Returns the row as claimed (so the marker value
@@ -608,12 +633,17 @@ export type GithubOps = {
 }
 
 // `transient`: the reviewer could not run for infrastructure reasons (database, provider 429/5xx): a defer, not an outcome.
-export type QcRunner = (a: { taskId: string; projectId: string; diff: string; commitUrl: string; reviewedSha: string; timeoutMs: number })
-  => Promise<{ error: string; transient?: boolean } | { verdict: 'SHIP' | 'FIX-FIRST' | 'RECONSIDER' | null; notes: string }>
+// `db`: the deadline-bounded client for every QC database call; `cleanupDb`: the plain one, for the QC lease release only
+// (it carries its own short timeout). `runId`: the QC core's run id, which completion is bound to.
+export type QcRunner = (a: {
+  taskId: string; projectId: string; diff: string; commitUrl: string; reviewedSha: string; timeoutMs: number
+  db: SupabaseClient; cleanupDb: SupabaseClient
+}) => Promise<{ error: string; transient?: boolean } | { verdict: 'SHIP' | 'FIX-FIRST' | 'RECONSIDER' | null; notes: string; runId?: string }>
 
-// The task's completion half (lib/codex-qc.ts completePassedTask, review -> done once). boardTimeoutMs 0 = no board.
-export type TaskCompleter = (a: { taskId: string; projectId: string; commitUrl: string; supabase: SupabaseClient; boardTimeoutMs: number })
-  => Promise<{ completed: boolean }>
+// The task's completion half (lib/codex-qc.ts completePassedTask, review -> done once, for exactly the review run
+// `qcRunId`). boardTimeoutMs 0 = no board. `superseded`: another review ran on the task since; nothing was touched.
+export type TaskCompleter = (a: { taskId: string; projectId: string; commitUrl: string; qcRunId: string; supabase: SupabaseClient; boardTimeoutMs: number })
+  => Promise<{ completed: boolean; superseded?: boolean }>
 
 export type FinishDeps = {
   api: CloudApi
@@ -641,18 +671,24 @@ const realGithub: GithubOps = {
 // core's run-id guard, but the task stays in review whatever the verdict (no handoff, no ship board). The task is
 // completed only at the approval transition, in finalizeCloudRequest. The reviewer gets its cap through an
 // AbortController: on timeout the provider call is cancelled, the core writes nothing, and it releases its own QC lease.
-// A timeout is a reviewer error (spec step 6). The QC lease on the task is the existing one.
+// A timeout is a reviewer error (spec step 6). The QC lease on the task is the existing one. Every QC database call
+// (task lookup, lease claim, verdict write, cost insert) goes through the deadline-bounded client; the lease release
+// uses the plain one with its own short timeout, so a hung call can neither eat the run nor keep the lease.
 const realQc: QcRunner = async a => {
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), a.timeoutMs)
   try {
     const { runCodexQCCore } = await import('@/lib/codex-qc')
-    const r = await runCodexQCCore(a.taskId, a.projectId, a.diff, a.commitUrl, a.reviewedSha, ac.signal, true)
+    const r = await runCodexQCCore(a.taskId, a.projectId, a.diff, a.commitUrl, a.reviewedSha, ac.signal, { db: a.db, cleanupDb: a.cleanupDb })
+    // A returned verdict was saved by the core (it checks the signal before saving), so it stands even if the timer fired after.
+    if (r.error === undefined) return { verdict: r.verdict, notes: r.notes, runId: r.runId }
     if (ac.signal.aborted) return { error: 'The review timed out.' }
-    if (r.error) return { error: r.error, transient: 'transient' in r && r.transient === true }
-    return { verdict: (r as { verdict: 'SHIP' | 'FIX-FIRST' | 'RECONSIDER' | null }).verdict, notes: (r as { notes: string }).notes }
+    return { error: r.error, transient: r.transient === true }
   } catch (err) {
-    return { error: ac.signal.aborted ? 'The review timed out.' : err instanceof Error ? err.message : 'The review failed.' }
+    if (ac.signal.aborted) return { error: 'The review timed out.' }
+    if (err instanceof OutOfTime) throw err // a defer for lack of time, never an outcome
+    // A throw is never the reviewer's answer (those come back as results): infrastructure, so transient.
+    return { error: err instanceof Error ? err.message : 'The review failed.', transient: true }
   } finally {
     clearTimeout(timer)
   }
@@ -663,7 +699,9 @@ const realCompleteTask: TaskCompleter = async a => {
   const timer = ac ? setTimeout(() => ac.abort(), a.boardTimeoutMs) : null
   try {
     const { completePassedTask } = await import('@/lib/codex-qc')
-    return await completePassedTask(a.supabase, { taskId: a.taskId, projectId: a.projectId, commitUrl: a.commitUrl, fromReview: true, boardSignal: ac?.signal ?? null })
+    return await completePassedTask(a.supabase, {
+      taskId: a.taskId, projectId: a.projectId, commitUrl: a.commitUrl, fromReview: true, qcRunId: a.qcRunId, boardSignal: ac?.signal ?? null,
+    })
   } finally {
     if (timer) clearTimeout(timer)
   }
@@ -706,13 +744,13 @@ export function defaultFinishDeps(o: Partial<FinishDeps> = {}): FinishDeps {
   }
 }
 
-const budget = (deps: FinishDeps, deadline: Deadline, cap: number): number => {
+const budget = (deps: FinishDeps, deadline: Deadline, cap: number = deadline.capMs ?? CAP_API_MS): number => {
   const t = callTimeout(deadline, cap, deps.now())
   if (t < MIN_CALL_MS) throw new OutOfTime()
   return t
 }
 
-// Every database call in finishing and recovery is bounded: min(20 s, time left - 10 s), through this one helper.
+// Every database call in finishing and recovery is bounded: min(20 s, or the deadline's capMs, time left - 10 s), through this one helper.
 // No time left = OutOfTime (a defer). An aborted call comes back as a query error, which every caller treats as a
 // transient failure (defer), never as an outcome.
 const DB_OPS = ['select', 'insert', 'update', 'upsert', 'delete']
@@ -729,7 +767,7 @@ export function boundedDb(sb: SupabaseClient, deadline: Deadline, now: () => num
             if (typeof f !== 'function') return f
             if (typeof p !== 'string' || !DB_OPS.includes(p)) return f.bind(t)
             return (...args: unknown[]) => {
-              const ms = callTimeout(deadline, CAP_API_MS, now())
+              const ms = callTimeout(deadline, deadline.capMs ?? CAP_API_MS, now())
               if (ms < MIN_CALL_MS) throw new OutOfTime()
               return (f.apply(t, args) as { abortSignal(s: AbortSignal): unknown }).abortSignal(AbortSignal.timeout(ms))
             }
@@ -770,11 +808,11 @@ export async function closeOutSession(sessionId: string, inDeps: FinishDeps, dea
 
     let session: SessionLite | null = null
     if (!led.ended_at) {
-      session = await deps.api.getSession(sessionId, budget(deps, deadline, CAP_API_MS))
+      session = await deps.api.getSession(sessionId, budget(deps, deadline))
       if (!isEnded(session)) {
-        if (session.status === 'running' || session.status === 'rescheduling') await deps.api.interrupt(sessionId, budget(deps, deadline, CAP_API_MS))
-        if (!session.archived_at) await deps.api.archiveSession(sessionId, budget(deps, deadline, CAP_API_MS))
-        session = await deps.api.getSession(sessionId, budget(deps, deadline, CAP_API_MS))
+        if (session.status === 'running' || session.status === 'rescheduling') await deps.api.interrupt(sessionId, budget(deps, deadline))
+        if (!session.archived_at) await deps.api.archiveSession(sessionId, budget(deps, deadline))
+        session = await deps.api.getSession(sessionId, budget(deps, deadline))
       }
       if (isEnded(session)) {
         const { error: e } = await sb.from('cloud_sessions').update({ ended_at: new Date(deps.now()).toISOString() })
@@ -785,7 +823,7 @@ export async function closeOutSession(sessionId: string, inDeps: FinishDeps, dea
     }
 
     if (out.ended && !led.cost_recorded_at) {
-      session ??= await deps.api.getSession(sessionId, budget(deps, deadline, CAP_API_MS))
+      session ??= await deps.api.getSession(sessionId, budget(deps, deadline))
       const cost = session.usage?.list_cost
       // list_cost is minor units (cents for USD) as an integer string, absent until tracking is available.
       if (!cost || cost.currency !== 'USD' || !/^\d+$/.test(cost.amount)) return out // cost stays pending; a later pass retries
@@ -900,11 +938,11 @@ export async function finalizeCloudRequest(
   // Step 8: save the outcome (write-once), then ping from the STORED text.
   const read = async () => {
     const { data, error } = await sb.from('mc_requests')
-      .select('title,task_id,project_id,cloud_repo,cloud_head_sha,cloud_outcome,cloud_notified_at,cloud_session_id').eq('id', requestId).maybeSingle()
+      .select('title,task_id,project_id,cloud_repo,cloud_head_sha,cloud_qc,cloud_outcome,cloud_notified_at,cloud_session_id').eq('id', requestId).maybeSingle()
     if (error || !data) throw new Error(`Could not read the request: ${error?.message ?? 'not found'}`)
     return data as {
       title: string | null; task_id: string | null; project_id: string; cloud_repo: string | null; cloud_head_sha: string | null
-      cloud_outcome: StoredOutcome | null; cloud_notified_at: string | null; cloud_session_id: string | null
+      cloud_qc: CloudQc | null; cloud_outcome: StoredOutcome | null; cloud_notified_at: string | null; cloud_session_id: string | null
     }
   }
   let cur = await read()
@@ -924,7 +962,7 @@ export async function finalizeCloudRequest(
     try {
       // minimal: a crash between send and mark can send twice, and a failed send is logged, not retried (the
       // outcome is on the card). Upgrade path: keep the row in_progress until the ping lands.
-      if (await deps.telegram(stored.ping_text, budget(deps, deadline, CAP_API_MS))) {
+      if (await deps.telegram(stored.ping_text, budget(deps, deadline))) {
         await leaseWrite(sb, requestId, leaseId, { cloud_notified_at: new Date(deps.now()).toISOString() }, 'cloud_notified_at')
       }
     } catch (err) {
@@ -934,15 +972,27 @@ export async function finalizeCloudRequest(
   }
 
   // The task is completed here and only here: after the awaiting_approval + SHIP outcome is saved, and before the request
-  // leaves in_progress, so a crash replays it. The review -> done transition is the once-guard (a replay that finds the
-  // task already done skips the board; the handoff close before it is idempotent). A database error throws: a defer.
-  // The board's model call gets what is left after keeping one call's worth for the status write below.
+  // leaves in_progress, so a crash replays it. Completion is bound to THIS review: the task moves review -> done only while
+  // its codex_qc_run_id is the run recorded in cloud_qc (the once-guard; a replay that finds the task done under that run
+  // closes the handoff again and skips the board). If another review has run on the task since, neither the task nor the
+  // handoff is touched and the card says so. A database error throws: a defer. The board's model call gets what is left
+  // after keeping two calls' worth (the handoff close and the status write below).
+  let taskNote = ''
   if (stored.status === 'awaiting_approval' && stored.verdict === 'SHIP' && cur.task_id) {
-    const boardMs = callTimeout({ at: deadline.at - CAP_API_MS }, CAP_BOARD_MS, deps.now())
-    await deps.completeTask({
-      taskId: cur.task_id, projectId: cur.project_id, supabase: sb, boardTimeoutMs: boardMs >= MIN_CALL_MS ? boardMs : 0,
-      commitUrl: `https://github.com/${cur.cloud_repo}/commit/${cur.cloud_head_sha}`,
-    })
+    const qcRunId = cur.cloud_qc?.qc_run_id ?? null
+    if (!qcRunId) taskNote = ' Task not completed: this review has no recorded run id.'
+    else {
+      const cap = deadline.capMs ?? CAP_API_MS
+      const boardMs = callTimeout({ at: deadline.at - 2 * cap }, CAP_BOARD_MS, deps.now())
+      const done = await deps.completeTask({
+        taskId: cur.task_id, projectId: cur.project_id, qcRunId, supabase: sb, boardTimeoutMs: boardMs >= MIN_CALL_MS ? boardMs : 0,
+        commitUrl: `https://github.com/${cur.cloud_repo}/commit/${cur.cloud_head_sha}`,
+      })
+      if (done.superseded) {
+        taskNote = ' Task not completed: another review was started on the task after this one, so it was left as that review set it.'
+        console.error('[cloud-build] task completion skipped: another review took over the task')
+      }
+    }
   }
 
   // Step 9: final status, lease released in the same update (cloud_finish_lease_at stays as the last-tried time).
@@ -951,7 +1001,7 @@ export async function finalizeCloudRequest(
   const { data: done, error } = await sb.from('mc_requests').update({
     status: stored.status,
     // Spec § start recovery: every ledger session that isn't the adopted one is an extra, listed here.
-    result_summary: extras.length ? `${stored.summary} Extra sessions (ended by the sweep): ${extras.join(', ')}.` : stored.summary,
+    result_summary: `${stored.summary}${taskNote}${extras.length ? ` Extra sessions (ended by the sweep): ${extras.join(', ')}.` : ''}`,
     latest_progress: stored.status === 'awaiting_approval' ? 'Cloud build ready for review.' : stored.status === 'failed' ? 'Cloud build failed.' : 'Cloud build blocked.',
     blocker: stored.status === 'awaiting_approval' ? null : capText(stored.reason, 500),
     updated_at: nowIso,
@@ -977,7 +1027,8 @@ const prBody = (a: { id: string; title: string | null; verdict: string; headSha:
   'Merge rule: merge only when this commit shows `mc/codex-qc` success. No status on the head means it was never reviewed.',
 ].join('\n')
 
-async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: Deadline): Promise<Stop> {
+// `plainDb`: the unbounded client, used only for the QC lease release (which carries its own short timeout).
+async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: Deadline, plainDb: SupabaseClient): Promise<Stop> {
   const block = (reason: string, extra: Partial<PendingOutcome> = {}): Stop => ({ stop: 'outcome', outcome: { status: 'blocked', reason, ...extra } })
   const gh = deps.github
   const sb = deps.supabase
@@ -985,9 +1036,9 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   const reviewBranch = reviewBranchFor(row.id)
 
   // Step 1: read the session.
-  const s = await deps.api.getSession(sessionId, budget(deps, deadline, CAP_API_MS))
+  const s = await deps.api.getSession(sessionId, budget(deps, deadline))
   if (s.status !== 'idle' && s.status !== 'terminated') return { stop: 'running' }
-  const fin = await deps.api.readFinal(sessionId, budget(deps, deadline, CAP_API_MS))
+  const fin = await deps.api.readFinal(sessionId, budget(deps, deadline))
   if (fin.stopReason === 'budget_reached') return block(`hit the $${Number(CLOUD_BUDGET_CENTS) / 100} cap`)
   if (fin.stopReason === 'requires_action') return block('the agent stopped waiting for a confirmation nobody can give')
   if (fin.stopReason === 'refusal') return block('the model refused the task')
@@ -1020,20 +1071,20 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   if (headSha && summary.headSha !== headSha) return block(mismatch, carry)
   if (!row.cloud_paths_checked_at) {
     if (!headSha || !baseSha) {
-      headSha = await gh.branchHead(repo, row.cloud_branch ?? cloudBranchFor(row.id), budget(deps, deadline, CAP_API_MS))
+      headSha = await gh.branchHead(repo, row.cloud_branch ?? cloudBranchFor(row.id), budget(deps, deadline))
       if (!headSha) {
         // GitHub answers 404 for a repo the token cannot read, too. Only a readable repo makes "no branch" an answer.
-        if (!(await gh.branchHead(repo, 'main', budget(deps, deadline, CAP_API_MS)))) throw new Error('could not read main')
+        if (!(await gh.branchHead(repo, 'main', budget(deps, deadline)))) throw new Error('could not read main')
         return block('agent pushed nothing (no branch found)', carry)
       }
-      baseSha = await gh.mergeBase(repo, 'main', headSha, budget(deps, deadline, CAP_API_MS))
+      baseSha = await gh.mergeBase(repo, 'main', headSha, budget(deps, deadline))
       if (!baseSha) return block('the branch shares no history with main', carry)
       await mustWrite(sb, row.id, lease, { cloud_head_sha: headSha, cloud_base_sha: baseSha }, 'cloud_head_sha') // write-once pair
     }
     if (summary.headSha !== headSha) return block(mismatch, carry)
     const [baseTree, headTree] = [
-      await gh.tree(repo, baseSha, budget(deps, deadline, CAP_API_MS)),
-      await gh.tree(repo, headSha, budget(deps, deadline, CAP_API_MS)),
+      await gh.tree(repo, baseSha, budget(deps, deadline)),
+      await gh.tree(repo, headSha, budget(deps, deadline)),
     ]
     if (baseTree.truncated || headTree.truncated) return block('change set too large to verify', carry)
     const changes = diffTrees(baseTree.entries, headTree.entries)
@@ -1045,9 +1096,9 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const refused = protectedPathReason(changes)
     if (refused) return block(refused, carry)
     // vercel.json in the head tree must match current main, so a merge cannot change production's crons or build.
-    const mainHead = await gh.branchHead(repo, 'main', budget(deps, deadline, CAP_API_MS))
+    const mainHead = await gh.branchHead(repo, 'main', budget(deps, deadline))
     if (!mainHead) throw new Error('could not read main')
-    const mainTree = await gh.tree(repo, mainHead, budget(deps, deadline, CAP_API_MS))
+    const mainTree = await gh.tree(repo, mainHead, budget(deps, deadline))
     const vercel = (t: { entries: GitTreeEntry[] }) => t.entries.find(e => e.path === 'vercel.json')?.sha ?? null
     if (mainTree.truncated) return block('change set too large to verify', carry)
     if (vercel(headTree) !== vercel(mainTree)) return block('branch is based on an older main; submit a new request', carry)
@@ -1061,14 +1112,14 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
 
   // Step 5: create the review branch (lookup before create; adopt only at the same sha).
   const wctx: ReviewWriteCtx = { repo, allowedRepos, rowHeadSha: headSha, requestId: row.id }
-  const existing = await gh.branchHead(repo, reviewBranch, budget(deps, deadline, CAP_API_MS))
+  const existing = await gh.branchHead(repo, reviewBranch, budget(deps, deadline))
   if (existing && existing !== headSha) return block('the review branch exists at a different commit', carry)
   if (!existing) {
     try {
-      await gh.write({ kind: 'create_ref' }, wctx, budget(deps, deadline, CAP_API_MS))
+      await gh.write({ kind: 'create_ref' }, wctx, budget(deps, deadline))
     } catch (err) {
       if (!definite(err, [422])) throw err
-      const again = await gh.branchHead(repo, reviewBranch, budget(deps, deadline, CAP_API_MS)) // lost a race: adopt only at the same sha
+      const again = await gh.branchHead(repo, reviewBranch, budget(deps, deadline)) // lost a race: adopt only at the same sha
       if (again !== headSha) return block('the review branch exists at a different commit', carry)
     }
   }
@@ -1084,13 +1135,12 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     // Deliberate caps: 300 changed paths (step 4) and 100 for the proof below, one blob read per changed file; a bigger
     // change blocks with its reason rather than being reviewed in part.
     if (paths.length > MAX_VERIFY_PATHS) return block('too many files to verify review input', kept)
-    // Reading and proving the review input is only worth doing while the reviewer can still be admitted afterwards (the
-    // check below). So every call here must END by the admission point: a slow proof defers with QC_ADMISSION_MS unspent
-    // instead of using the rest of the run for a review that could not start anyway.
-    const verifyBy: Deadline = { at: deadline.at - QC_ADMISSION_MS + SAFETY_MS }
+    // The diff is read every run (it is what the reviewer gets). It must END by the reviewer's admission point, so on a
+    // checkpointed run the review can still start after it.
+    const verifyBy: Deadline = { ...deadline, at: deadline.at - QC_ADMISSION_MS + SAFETY_MS }
     let diff: string
     try {
-      diff = await gh.compareDiff(repo, baseSha, headSha, budget(deps, verifyBy, CAP_API_MS))
+      diff = await gh.compareDiff(repo, baseSha, headSha, budget(deps, verifyBy))
     } catch (err) {
       if (definite(err, [406, 413, 422])) return block("QC didn't complete (GitHub refused the diff)", kept)
       throw err
@@ -1098,22 +1148,35 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const covered = checkDiffCoversPaths(diff, paths)
     if (!covered.ok) return block(`review input incomplete: ${covered.reason}`, kept)
     // The whole-change proof: re-apply the exact diff to each base blob and compare with the pushed blob. A blob GitHub
-    // refuses is a block; a timeout, 5xx or rate limit is transient and defers (never an outcome).
-    let proof: Awaited<ReturnType<typeof verifyReviewInput>>
-    try {
-      proof = await verifyReviewInput(diff, paths, sha => gh.blob(repo, sha, budget(deps, verifyBy, CAP_API_MS)))
-    } catch (err) {
-      if (definite(err, [403, 404, 422])) return block('review input incomplete: a base file could not be read', kept)
-      throw err
+    // refuses is a block; a timeout, 5xx or rate limit is transient and defers (never an outcome). A passing proof is
+    // checkpointed (cloud_review_input) against the pinned repo, base and head and the diff's sha256, so a later run whose
+    // diff hashes the same skips the blob reads. A checkpoint for another repo or sha, or another diff, is ignored and the
+    // proof runs again (a pass overwrites it). The proof is no longer cut at the admission point: it can use the run up to
+    // one call before the deadline, keeping that call for the checkpoint write, because a saved proof is never wasted.
+    const diffSha = createHash('sha256').update(diff, 'utf8').digest('hex')
+    const cp = row.cloud_review_input
+    const checkpointed = !!cp && cp.repo?.toLowerCase() === repo.toLowerCase() && cp.base_sha === baseSha && cp.head_sha === headSha && cp.diff_sha256 === diffSha
+    if (!checkpointed) {
+      const proofBy: Deadline = { ...deadline, at: deadline.at - (deadline.capMs ?? CAP_API_MS) }
+      let proof: Awaited<ReturnType<typeof verifyReviewInput>>
+      try {
+        proof = await verifyReviewInput(diff, paths, sha => gh.blob(repo, sha, budget(deps, proofBy)))
+      } catch (err) {
+        if (definite(err, [403, 404, 422])) return block('review input incomplete: a base file could not be read', kept)
+        throw err
+      }
+      if (!proof.ok) return block(`review input incomplete: ${proof.reason}`, kept)
+      const checkpoint: ReviewInputCheckpoint = { repo, base_sha: baseSha, head_sha: headSha, diff_sha256: diffSha, verified_at: new Date(deps.now()).toISOString() }
+      await mustWrite(sb, row.id, lease, { cloud_review_input: checkpoint })
     }
-    if (!proof.ok) return block(`review input incomplete: ${proof.reason}`, kept)
     if (!row.task_id) return block("QC didn't complete (no task linked to this request)", kept)
     // Re-check admission right before the reviewer is paid for, so a verdict is never bought and then lost for lack of
-    // time to save it. Defer (never an outcome); the next run starts over here.
+    // time to save it. Defer (never an outcome); the next run reads the diff again and, with the checkpoint, goes straight here.
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff, reviewedSha: headSha,
       commitUrl: `https://github.com/${repo}/commit/${headSha}`, timeoutMs: budget(deps, deadline, CAP_QC_MS),
+      db: sb, cleanupDb: plainDb,
     })
     if ('error' in qc) {
       if (/already running/i.test(qc.error)) return { stop: 'defer', why: 'qc_lease' }
@@ -1124,15 +1187,19 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     }
     if (!qc.verdict) return block("QC didn't complete (no verdict)", kept)
     verdict = qc.verdict
-    // Write-once; the accepted repeat-call window is a crash between the reviewer answering and this write.
-    await mustWrite(sb, row.id, lease, { cloud_qc: { repo, base_sha: baseSha, head_sha: headSha, verdict, notes: qc.notes } }, 'cloud_qc')
+    // Write-once; the accepted repeat-call window is a crash between the reviewer answering and this write. The run id
+    // binds the task's completion (finalizeCloudRequest) to this review and no other.
+    await mustWrite(sb, row.id, lease, {
+      cloud_qc: { repo, base_sha: baseSha, head_sha: headSha, verdict, notes: qc.notes, qc_run_id: qc.runId ?? null } satisfies CloudQc,
+    }, 'cloud_qc')
   }
   if (verdict === 'RECONSIDER') return block('CodexQC verdict RECONSIDER, build not approvable', { ...kept, verdict })
   if (verdict !== 'SHIP' && verdict !== 'FIX-FIRST') return block("QC didn't complete (unrecognised verdict)", kept)
 
-  // Step 7, in this order: every check, then the status, then the PR. 7a: look up and validate any existing PR first, so
-  // nothing is posted for a request that is about to block.
-  const prs = await gh.pulls(repo, reviewBranch, budget(deps, deadline, CAP_API_MS))
+  // Step 7, in this order: validate any existing PR, open the draft if there is none and save it, THEN mark the commit.
+  // So a mark is never left behind for a PR that was never opened, and nothing is posted for a request about to block.
+  // 7a: look up and validate.
+  const prs = await gh.pulls(repo, reviewBranch, budget(deps, deadline))
   if (prs.length > 1) return block('more than one pull request exists for the review branch', { ...kept, verdict })
   let prUrl: string | null = null
   if (prs.length === 1) {
@@ -1141,25 +1208,33 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       && p.head_repo?.toLowerCase() === repo.toLowerCase() && p.base_repo?.toLowerCase() === repo.toLowerCase()
     if (!okPr) return block('the existing pull request is closed, merged, retargeted or moved; nothing was reopened', { ...kept, verdict })
     prUrl = p.html_url
+  } else if (row.cloud_pr_url) {
+    // The listing covers every state, so a PR this request opened can only be missing if it was moved off the review
+    // branch or its repo: never open a second one.
+    return block('the pull request opened for this request is no longer listed for the review branch; nothing was reopened', { ...kept, verdict })
   }
-  // 7b: mark the reviewed commit. Deliberate boundary: a commit status belongs to the commit (cloud_head_sha), not to a
-  // PR. The review branch mc-review-<id> is created by the server at exactly that sha, and the builder cannot move it
-  // (ruleset mc-review-refs; enforcement is verified in piece 0b), so the PR's head is the reviewed commit. If a head
-  // ever moves, the new head has no mc/codex-qc status, and the merge rule says no status = never reviewed.
-  await gh.write({
-    kind: 'set_status', sha: headSha, state: verdict === 'SHIP' ? 'success' : 'failure',
-    description: verdict === 'SHIP' ? 'CodexQC: SHIP' : 'CodexQC: FIX-FIRST, read the review',
-  }, wctx, budget(deps, deadline, CAP_API_MS))
-  // 7c: open the draft only when none exists (lookup before create, so a replay never opens a second one).
+  // 7b: open the draft only when none exists (lookup before create, so a replay never opens a second one), and save it.
   if (!prUrl) {
     const made = await gh.write({
       kind: 'open_draft_pr', title: row.title ? `${row.title} (cloud build)` : 'Cloud build',
       body: prBody({ id: row.id, title: row.title, verdict, headSha, summary }),
-    }, wctx, budget(deps, deadline, CAP_API_MS))
+    }, wctx, budget(deps, deadline))
     prUrl = made.url ?? null
     if (!prUrl) throw new Error('GitHub returned no pull request URL')
   }
   await mustWrite(sb, row.id, lease, { cloud_pr_url: prUrl })
+  // 7c: mark the reviewed commit. A failure here defers: the PR then shows no mc/codex-qc status, which the merge rule
+  // reads as unreviewed (the safe side), and the replay posts the mark on the PR it finds.
+  // Deliberate boundary, and the whole of the guarantee: a commit status belongs to a commit, not to a PR or a base. What
+  // ties this one to this PR is that the review branch mc-review-<id> is created by the server at exactly the reviewed
+  // sha and the builder cannot move it (ruleset mc-review-refs, verified in piece 0b), plus the owner merging per the
+  // merge rule. GitHub does not stop another PR at the same commit from showing the mark; the description names the
+  // reviewed range so a reader of any PR can see what was reviewed. No stronger claim is made.
+  const range = `${baseSha.slice(0, 7)}..${headSha.slice(0, 7)}`
+  await gh.write({
+    kind: 'set_status', sha: headSha, state: verdict === 'SHIP' ? 'success' : 'failure',
+    description: verdict === 'SHIP' ? `CodexQC: SHIP (reviewed ${range})` : `CodexQC: FIX-FIRST, read the review (reviewed ${range})`,
+  }, wctx, budget(deps, deadline))
   // A FIX-FIRST commit gets a failing status and a draft PR to read; it is never described as passed or cleared.
   const reason = verdict === 'SHIP' ? 'QC: SHIP; draft PR open' : 'QC: FIX-FIRST; draft PR open for reading, not cleared to merge'
   return { stop: 'outcome', outcome: { status: 'awaiting_approval', reason, verdict, prUrl, testsResult: 'passed', agent } }
@@ -1188,7 +1263,7 @@ export async function finishCloudBuild(requestId: string, ctx: { deadline: Deadl
     if (row.cloud_outcome) res = await finalizeCloudRequest(row.id, lease, null, deps, deadline) // replay, never recompute
     else if (!row.cloud_session_id) res = { state: 'deferred', why: 'no_session' }
     else {
-      const stop = await decide(row, lease, deps, deadline)
+      const stop = await decide(row, lease, deps, deadline, ctx.deps.supabase)
       if (stop.stop === 'running') {
         // Clear the marker only if it still equals the value read at claim, so a newer idle signal keeps its marker.
         await deps.supabase.from('mc_requests').update({ cloud_finish_requested_at: null })
@@ -1224,30 +1299,38 @@ export async function finishCloudBuild(requestId: string, ctx: { deadline: Deadl
 // take their places or their time. They need only the Anthropic key: a probe that finds a session idle or terminated
 // sets the finish marker and stops there; the finish runs in 4b (this run when GitHub read is configured, else later).
 //
-// Review slot budget, against the 280 s invocation. The rule: a slot that starts can absorb its pre-reviewer API calls at
-// their cap and still reach the reviewer's admission check:
+// Review slot budget, against the 280 s invocation. The rule: a slot that starts can absorb EVERY call on its path to the
+// reviewer at that call's cap and still reach the reviewer's admission check. Inside the slot every API and database call
+// is capped at SLOT_CALL_MS = 10 s (the slot deadline's capMs), because the normal 20 s cap does not fit: 6 x 20 + 150 =
+// 270 s for the slot alone, and 20 + 10 + 270 + 20 = 320 > 280. Real calls take about a second; a call that needs more
+// than 10 s fails, which is a defer, and the same request is still finished by the webhook, the owner's retry or a marked
+// finish, all at the normal cap.
 //   sweep window                                  20 s   (SWEEP_UNTIL_MS, from the start of the invocation)
 //   orphan scan window                            10 s   (ORPHAN_OWN_MS, its own window from when it starts)
 //   (a window's deadline sits SAFETY_MS past its nominal end, because every call stops 10 s before its deadline: the
 //   calls themselves end by the nominal time, and the window's full length is usable)
-//   review slot: the pre-reviewer path makes REVIEW_PRE_QC_CALLS = 4 API calls at their cap
-//     (session read, final-message read, review-branch read, review-branch create)      4 x 20 s = 80 s
-//     + reviewer admission 150 s (120 s reviewer cap + 20 s to save the verdict + 10 s to release) => REVIEW_SLOT_MIN_MS = 230 s
+//   slot candidate read (database)                10 s   (before the admission check, so admission is measured after it)
+//   review slot, REVIEW_PRE_QC_CALLS = 6 calls at 10 s: finish-lease claim (database), session read, final-message
+//     read, review-branch read, review-branch create, compare read = 60 s. No database write is on this path: pin, paths
+//     and the review-input checkpoint were saved by earlier runs (the slot takes only pinned, path-checked rows).
+//     + reviewer admission 150 s (120 s reviewer cap, which also covers the QC core's task lookup and lease claim, + the
+//     verdict saves + 10 s to release) => REVIEW_SLOT_MIN_MS = 210 s
 //   start-recovery reserve                        20 s   (START_RESERVE_MS: the slot's own deadline stops 20 s early)
-//   20 + 10 + 230 + 20 = 280. A slot is admitted only with REVIEW_SLOT_MIN_MS left before the reserve; if a busy sweep
-//   or scan used more than its window allowed (database time), the slot is skipped, never started and abandoned: the
-//   request is picked up by a marked finish or the next run. Every call's timeout is min(cap, window left - 10 s), so
-//   the windows are real, not hopes. (One extra branch read happens only when two runs race to create the review branch.)
-//   Not in the minimum: the claim and pin writes, the compare read and the blob proof. Reading and proving the input is
-//   bounded to END by the reviewer's admission point (decide, `verifyBy`), so a slow proof defers early and spends nothing
-//   it could not use; making it resumable under sustained latency is § Handle during the build, round 2 S1 (piece 3).
-//   After the verdict is saved, everything left (status, PR, tail) is checkpointed and resumes next run if time runs out.
+//   20 + 10 + 10 + 210 + 20 = 270 <= 280. A slot is admitted only with REVIEW_SLOT_MIN_MS left before the reserve; if a
+//   busy sweep or scan used more than its window allowed, the slot is skipped, never started and abandoned.
+// A run with no valid checkpoint (the verifying run) makes the same 6 calls (60 s), the blob proof (at most
+// MAX_VERIFY_PATHS / 10 concurrent reads = 10 rounds x 10 s = 100 s) and the checkpoint write (10 s): 170 s <= 210 s, so a
+// slot that starts always ends its proof with a saved checkpoint or a definitive block unless a call fails, and if the
+// reviewer cannot be admitted after it, the next slot run (reviewing run) skips the proof and reaches the reviewer.
+// That is Handle-during items 1 and 4: a review-ready request whose calls answer within their cap has a saved verdict
+// within two cron runs. After the verdict is saved, everything left (PR, status, tail) is checkpointed and resumes.
 //   Start recovery's window is at least START_RESERVE_MS from the moment it starts, so a slot can never starve it.
-// The probe window and the slot: the slot is the only phase that can run past 110 s, and it reaches its own deadline only
-// by reaching the reviewer (the proof stops at the admission point). A reviewed request saves a verdict or an outcome and
-// is never review-ready again, so the slot can take the probe window in at most one run per review-ready request, never
-// on every run. In any run without a full slot, start recovery ends by 130 s at the latest, probes get their 40 s, and
-// marked finishes start with at least 110 s left.
+// The probe window and the slot: the slot is the only phase that can run past 110 s. A slot runs long only when its calls
+// succeed slowly (a failing call ends it early), and then it either saves the checkpoint or reaches the reviewer; a
+// reviewed request saves a verdict or an outcome and is never review-ready again. So the slot can take the probe window in
+// at most two runs per review-ready request (the verifying run and the reviewing run), never on every run. In any run
+// without a full slot, start recovery ends by 130 s at the latest, probes get their 40 s, and marked finishes start with
+// at least 110 s left.
 
 export const SWEEP_UNTIL_MS = 20_000
 export const ORPHAN_OWN_MS = 10_000
@@ -1257,8 +1340,8 @@ const START_ROW_MIN_MS = 15_000 // start recovery begins a row only with this mu
 export const PROBE_OWN_MS = 40_000 // probes + stall cleanup: a stall's tail claims only with CLAIM_MIN_MS (30 s) left
 const PROBE_ROW_MIN_MS = 5_000 // a probe begins only with this much of the probe window left
 export const FINISH_MIN_MS = 60_000
-export const REVIEW_PRE_QC_CALLS = 4
-export const REVIEW_SLOT_MIN_MS = QC_ADMISSION_MS + REVIEW_PRE_QC_CALLS * CAP_API_MS
+export const REVIEW_PRE_QC_CALLS = 6
+export const REVIEW_SLOT_MIN_MS = QC_ADMISSION_MS + REVIEW_PRE_QC_CALLS * SLOT_CALL_MS
 export const START_NOT_FOUND_REASON = "start didn't happen; no session found after 30 min. The orphan scan keeps watching for 48 h, so the card shows any late spend. Submit a new request to retry"
 const HOUR_MS = 3_600_000
 const ORPHAN_WINDOW_MS = 48 * HOUR_MS
@@ -1288,7 +1371,7 @@ export type ReconcileResult = {
 
 type Rc = { deps: FinishDeps; deadline: Deadline; t0: number; res: ReconcileResult; secrets: Array<string | undefined>; note(s: string): void }
 
-const sub = (d: Deadline, at: number): Deadline => ({ at: Math.min(d.at, at) })
+const sub = (d: Deadline, at: number): Deadline => ({ ...d, at: Math.min(d.at, at) })
 const hoursSince = (iso: string, now: number) => Math.floor((now - Date.parse(iso)) / HOUR_MS)
 const chunks = <T,>(a: T[], n: number): T[][] => Array.from({ length: Math.ceil(a.length / n) }, (_, i) => a.slice(i * n, (i + 1) * n))
 
@@ -1325,18 +1408,23 @@ export async function setFinishMarker(supabase: SupabaseClient, requestId: strin
 
 // Recovery's terminal outcome (start never happened, or the stall rule): set the marker, claim the lease, run the
 // terminal tail. `sessionId` null = the row must still have no session. Returns true only when the tail finished.
-async function tailBlocked(rc: Rc, requestId: string, reason: string, sessionId: string | null, dl: Deadline): Promise<boolean> {
+async function tailBlocked(rc: Rc, requestId: string, reason: string, sessionId: string | null, dl: Deadline, title: string | null = null): Promise<boolean> {
   const deps = withDb(rc.deps, dl)
   if (timeLeft(dl, deps.now()) < CLAIM_MIN_MS) return false // no new claim without time to finish and release it
-  let q = deps.supabase.from('mc_requests').update({ cloud_finish_requested_at: new Date(deps.now()).toISOString() })
-    .eq('id', requestId).eq('status', 'in_progress').is('cloud_finish_requested_at', null)
-  q = sessionId ? q.eq('cloud_session_id', sessionId) : q.is('cloud_session_id', null)
-  const { error } = await q
+  if (!sessionId) {
+    // No session: the outcome is saved first, in the one conditional transition that adoption also respects
+    // (saveNoSessionOutcome). If a session was attached first, this settlement simply loses and the regular finisher
+    // takes the row on its next pass; otherwise the saved outcome is replayed (claim, close out, ping, status).
+    if ((await saveNoSessionOutcome(deps.supabase, requestId, reason, title, deps.now())) !== 'saved') return false
+    return (await finishCloudBuild(requestId, { deadline: dl, deps: rc.deps })).state === 'finished'
+  }
+  const { error } = await deps.supabase.from('mc_requests').update({ cloud_finish_requested_at: new Date(deps.now()).toISOString() })
+    .eq('id', requestId).eq('status', 'in_progress').is('cloud_finish_requested_at', null).eq('cloud_session_id', sessionId)
   if (error) throw new Error(`Could not set the finish marker: ${error.message}`)
   const lease = deps.uuid()
   const row = await claimFinishLease(deps.supabase, requestId, lease, deps.now())
   if (!row) return false // someone else holds it, or it is no longer in_progress
-  if ((row.cloud_session_id ?? null) !== sessionId) { await releaseLease(rc.deps.supabase, requestId, lease); return false }
+  if (row.cloud_session_id !== sessionId) { await releaseLease(rc.deps.supabase, requestId, lease); return false }
   let res: FinishResult | null = null
   try {
     res = await finalizeCloudRequest(requestId, lease, { status: 'blocked', reason }, deps, dl)
@@ -1446,14 +1534,14 @@ async function startRecovery(rc: Rc): Promise<void> {
   const dl = sub(rc.deadline, Math.max(rc.t0 + START_UNTIL_MS, rc.deps.now() + START_RESERVE_MS))
   const deps = withDb(rc.deps, dl)
   const sb = deps.supabase
-  const { data, error } = await sb.from('mc_requests').select('id,cloud_start_claimed_at,cloud_outcome')
+  const { data, error } = await sb.from('mc_requests').select('id,title,cloud_start_claimed_at,cloud_outcome')
     .eq('status', 'in_progress').is('cloud_session_id', null).not('cloud_start_claimed_at', 'is', null)
     .lt('cloud_start_claimed_at', new Date(deps.now() - START_GRACE_MS).toISOString())
     // minimal: the 20 oldest claims per run (every row here is eligible: replay, adopt, settle or wait). At v1 volume that is
     // all of them; a row stays only while its search is incomplete or it is under 30 min old. Upgrade: rotate by a stamp.
     .order('cloud_start_claimed_at', { ascending: true }).limit(20) // oldest claim first
   if (error) throw new Error(`request read failed: ${error.message}`)
-  const rows = (data ?? []) as Array<{ id: string; cloud_start_claimed_at: string; cloud_outcome: StoredOutcome | null }>
+  const rows = (data ?? []) as Array<{ id: string; title: string | null; cloud_start_claimed_at: string; cloud_outcome: StoredOutcome | null }>
   let listing: Listing | null = null
   for (const row of rows) {
     if (timeLeft(dl, deps.now()) < START_ROW_MIN_MS) break
@@ -1487,10 +1575,12 @@ async function startRecovery(rc: Rc): Promise<void> {
       }
       if (found.length) {
         const oldest = [...found].sort((a, b) => (a.at ?? '9').localeCompare(b.at ?? '9') || a.id.localeCompare(b.id))[0]
-        // One conditional update: whichever run gets there first wins, a later one simply loses.
+        // One conditional update: whichever run gets there first wins, a later one simply loses. Guarded by no saved outcome
+        // too, the same two columns as the no-session settlement (saveNoSessionOutcome), so the two are mutually exclusive:
+        // an adoption that loses leaves its session as an extra on the ledger, which the replayed tail or the sweep ends.
         const { data: won, error: adoptErr } = await sb.from('mc_requests').update({
           cloud_session_id: oldest.id, cloud_branch: cloudBranchFor(row.id), latest_progress: 'Cloud build running.', updated_at: new Date(deps.now()).toISOString(),
-        }).eq('id', row.id).eq('status', 'in_progress').is('cloud_session_id', null).select('id').maybeSingle()
+        }).eq('id', row.id).eq('status', 'in_progress').is('cloud_session_id', null).is('cloud_outcome', null).select('id').maybeSingle()
         if (adoptErr) throw new Error(`adopt failed: ${adoptErr.message}`)
         if (won) res.adopted.push(row.id)
         continue
@@ -1499,7 +1589,7 @@ async function startRecovery(rc: Rc): Promise<void> {
         if (deps.now() - claimMs > REPORT_AFTER_MS) rc.note(`request ${row.id} has no session ${hoursSince(row.cloud_start_claimed_at, deps.now())} h after its start claim and the search is incomplete`)
         continue
       }
-      if (deps.now() - claimMs >= START_GIVE_UP_MS && await tailBlocked(rc, row.id, START_NOT_FOUND_REASON, null, dl)) res.startBlocked.push(row.id)
+      if (deps.now() - claimMs >= START_GIVE_UP_MS && await tailBlocked(rc, row.id, START_NOT_FOUND_REASON, null, dl, row.title)) res.startBlocked.push(row.id)
     } catch (err) {
       if (err instanceof OutOfTime) break
       rc.note(`start recovery failed for request ${row.id}: ${safeMessage(err, rc.secrets)}`)
@@ -1564,13 +1654,18 @@ async function stall(rc: Rc, c: FinCand, dl: Deadline = rc.deadline): Promise<vo
 
 // Handle-during item 1: a request waiting only for the reviewer gets its slot before start recovery.
 async function reviewSlot(rc: Rc, used: Set<string>): Promise<void> {
-  const slot = sub(rc.deadline, rc.deadline.at - START_RESERVE_MS) // the last START_RESERVE_MS belongs to start recovery
+  // The last START_RESERVE_MS belongs to start recovery. Every API and database call in the slot is capped at SLOT_CALL_MS.
+  const slot: Deadline = { ...sub(rc.deadline, rc.deadline.at - START_RESERVE_MS), capMs: SLOT_CALL_MS }
   const sb = boundedDb(rc.deps.supabase, slot, rc.deps.now)
   const candidates = await loadMarked({ ...rc, deps: { ...rc.deps, supabase: sb } }, true)
   for (const c of candidates.filter(x => !leasedNow(x, rc.deps.now()) && reviewReady(x))) {
     if (used.size >= MAX_FINISHES || timeLeft(slot, rc.deps.now()) < REVIEW_SLOT_MIN_MS) break // admitted only if it can reach the reviewer
     used.add(c.id)
     await guarded(rc, `finish failed for request ${c.id}`, () => finishOne(rc, c, slot))
+    // A slot finish that failed on a call (the slot's 10 s cap) is not used up: phase 4b may try it again in this run at
+    // the normal 20 s cap, so calls that take 10-20 s cannot make it defer on every run.
+    const last = rc.res.finishes[rc.res.finishes.length - 1]
+    if (last?.id === c.id && last.result.state === 'deferred' && last.result.why === 'error') used.delete(c.id)
   }
 }
 
@@ -1589,7 +1684,7 @@ async function probePhase(rc: Rc): Promise<void> {
       const { error: stampErr } = await sb.from('mc_requests').update({ cloud_probed_at: new Date(deps.now()).toISOString() })
         .eq('id', c.id).eq('status', 'in_progress')
       if (stampErr) throw new Error(`could not stamp the probe time: ${stampErr.message}`)
-      const s = await deps.api.getSession(c.cloud_session_id, budget(deps, dl, CAP_API_MS))
+      const s = await deps.api.getSession(c.cloud_session_id, budget(deps, dl))
       if (s.status === 'idle' || s.status === 'terminated') await setFinishMarker(sb, c.id, deps.now())
       else if (stalledFor(c, deps.now())) await stall(rc, c, dl)
     })

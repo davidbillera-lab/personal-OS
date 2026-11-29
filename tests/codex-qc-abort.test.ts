@@ -73,7 +73,7 @@ describe('the cloud finisher QC runner', () => {
   it('times out by aborting: error returned, nothing written to the task, lease released', async () => {
     h.route.mockImplementation((input: any) => new Promise((_res, rej) => input.signal.addEventListener('abort', () => rej(new Error('aborted')))))
     const deps = defaultFinishDeps({ supabase: {} as never, env: {} })
-    const out = await deps.qc({ taskId: 't1', projectId: 'p1', diff: 'diff --git a/x b/x\n+1', commitUrl: 'https://github.com/o/r/commit/abc', reviewedSha: 'abc', timeoutMs: 30 })
+    const out = await deps.qc({ taskId: 't1', projectId: 'p1', diff: 'diff --git a/x b/x\n+1', commitUrl: 'https://github.com/o/r/commit/abc', reviewedSha: 'abc', timeoutMs: 30, db: memDb(h.tables), cleanupDb: memDb(h.tables) })
     expect(out).toEqual({ error: 'The review timed out.' })
     expect(h.route.mock.calls[0][0].signal.aborted).toBe(true)
     expect(task()).toMatchObject({ codex_qc_status: null, codex_qc_notes: null, status: 'in_progress', codex_qc_run_started_at: null })
@@ -83,6 +83,6 @@ describe('the cloud finisher QC runner', () => {
   it('a reviewer that answers in time still returns its verdict', async () => {
     h.route.mockResolvedValue(reply)
     const deps = defaultFinishDeps({ supabase: {} as never, env: {} })
-    expect(await deps.qc({ taskId: 't1', projectId: 'p1', diff: 'diff --git a/x b/x\n+1', commitUrl: 'u', reviewedSha: 'abc', timeoutMs: 5_000 })).toMatchObject({ verdict: 'SHIP' })
+    expect(await deps.qc({ taskId: 't1', projectId: 'p1', diff: 'diff --git a/x b/x\n+1', commitUrl: 'u', reviewedSha: 'abc', timeoutMs: 5_000, db: memDb(h.tables), cleanupDb: memDb(h.tables) })).toMatchObject({ verdict: 'SHIP' })
   })
 })

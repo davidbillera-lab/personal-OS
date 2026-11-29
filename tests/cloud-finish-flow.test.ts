@@ -35,7 +35,7 @@ describe('finishCloudBuild: the happy path', () => {
     expect(row.cloud_qc).toMatchObject({ base_sha: BASE, head_sha: HEAD, verdict: 'SHIP' })
     expect(row.cloud_pr_url).toBe(`https://github.com/${REPO}/pull/1`)
     expect(r.g.branches.get(reviewBranch())).toBe(HEAD)
-    expect(r.g.statuses).toEqual([{ sha: HEAD, state: 'success', description: 'CodexQC: SHIP' }])
+    expect(r.g.statuses).toEqual([{ sha: HEAD, state: 'success', description: 'CodexQC: SHIP (reviewed bbbbbbb..aaaaaaa)' }])
     expect(r.g.prs).toHaveLength(1)
     expect(r.g.prs[0].head_ref).toBe(reviewBranch())
     // QC reviews the compare diff of the pinned shas, never the live PR diff, and is told which sha it reviewed.
@@ -418,7 +418,7 @@ describe('step 6: review input and the merge gate', () => {
     r.seedBuild()
     r.qc.impl = async () => ({ verdict: 'FIX-FIRST', notes: 'n' })
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    expect(r.g.statuses).toEqual([{ sha: HEAD, state: 'failure', description: 'CodexQC: FIX-FIRST, read the review' }])
+    expect(r.g.statuses).toEqual([{ sha: HEAD, state: 'failure', description: 'CodexQC: FIX-FIRST, read the review (reviewed bbbbbbb..aaaaaaa)' }])
     expect(r.g.prs[0].body).toContain('read the review before merging')
     expect(r.sent[0]).toContain('CodexQC: FIX-FIRST')
   })

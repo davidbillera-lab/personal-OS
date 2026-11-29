@@ -1,13 +1,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- loose fakes in tests */
 // CodexQC round 1 fixes for the cloud finisher (PR #54): repo snapshot, whole-change proof, recovery rotation,
 // per-phase credentials, review slot budget, sweep eligibility, close-out lookup errors, bounded database calls, wording.
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/lib/supabase', () => ({ createAdminSupabaseClient: () => { throw new Error('inject a client') } }))
 
 import {
-  CAP_API_MS, QC_ADMISSION_MS, REVIEW_PRE_QC_CALLS, REVIEW_SLOT_MIN_MS, boundedDb, closeOutSession, finalizeCloudRequest,
-  finishCloudBuild, makeDeadline, OutOfTime, reconcileCloudBuilds,
+  CAP_QC_MS, INVOCATION_MS, ORPHAN_OWN_MS, QC_ADMISSION_MS, REVIEW_PRE_QC_CALLS, REVIEW_SLOT_MIN_MS, SLOT_CALL_MS, START_RESERVE_MS,
+  SWEEP_UNTIL_MS, boundedDb, closeOutSession, finalizeCloudRequest, finishCloudBuild, makeDeadline, OutOfTime, reconcileCloudBuilds,
 } from '@/lib/cloud-build'
 import { GitHubHttpError } from '@/lib/github'
 import { A1, A2, BASE, ENV, HEAD, REPO, T0, baseTree, diffOf, ent, headTree, iso, rig, sha1, uid, type Rig } from './helpers/cloud-rig'
@@ -19,6 +20,7 @@ const reconcile = (r: Rig, deadline = makeDeadline(r.clock.t)) => reconcileCloud
 const ledger = (r: Rig, sid: string) => r.tables.cloud_sessions.find(l => l.session_id === sid)!
 const setHead = (r: Rig, entries: any[]) => r.g.trees.set(HEAD, { entries, truncated: false })
 const lastQc = (r: Rig) => r.qc.calls[r.qc.calls.length - 1]
+const sha256 = (t: string) => createHash('sha256').update(t, 'utf8').digest('hex')
 const PATHS = [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644' }]
 // Pinned, paths checked, waiting only for the reviewer.
 const reviewReady = (r: Rig, k = 1, over: Record<string, unknown> = {}) =>
@@ -260,29 +262,33 @@ describe('per-phase credentials (names only, never values)', () => {
 // ---- 6. review slot budget -----------------------------------------------------------------------------------------------
 
 describe('review slot budget', () => {
-  // Reads of the diff and the blobs are quick in real life; keep them free so the test isolates the enumerated calls.
-  const freeReads = (r: Rig) => {
-    for (const k of ['compareDiff', 'blob'] as const) {
-      const orig = (r.github as any)[k]
-      ;(r.github as any)[k] = async (...a: unknown[]) => { const t = r.clock.t; const v = await orig(...a); r.clock.t = t; return v }
-    }
-    const list = r.api.listSessions
-    r.api.listSessions = async (...a) => { const t = r.clock.t; const v = await list(...a); r.clock.t = t; return v }
-  }
-
-  it('the minimum is reviewer admission plus every call that runs before the reviewer, at its cap', () => {
-    expect(REVIEW_PRE_QC_CALLS).toBe(4) // session read, final-message read, review-branch read, review-branch create
-    expect(REVIEW_SLOT_MIN_MS).toBe(QC_ADMISSION_MS + REVIEW_PRE_QC_CALLS * CAP_API_MS)
+  it('the minimum is reviewer admission plus every call that runs before the reviewer, at the slot cap, and it fits the run', () => {
+    // finish-lease claim, session read, final-message read, review-branch read, review-branch create, compare read
+    expect(REVIEW_PRE_QC_CALLS).toBe(6)
+    expect(REVIEW_SLOT_MIN_MS).toBe(QC_ADMISSION_MS + REVIEW_PRE_QC_CALLS * SLOT_CALL_MS)
+    // sweep + orphan scan + the slot's candidate read + the slot + start recovery's reserve
+    expect(SWEEP_UNTIL_MS + ORPHAN_OWN_MS + SLOT_CALL_MS + REVIEW_SLOT_MIN_MS + START_RESERVE_MS).toBeLessThanOrEqual(INVOCATION_MS)
+    // and the verifying run (no checkpoint) fits inside the same minimum: 6 calls + 10 rounds of blob reads + the checkpoint write
+    expect(REVIEW_PRE_QC_CALLS * SLOT_CALL_MS + 10 * SLOT_CALL_MS + SLOT_CALL_MS).toBeLessThanOrEqual(REVIEW_SLOT_MIN_MS)
   })
 
-  it('a request admitted at the minimum (+1 s for the input reads) still reaches the reviewer with every pre-reviewer call taking its full 20 s', async () => {
-    const r = rig({ callMs: CAP_API_MS })
-    freeReads(r)
-    reviewReady(r)
-    // 29 s into the invocation: the slot's own deadline (280 - 20 reserve) leaves REVIEW_SLOT_MIN_MS + 1 s. The input
-    // reads are bounded to end by the reviewer's admission point, and a call needs at least 1 s (round 2: verifyBy).
-    await reconcile(r, makeDeadline(r.clock.t - 29_000))
+  it('a request admitted at exactly the minimum reaches the reviewer with every call (database included) taking its full 10 s', async () => {
+    const r = rig({ callMs: SLOT_CALL_MS, dbMs: SLOT_CALL_MS })
+    const list = r.api.listSessions
+    r.api.listSessions = async (...a) => { const t = r.clock.t; const v = await list(...a); r.clock.t = t; return v } // the orphan scan
+    // The review input was proven by an earlier run: this is the reviewing run.
+    reviewReady(r, 1, { cloud_review_input: { repo: REPO, base_sha: BASE, head_sha: HEAD, diff_sha256: sha256(diffOf(['lib/a.ts'])), verified_at: iso(T0) } })
+    // 40 s into the invocation: the slot's deadline (280 - 20 reserve) leaves 220 s; its candidate read takes 10 s, so the
+    // admission check sees exactly REVIEW_SLOT_MIN_MS. Then claim, two session reads, branch read, branch create and the
+    // compare read take 10 s each and the reviewer is admitted with exactly QC_ADMISSION_MS left.
+    const given: number[] = []
+    const getSession = r.api.getSession
+    r.api.getSession = async (id, t) => { given.push(t); return getSession(id, t) }
+    await reconcile(r, makeDeadline(r.clock.t - 40_000))
     expect(r.qc.calls).toHaveLength(1)
+    expect(r.qc.calls[0].timeoutMs).toBe(CAP_QC_MS)
+    expect(given[0]).toBe(SLOT_CALL_MS) // the slot's calls are capped at 10 s, not 20 s
+    expect(r.g.calls.blobs).toEqual([]) // checkpointed: no proof repeated
     expect(r.row(ID).cloud_qc).toMatchObject({ verdict: 'SHIP' }) // and the verdict was saved
   })
 

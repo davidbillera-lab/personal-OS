@@ -27,7 +27,8 @@ const PK: Record<string, string> = { cloud_sessions: 'session_id', cloud_build_e
 
 // `hang`: return true to make this one operation never answer on its own; it resolves with an abort error when the
 // caller's abortSignal fires (the way supabase-js reports a timed-out request). The callback should consume itself.
-export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang?: (table: string, mode: string, patch: any) => boolean } = {}) {
+// `onOp`: called once per operation as it settles (the rig uses it to put latency on every database call).
+export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang?: (table: string, mode: string, patch: any) => boolean; onOp?: () => void } = {}) {
   const from = (name: string) => {
     const rows = (tables[name] ??= [])
     const pk = PK[name] ?? 'id'
@@ -68,6 +69,7 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
       return { data: hit.slice(0, max).map(r => ({ ...r })), error: null, ...(wantCount ? { count: hit.length } : {}) }
     }
     const settle = (): Promise<{ data: any; error: any }> => {
+      opts.onOp?.()
       if (opts.hang?.(name, mode, patch)) {
         return new Promise(resolve => {
           const done = () => resolve({ data: null, error: { message: 'AbortError: The operation was aborted' } })
@@ -127,7 +129,9 @@ export const summaryText = (o: { head?: string; notes?: string; tests?: string; 
 
 export type Rig = ReturnType<typeof rig>
 
-export function rig(o: { callMs?: number; env?: Record<string, string | undefined> } = {}) {
+// `callMs`: latency of every Anthropic, GitHub, reviewer and Telegram call (never longer than the call's timeout).
+// `dbMs`: latency of every database call. Both move the fake clock.
+export function rig(o: { callMs?: number; dbMs?: number; env?: Record<string, string | undefined> } = {}) {
   const callMs = o.callMs ?? 0
   const clock = { t: T0 }
   const tick = (ms: number) => { clock.t += ms }
@@ -136,7 +140,8 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
     projects: [{ id: 'p1', repo_url: `https://github.com/${REPO}` }],
   }
   const x: any = { clock, tick, tables, env: o.env ?? ENV, fault: null as Fault | null, hang: null as null | ((t: string, m: string, p: any) => boolean) }
-  x.db = memDb(tables, { fault: (t, m, p) => x.fault?.(t, m, p) ?? null, hang: (t, m, p) => x.hang?.(t, m, p) ?? false })
+  x.dbMs = o.dbMs ?? 0
+  x.db = memDb(tables, { fault: (t, m, p) => x.fault?.(t, m, p) ?? null, hang: (t, m, p) => x.hang?.(t, m, p) ?? false, onOp: () => tick(x.dbMs) })
 
   // Anthropic
   const sessions = new Map<string, any>()
@@ -181,28 +186,28 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
   }
   const crash = (k: string) => { if (g.faults.delete(k)) throw new Error(`crash:${k}`) }
   const github: FinishDeps['github'] = {
-    branchHead: async (r, branch) => { tick(callMs); g.repos.add(r); g.calls.branchHead.push(branch); return g.branches.get(branch) ?? null },
-    mergeBase: async r => { tick(callMs); g.repos.add(r); g.calls.mergeBase++; return g.mergeBase },
-    blob: async (r, sha) => {
-      tick(callMs); g.repos.add(r); g.calls.blobs.push(sha)
+    branchHead: async (r, branch, t) => { tick(Math.min(callMs, t)); g.repos.add(r); g.calls.branchHead.push(branch); return g.branches.get(branch) ?? null },
+    mergeBase: async (r, _b, _h, t) => { tick(Math.min(callMs, t)); g.repos.add(r); g.calls.mergeBase++; return g.mergeBase },
+    blob: async (r, sha, t) => {
+      tick(Math.min(callMs, t)); g.repos.add(r); g.calls.blobs.push(sha)
       const b = g.blobs.get(sha)
       if (!b) throw new GitHubHttpError(404, 'no such blob')
       return b
     },
-    tree: async (r, sha) => {
-      tick(callMs); g.repos.add(r); g.calls.tree.push(sha)
+    tree: async (r, sha, ms) => {
+      tick(Math.min(callMs, ms)); g.repos.add(r); g.calls.tree.push(sha)
       const t = g.trees.get(sha)
       if (!t) throw new Error(`fake: no tree for ${sha}`)
       return t
     },
-    compareDiff: async (r, base, head) => {
-      tick(callMs); g.repos.add(r); g.calls.compare.push([base, head]); crash('compare')
+    compareDiff: async (r, base, head, t) => {
+      tick(Math.min(callMs, t)); g.repos.add(r); g.calls.compare.push([base, head]); crash('compare')
       if (g.diff instanceof Error) throw g.diff
       return g.diff
     },
-    pulls: async (r, branch) => { tick(callMs); g.repos.add(r); return g.prs.filter(p => p.head_ref === branch) },
-    write: async (op: any, ctx: any) => {
-      tick(callMs); g.repos.add(ctx.repo); g.calls.writes.push(op.kind)
+    pulls: async (r, branch, t) => { tick(Math.min(callMs, t)); g.repos.add(r); return g.prs.filter(p => p.head_ref === branch) },
+    write: async (op: any, ctx: any, t: number) => {
+      tick(Math.min(callMs, t)); g.repos.add(ctx.repo); g.calls.writes.push(op.kind)
       const rb = reviewBranchFor(ctx.requestId)
       if (op.kind === 'create_ref') {
         if (g.branches.has(rb)) throw new GitHubHttpError(422, 'Reference already exists')
@@ -235,9 +240,9 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
   let n = 0
   const deps = (over: Partial<FinishDeps> = {}): FinishDeps => ({
     api, supabase: x.db, github, env: x.env, now: () => clock.t, uuid: () => `lease-${++n}`,
-    qc: async a => { qc.calls.push(a); tick(callMs); return qc.impl(a) },
+    qc: async a => { qc.calls.push(a); tick(Math.min(callMs, a.timeoutMs)); return qc.impl(a) },
     completeTask: async a => { completions.push(a); const first = !completed.has(a.taskId); completed.add(a.taskId); return { completed: first } },
-    telegram: async text => { tick(callMs); sent.push(text); return tg.ok },
+    telegram: async (text, t) => { tick(Math.min(callMs, t)); sent.push(text); return tg.ok },
     ...over,
   })
 
@@ -271,7 +276,7 @@ export function rig(o: { callMs?: number; env?: Record<string, string | undefine
     setList: (f: typeof listImpl) => { listImpl = f },
   })
   return x as {
-    clock: { t: number }; tick: (ms: number) => void; tables: Record<string, Row[]>; env: Record<string, string | undefined>; fault: Fault | null; hang: null | ((t: string, m: string, p: any) => boolean); db: any
+    clock: { t: number }; tick: (ms: number) => void; tables: Record<string, Row[]>; env: Record<string, string | undefined>; fault: Fault | null; hang: null | ((t: string, m: string, p: any) => boolean); db: any; dbMs: number
     sessions: Map<string, any>; calls: typeof calls; hooks: typeof hooks; api: CloudApi; g: typeof g; github: FinishDeps['github']; qc: typeof qc
     sent: string[]; tg: { ok: boolean }; deps: (over?: Partial<FinishDeps>) => FinishDeps; completions: any[]
     seedBuild: (k?: number, over?: Row, session?: Row) => { id: string; sid: string }

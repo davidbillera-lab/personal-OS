@@ -130,11 +130,11 @@ describe('step 7 order: validate the PR, then the status, then the PR write', ()
     expect(r.g.statuses).toEqual([])
   })
 
-  it('with no PR: the status is posted before the draft is opened', async () => {
+  it('with no PR: the draft is opened and saved before the status is posted (round 3: PR first, then the mark)', async () => {
     const r = rig()
     r.seedBuild()
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    expect(r.g.calls.writes).toEqual(['create_ref', 'set_status', 'open_draft_pr'])
+    expect(r.g.calls.writes).toEqual(['create_ref', 'open_draft_pr', 'set_status'])
   })
 })
 
@@ -311,15 +311,16 @@ describe('pre-review audit', () => {
     await expect(readTree(REPO, 'a'.repeat(40), { token: 't', fetchImpl: f })).rejects.toThrow(/unexpected form/)
   })
 
-  it('P5: a review-input proof that would end past the reviewer admission point defers early, with that time unspent', async () => {
+  it('P5: a proof that ends past the reviewer admission point is checkpointed, and the run defers before the reviewer', async () => {
     const r = rig()
     r.seedBuild()
-    // 152 s left when the input is read: the diff read takes 5 s, so no blob read could end before 150 s remain.
+    // 152 s left when the input is read: the diff read takes 5 s, so the reviewer cannot be admitted after it. Since round 3
+    // the proof still runs (a saved proof is never wasted) and the next run skips it.
     r.github.compareDiff = async () => { r.tick(5_000); return r.g.diff as string }
     const deadline = makeDeadline(r.clock.t - (280_000 - (QC_ADMISSION_MS + 2_000)))
-    expect(await fin(r, r.deps(), deadline)).toMatchObject({ state: 'deferred', why: 'deadline' })
-    expect(r.g.calls.blobs).toEqual([])
+    expect(await fin(r, r.deps(), deadline)).toEqual({ state: 'deferred', why: 'no_time' })
+    expect(r.g.calls.blobs).toHaveLength(1)
+    expect(r.row(ID).cloud_review_input).toMatchObject({ repo: REPO, head_sha: HEAD })
     expect(r.qc.calls).toEqual([])
-    expect(deadline.at - r.clock.t).toBeGreaterThanOrEqual(QC_ADMISSION_MS - 5_000)
   })
 })

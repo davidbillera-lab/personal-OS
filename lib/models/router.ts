@@ -43,6 +43,8 @@ async function logCost(
     brain_dump_id?: string
   }
 ) {
+  // Deliberate, for every caller: an insert error is not retried or thrown, so a failed cost row never discards a model
+  // answer that was already paid for. Under the cloud finisher's bounded client a hung insert is aborted the same way.
   await supabase.from('model_costs').insert({
     model: fields.model,
     provider: (fields.model.startsWith('gpt') || fields.model.startsWith('codex')) ? 'openai'
