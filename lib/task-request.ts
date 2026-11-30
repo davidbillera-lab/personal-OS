@@ -38,6 +38,7 @@ export type LinkedRequest = {
   cloud_outcome?: { status?: unknown; reason?: unknown; verdict?: unknown; pr_url?: unknown } | null
   cloud_cost_cents?: number | null
   cloud_cost_open?: boolean
+  cloud_cost_unavailable?: boolean // the ledger read failed or may be truncated; distinct from "no cost recorded"
 }
 
 export const FINISHED_STATUSES = ['completed', 'failed', 'cancelled']

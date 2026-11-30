@@ -2,7 +2,7 @@
 
 **Who this is for:** anyone running or minding cloud builds who is not David. Each section says what to check, what to do, and when to stop and call David.
 
-**What a cloud build is, in one paragraph.** On a project card, David approves a plan with the builder set to "Claude (cloud)". Mission Control starts a session in Anthropic's sandbox. The agent writes the change and pushes a branch `mc-build-<id>` as the bot account `mc-builder-bot`. When it goes idle, Anthropic calls our webhook. We then check the change, have CodexQC review it, copy it to a review branch `mc-review-<id>` and open a **draft PR**. David merges or closes that PR. Nothing merges by itself.
+**What a cloud build is, in one paragraph.** On a project card, David approves a plan with the builder set to "Claude (cloud)". Mission Control starts a session in Anthropic's sandbox. The agent writes the change and pushes a branch `mc-build-<id>` as the bot account `mc-builder-bot`. When the agent stops working (the session goes "idle"), Anthropic calls our webhook; that is when finishing starts. We then check the change, have CodexQC review it, copy it to a review branch `mc-review-<id>` and open a **draft PR**. David merges or closes that PR. Nothing merges by itself.
 
 **Names used below.** Console workspace: `mission-control-builds`. Webhook URL: `https://mc.jsgliquidators.com/api/cloud-builds/webhook`. Session list: `https://platform.claude.com/sessions` (Developers and Admins only; pick the `mission-control-builds` workspace).
 
@@ -23,7 +23,11 @@
 | Blocked | The reason, in one plain sentence. |
 | Failed | The reason and the cost. |
 
-"Cost: pending" means the session is still being closed out. It fills in on its own.
+"Cost: pending" means the session is still being closed out. The card does not update by itself: **refresh the page** to see the updated cost. Cost is read from the database when the page loads.
+
+Two notes mean the page could not read something, which is different from "nothing there": "Cost: unavailable (could not load the cost record...)" and "Some build history didn't load". Refresh once. If it is still there, call David (the page logs the failed read).
+
+Only the most recent 50 done tasks show cloud details; older done tasks show none. That is a display limit, the PRs themselves are on GitHub.
 
 ## Settings that matter (names only)
 
@@ -76,8 +80,8 @@ Do one at a time. After each, run the matching check, and write the date in the 
 
 The Console has **no test-send button**. Delivery is proven by a real session.
 
-1. In the Console, workspace `mission-control-builds`, webhook settings: the URL is the one in "Names used below", subscribed to `session.status_idled` and `session.status_terminated`. If the Console lists delivery attempts, look there first (we haven't confirmed it does).
-2. After any real build finishes, open the Vercel project, Logs (runtime), filter the path `/api/cloud-builds/webhook`. Expected: a request with status **200** within a minute or two of the session going idle.
+1. In the Console, workspace `mission-control-builds`, webhook settings: the URL is the one in "Names used below", subscribed to `session.status_idled` and `session.status_terminated` (the server also treats `session.requires_action` as a finish signal; subscribe to it too if the Console offers it). If the Console lists delivery attempts, look there first (we haven't confirmed it does).
+2. After any real build finishes, open the Vercel project, Logs (runtime), filter the path `/api/cloud-builds/webhook`. Expected: a request with status **200** within a minute or two of the agent stopping (session idle).
 3. **Status 401** = the signature didn't verify (see below). **Status 500** = we couldn't write to the database; Anthropic retries on its own, so look again in a few minutes, and call David if it keeps failing.
 4. **No webhook request at all** is not an emergency: the cron (twice a day) and the card's Retry finish both still finish builds. It does mean the webhook is mis-registered; check step 1.
 
@@ -91,16 +95,17 @@ Until this is fixed builds still finish through the cron and Retry finish, just 
 ## A build is stuck or failed
 
 1. Open the project card. Click **Retry finish** (only shown while the cloud build is in progress). It re-runs the finishing steps for that one request and tells you the result ("running" means the agent is still working: wait).
-2. Still stuck after Retry finish: copy the session id from the card, open the Console session list (`mission-control-builds` workspace), find that session, and read it. Status running = the agent is still going (long builds happen); idle or terminated with no PR on the card = the finish is failing: note the request id and call David.
+2. Still stuck after Retry finish: copy the session id from the card, open the Console session list (`mission-control-builds` workspace), find that session, and read it. Status running = the agent is still going (long builds happen). Idle only means the agent stopped and finishing should have started: if the card still shows no PR and no reason a few minutes after Retry finish, the finish is failing: note the request id and call David. Terminated or archived with no PR and no reason on the card is the same.
 3. **Do not start another build for the same work while the first is running.** Two sessions cost twice.
 4. The system also cleans up after itself: the cron ends and costs sessions it finds, and reports anything still open after 24 hours in a Telegram message "Cloud builds: N issues". If you get one, the line names the session id: confirm in the Console that it ended (below) and call David if it didn't.
 
 ## Confirm a session ended (and its cost was recorded)
 
-- Console session list: the session's status is idle or terminated, not running.
+**Idle is not ended.** Idle means the agent stopped; the server then finishes the build and closes the session out (terminated or archived). A clean close-out needs all three:
+- Console: the session is **terminated or archived**, not running and not merely idle. (Archived sessions may be hidden from the Console list by default; the ledger below is the authority.)
 - Database (Supabase SQL editor, read only), with the request id from the card:
   `select session_id, ended_at, cost_cents, cost_recorded_at from cloud_sessions where request_id = '<request id>';`
-  Clean = `ended_at` and `cost_recorded_at` both filled in. A row with either empty has an unfinished close-out. The next cron run retries it; if it is still empty a day later, call David.
+  `ended_at` filled in, and `cost_recorded_at` filled in. A row with either empty has an unfinished close-out. The next cron run retries it; if it is still empty a day later, call David.
 
 ## Overriding a blocked build by hand
 
@@ -129,10 +134,10 @@ The proof shows GitHub still refuses what the bot must never do. Run it after ro
 
 Submit one trivial request that changes one line of a docs file, approve it with "Claude (cloud)", and watch:
 1. The card shows "Building in the cloud" with a session id.
-2. The session appears in the Console list, then goes idle.
+2. The session appears in the Console list, goes idle (agent stopped), then ends (terminated or archived).
 3. A **200** shows in the webhook logs (see Verify the webhook).
 4. A draft PR appears from `mc-review-<id>`, with a CodexQC verdict and a cost on the card.
-5. The Console shows the session ended, and the ledger query shows `ended_at` and `cost_recorded_at` filled in.
+5. The Console shows the session terminated or archived (not just idle), and the ledger query shows `ended_at` and `cost_recorded_at` both filled in.
 If any of these fails: unset `CLOUD_BUILD_ENABLED`, redeploy, call David. Close the draft PR without merging.
 
 ## Handing the bot account and workspace to a new owner (cutover)
@@ -143,7 +148,7 @@ Follow the order. Nothing may be stranded under the old owner.
 2. **Drain.** Wait until no request is in progress and the ledger has no open rows (`select * from cloud_sessions where ended_at is null or cost_recorded_at is null;` returns nothing). Merge or close every open `mc-review-*` PR.
 3. **Wait out the orphan window.** Keep the **old** credentials and agent id in place for **48 hours** after the last cloud approval, so the cron can still catch a session that was created late. Then confirm in the old workspace's Console that nothing is running and the ledger is still clean.
 4. **Switch.** The new owner creates the new workspace, and its key, in the Console. Run `node scripts/setup-cloud-builder.mjs` against it (it prints only the agent and environment ids; the key stays in the shell). Put the new key, ids and tokens into Vercel. Key and ids must be from the same new workspace.
-5. **Register the webhook in the new workspace.** In the new workspace's Console webhook settings, add the URL from "Names used below", subscribed to `session.status_idled` and `session.status_terminated`. Put the **new** signing secret into `CLOUD_BUILD_WEBHOOK_SECRET`. Set the spend limit on the new workspace. Redeploy.
+5. **Register the webhook in the new workspace.** In the new workspace's Console webhook settings, add the URL from "Names used below", subscribed to the same events as in "Verify the webhook". Put the **new** signing secret into `CLOUD_BUILD_WEBHOOK_SECRET`. Set the spend limit on the new workspace. Redeploy.
 6. **Prove containment** for the new owner (containment proof, including the review-token proof).
 7. **Turn it on and smoke check.** Set `CLOUD_BUILD_ENABLED=true`, redeploy, and make the smoke check the first and only approval. **It must end with a correct draft PR, and a 200 for a signed webhook event from the new workspace in the Vercel logs.** A draft PR alone does not prove delivery, because the cron can also finish a build. If either is missing, unset the flag again and fix before approving anything else.
 8. **Only then revoke the old credentials**, including the old review token, the old bot token, the old workspace key and the old webhook.

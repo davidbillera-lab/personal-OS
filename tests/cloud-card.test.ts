@@ -30,7 +30,7 @@ describe('cloudCardView', () => {
     expect(v.cost).toBe('$1.37')
     expect(v.verdict).toBe('SHIP')
     expect(v.binaryLine).toBe('2 binary files not reviewed; the complete list is in the PR description')
-    expect(v.blockedReason).toBeNull()
+    expect(v.reason).toBeNull()
   })
 
   it('cost still being recorded says pending, not a partial number', () => {
@@ -41,7 +41,7 @@ describe('cloudCardView', () => {
   it('blocked: the reason is returned as literal text, never markup or a link', () => {
     const reason = 'File <script>alert(1)</script> [click](https://evil.example) is not UTF-8 text'
     const v = cloudCardView({ ...base, status: 'blocked', cloud_outcome: { status: 'blocked', reason } })!
-    expect(v.blockedReason).toBe(reason)
+    expect(v.reason).toBe(reason)
     expect(v.prUrl).toBeNull()
     expect(v.consoleUrl).toBeNull()
   })
@@ -50,5 +50,11 @@ describe('cloudCardView', () => {
     for (const bad of ['javascript:alert(1)', 'http://github.com/o/r/pull/1', 'https://evil.example/o/r/pull/1', 'https://github.com/o/r/pull/1/../x', 'https://github.com/o/r/pull/1?x=<script>']) {
       expect(cloudCardView({ ...base, status: 'awaiting_approval', cloud_pr_url: bad })!.prUrl).toBeNull()
     }
+  })
+
+  it('failed: the reason and the cost are both shown', () => {
+    const v = cloudCardView({ ...base, status: 'failed', cloud_outcome: { status: 'failed', reason: 'The agent session ended with an error.' }, cloud_cost_cents: 88 })!
+    expect(v.reason).toBe('The agent session ended with an error.')
+    expect(v.cost).toBe('$0.88')
   })
 })

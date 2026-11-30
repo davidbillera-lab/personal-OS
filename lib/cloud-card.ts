@@ -12,6 +12,7 @@ export type CloudCardInput = {
   // Sum of cloud_sessions.cost_cents for this request; costOpen = some row has no recorded cost yet.
   cloud_cost_cents?: number | null
   cloud_cost_open?: boolean
+  cloud_cost_unavailable?: boolean
 }
 
 export type CloudCardView = {
@@ -22,7 +23,7 @@ export type CloudCardView = {
   cost: string | null
   verdict: string | null
   binaryLine: string | null
-  blockedReason: string | null
+  reason: string | null // any outcome's plain-text reason (blocked, failed, ...)
 }
 
 // platform.claude.com/sessions is the documented Console session list (Managed Agents section).
@@ -50,11 +51,12 @@ export function cloudCardView(r: CloudCardInput): CloudCardView | null {
     sessionId: text(r.cloud_session_id),
     consoleUrl: building && r.cloud_session_id ? CONSOLE_SESSIONS_URL : null,
     prUrl: safePrUrl(r.cloud_pr_url) ?? safePrUrl(outcome?.pr_url),
-    cost: r.cloud_cost_cents == null ? null
+    cost: r.cloud_cost_unavailable ? 'unavailable (could not load the cost record; refresh to retry)'
+      : r.cloud_cost_cents == null ? null
       : r.cloud_cost_open ? 'pending (session still being closed out)'
       : `$${(r.cloud_cost_cents / 100).toFixed(2)}`,
     verdict,
     binaryLine: binaries > 0 ? `${binaries} binary file${binaries === 1 ? '' : 's'} not reviewed; the complete list is in the PR description` : null,
-    blockedReason: outcome?.status === 'blocked' ? text(outcome.reason) : null,
+    reason: text(outcome?.reason),
   }
 }

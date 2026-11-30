@@ -94,6 +94,8 @@ interface Props {
   linkedRequests: Record<string, LinkedRequest>
   // Computed server-side from env; the client only ever sees this boolean.
   cloudReady: boolean
+  // Set when linked-request or cost reads failed or may be incomplete; shown instead of silently empty cards.
+  cloudNote?: string | null
 }
 
 const CloudReadyContext = createContext(false)
@@ -873,7 +875,7 @@ function CloudBuildInfo({ request }: { request: LinkedRequest }) {
           {v.consoleUrl && <> <a href={v.consoleUrl} target="_blank" rel="noopener noreferrer" className={link}>Open Console sessions →</a></>}
         </p>
       )}
-      {v.blockedReason && <p className="text-orange-300 whitespace-pre-wrap">{v.blockedReason}</p>}
+      {v.reason && <p className="text-orange-300 whitespace-pre-wrap">{v.reason}</p>}
       {v.prUrl && <a href={v.prUrl} target="_blank" rel="noopener noreferrer" className={link}>Cloud build PR →</a>}
       {v.verdict && <p>CodexQC: {v.verdict}</p>}
       {v.binaryLine && <p className="text-amber-300">{v.binaryLine}</p>}
@@ -1170,6 +1172,7 @@ export function ProjectWorkspaceTabs({
   killCriteriaChecks,
   linkedRequests,
   cloudReady,
+  cloudNote,
 }: Props) {
   const router = useRouter()
   const [activeStage, setActiveStage] = useState<ActiveStage>('dumps')
@@ -1318,6 +1321,9 @@ export function ProjectWorkspaceTabs({
 
         {/* ── Main panel: flex-1 ── */}
         <div className="flex-1 min-w-0 px-5">
+          {cloudNote && (activeStage === 'spec_review' || activeStage === 'in_flight' || activeStage === 'done') && (
+            <p role="status" className="mb-3 rounded border border-amber-500/30 bg-amber-900/10 px-3 py-2 text-[11px] text-amber-300">{cloudNote}</p>
+          )}
 
           {/* DUMPS */}
           {activeStage === 'dumps' && (
