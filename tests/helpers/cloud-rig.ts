@@ -107,7 +107,44 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
     }
     return b
   }
-  return { from } as any
+  // The one stored function the cloud code calls (migration 036). Same rules as the SQL: an open obligation on the ledger row,
+  // and its request either done building or holding a different adopted session; least recently tried first, at most 200.
+  const rpc = (fn: string, args: { p_limit?: number } = {}) => {
+    let signal: AbortSignal | null = null
+    const run = (): { data: any; error: any } => {
+      const f = opts.fault?.(`rpc:${fn}`, 'rpc', args)
+      if (f) return { data: null, error: { message: f } }
+      if (fn !== 'cloud_ledger_sweep_rows') return { data: null, error: { message: `fake: unknown function ${fn}` } }
+      const reqs = tables.mc_requests ?? []
+      const hit = (tables.cloud_sessions ?? []).filter(l => (l.ended_at == null || l.cost_recorded_at == null) && (() => {
+        const q = reqs.find(r => r.id === l.request_id)
+        return !!q && (q.status !== 'in_progress' || (q.cloud_session_id != null && q.cloud_session_id !== l.session_id))
+      })())
+      hit.sort((a, b) => {
+        if ((a.last_attempt_at == null) !== (b.last_attempt_at == null)) return a.last_attempt_at == null ? -1 : 1
+        if (a.last_attempt_at !== b.last_attempt_at) return a.last_attempt_at < b.last_attempt_at ? -1 : 1
+        return a.session_id < b.session_id ? -1 : a.session_id > b.session_id ? 1 : 0
+      })
+      const lim = Math.min(Math.max(args.p_limit ?? 200, 1), 200)
+      return { data: hit.slice(0, lim).map(r => ({ session_id: r.session_id, request_id: r.request_id, discovered_at: r.discovered_at })), error: null }
+    }
+    const settle = (): Promise<{ data: any; error: any }> => {
+      opts.onOp?.()
+      if (opts.hang?.(`rpc:${fn}`, 'rpc', args)) {
+        return new Promise(resolve => {
+          const done = () => resolve({ data: null, error: { message: 'AbortError: The operation was aborted' } })
+          if (signal?.aborted) done(); else signal?.addEventListener('abort', done)
+        })
+      }
+      return Promise.resolve(run())
+    }
+    const q: any = {
+      abortSignal: (sg: AbortSignal) => { signal = sg; return q },
+      then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => settle().then(res, rej),
+    }
+    return q
+  }
+  return { from, rpc } as any
 }
 
 // ---- diff / tree / summary fixtures ---------------------------------------------------------------

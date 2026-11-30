@@ -122,8 +122,11 @@ describe('diff vs cloud_paths', () => {
     expect(checkDiffCoversPaths(hunk('a.ts') + hunk('b.ts'), [mod('a.ts')])).toMatchObject({ ok: false })
   })
   it('blocks a binary change and a changed blob with no hunk', () => {
+    // an image passes this pre-filter (proven later by blob id and mode); an executable or loadable binary does not
     const bin = 'diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n'
-    expect(checkDiffCoversPaths(bin, [mod('i.png')])).toMatchObject({ ok: false })
+    expect(checkDiffCoversPaths(bin, [mod('i.png')])).toEqual({ ok: true })
+    const wasm = 'diff --git a/m.wasm b/m.wasm\nindex 1..2 100644\nBinary files a/m.wasm and b/m.wasm differ\n'
+    expect(checkDiffCoversPaths(wasm, [mod('m.wasm')])).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file \(\.wasm\)/) })
     const empty = 'diff --git a/a.ts b/a.ts\nindex 1..2 100644\n'
     expect(checkDiffCoversPaths(empty, [mod('a.ts')])).toMatchObject({ ok: false })
   })

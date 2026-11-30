@@ -307,15 +307,15 @@ describe('step 6: review input and the merge gate', () => {
   it.each([
     ['a diff missing a path from cloud_paths', diffOf(['lib/a.ts']), /missing lib\/b\.ts/],
     ['a diff with an extra path', diffOf(['lib/a.ts', 'lib/zzz.ts']), /extra lib\/zzz\.ts/],
-    ['a binary change', 'diff --git a/lib/a.ts b/lib/a.ts\nindex 1..2 100644\nBinary files a/lib/a.ts and b/lib/a.ts differ\n', /no hunk/],
-    ['a changed path with no hunk', 'diff --git a/lib/a.ts b/lib/a.ts\nindex 1..2 100644\n', /no hunk/],
-    ['an unparseable header', 'diff --git "a/lib/a.ts" "b/lib/a.ts"\n', /unparseable/],
+    ['a binary change', 'diff --git a/lib/a.ts b/lib/a.ts\nindex 1..2 100644\nBinary files a/lib/a.ts and b/lib/a.ts differ\n', /binary file/],
+    ['a changed path with no hunk', 'diff --git a/lib/a.ts b/lib/a.ts\nindex 1..2 100644\n', /shows no changes/],
+    ['an unparseable header', 'diff --git "a/lib/a.ts" "b/lib/a.ts"\n', /file header/],
   ])('%s blocks before the reviewer is called', async (_n, diff, reason) => {
     const r = rig()
     r.seedBuild()
     if (/missing/.test(String(reason))) setHead(r, [...headTree(), ent('lib/b.ts', 'b1')])
     r.g.diff = diff
-    await noReview(r, /review input incomplete/)
+    await noReview(r, /reviewer can't (check|see|read)|can't read/)
     expect(r.row(ID).cloud_outcome.reason).toMatch(reason)
     expect(r.qc.calls).toEqual([])
   })
@@ -344,7 +344,7 @@ describe('step 6: review input and the merge gate', () => {
     r.seedBuild()
     const { GitHubHttpError } = await import('@/lib/github')
     r.g.diff = new GitHubHttpError(406, 'diff too large')
-    await noReview(r, /GitHub refused the diff/)
+    await noReview(r, /GitHub refused to produce the diff/)
   })
 
   it('QC lease held by another run: non-terminal, marker kept, no ping, no outcome', async () => {
@@ -490,7 +490,7 @@ describe('step 7: the PR', () => {
     expect(close).toBeGreaterThan(open)
     const inner = lines.slice(open + 1, close).join('\n')
     const outer = [...lines.slice(0, open), ...lines.slice(close + 1)].join('\n')
-    expect(inner).toContain('@someone')
+    expect(inner).toContain('@\u200dsomeone') // defused: a zero-width joiner after the @, so it can never notify
     expect(inner).toContain('http://evil.test')
     expect(outer).not.toMatch(/@someone|evil\.test/)
     expect(body).not.toMatch(/SECRET-REQUEST-TEXT|SECRET-PLAN|@everyone/)

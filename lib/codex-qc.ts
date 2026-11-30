@@ -175,7 +175,7 @@ async function reviewAndRecord(
 export async function completePassedTask(
   supabase: SupabaseClient,
   a: { taskId: string; projectId: string; commitUrl?: string; fromReview?: boolean; qcRunId?: string; boardSignal?: AbortSignal | null },
-): Promise<{ completed: boolean; superseded?: boolean }> {
+): Promise<{ completed: boolean; superseded?: boolean; boardSkipped?: string }> {
   const closeHandoff = () => supabase.from('agent_handoffs')
     .update({ status: 'done', github_commit_url: a.commitUrl, completed_at: new Date().toISOString() }).eq('task_id', a.taskId)
   if (!a.fromReview) {
@@ -202,20 +202,28 @@ export async function completePassedTask(
     if (t?.status === 'done') await closeOpenHandoff() // our own earlier transition: repair a handoff a crash left open
     return { completed: false } // already done by an earlier run (or changed by hand): no board
   }
+  // A board that did not run for time or an error is made visible (logged here, and `boardSkipped` is recorded on the request
+  // by the caller). It is not retried: it is advisory and runs again when the next task of the project completes.
+  let boardSkipped: string | undefined
   if (!a.boardSignal) {
+    boardSkipped = 'out of time'
     console.error('[codex-qc] ship board skipped: no time left in this run')
   } else {
-    // minimal: a board skipped for time (or lost to a crash right after the transition) is not retried; it is advisory and
-    // runs again when the next task of the project completes. Upgrade path: a board-pending flag on projects.
+    // minimal: no retry (a crash right after the transition loses the board silently, since nothing records it before the
+    // run starts). Upgrade path: a board-pending flag on projects.
     try {
       const board = await runProjectShipAdvisoryBoard(a.projectId, { supabase, signal: a.boardSignal })
-      if ('error' in board && board.error) console.error('[codex-qc] ship board failed:', String(board.error).slice(0, 200))
+      if ('error' in board && board.error) {
+        boardSkipped = 'it failed'
+        console.error('[codex-qc] ship board failed:', String(board.error).slice(0, 200))
+      }
     } catch (err) {
+      boardSkipped = 'it failed'
       console.error('[codex-qc] ship board failed:', err instanceof Error ? err.message.slice(0, 200) : 'error')
     }
   }
   await closeOpenHandoff()
-  return { completed: true }
+  return { completed: true, ...(boardSkipped ? { boardSkipped } : {}) }
 }
 
 // `signal` (optional): abort cancels the provider call; an aborted run writes nothing but still releases its own lease.
