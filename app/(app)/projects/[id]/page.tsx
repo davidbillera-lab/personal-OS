@@ -3,7 +3,7 @@ import { createAdminSupabaseClient } from '@/lib/supabase'
 import { ProjectWorkspaceTabs } from '@/components/ProjectWorkspaceTabs'
 import { getProjectHealth } from '@/lib/health'
 import type { AgentHandoff, KillCriteriaCheck } from '@/lib/types'
-import type { LinkedRequest } from '@/lib/task-request'
+import { loadLinkedRequests } from '@/lib/cloud-card-data'
 import { cloudBuildReadyNow } from '@/lib/cloud-build'
 
 // Server actions run under this page's limit; a Codex QC review takes 30-90s. 300s is the Hobby (Fluid) max.
@@ -41,19 +41,11 @@ export default async function ProjectWorkspacePage({ params }: Props) {
 
   const health = await getProjectHealth(id).catch(() => null)
 
-  // Newest linked agent request per open task (read-through; nothing is copied into tasks).
-  const taskIds = (tasks ?? []).map(t => t.id)
-  const linkedRequests: Record<string, LinkedRequest> = {}
-  if (taskIds.length > 0) {
-    const { data: requests } = await supabase
-      .from('mc_requests')
-      .select('id, task_id, status, phase, assigned_to, latest_progress, blocker, result_summary, artifact_refs, plan_submitted_at, plan, plan_by, updated_at, cloud_start_claimed_at')
-      .in('task_id', taskIds)
-      .order('created_at', { ascending: false })
-    for (const r of (requests ?? []) as LinkedRequest[]) {
-      if (!linkedRequests[r.task_id]) linkedRequests[r.task_id] = r
-    }
-  }
+  // Newest linked agent request per open task, plus the most recent done tasks (a shipped cloud build moves its task to
+  // done and its PR link must stay visible). Bounded and loud about failures: see lib/cloud-card-data.ts.
+  const { linked: linkedRequests, note: cloudNote } = await loadLinkedRequests(
+    supabase, id, (tasks ?? []).map(t => t.id), (doneTasks ?? []).map(t => t.id),
+  )
 
   let claudeMd = ''
   let decisionsMd = ''
@@ -88,6 +80,7 @@ export default async function ProjectWorkspacePage({ params }: Props) {
       killCriteriaChecks={(killChecks ?? []) as KillCriteriaCheck[]}
       linkedRequests={linkedRequests}
       cloudReady={cloudBuildReadyNow()}
+      cloudNote={cloudNote}
     />
   )
 }

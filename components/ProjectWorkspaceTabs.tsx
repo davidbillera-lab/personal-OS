@@ -28,6 +28,7 @@ import {
   type LinkedRequest,
   type TaskRoute,
 } from '@/lib/task-request'
+import { cloudCardView } from '@/lib/cloud-card'
 import { qcReportMeta, type QcVerdict } from '@/lib/qc-verdict'
 import { ProjectChat } from '@/components/ProjectChat'
 import { ProjectGraph } from '@/components/ProjectGraph'
@@ -93,6 +94,8 @@ interface Props {
   linkedRequests: Record<string, LinkedRequest>
   // Computed server-side from env; the client only ever sees this boolean.
   cloudReady: boolean
+  // Set when linked-request or cost reads failed or may be incomplete; shown instead of silently empty cards.
+  cloudNote?: string | null
 }
 
 const CloudReadyContext = createContext(false)
@@ -857,6 +860,30 @@ function RetryFinish({ request, projectId }: { request: LinkedRequest; projectId
   )
 }
 
+// Cloud-build state. Everything agent- or path-derived is a React text node (no markdown, no raw HTML); links come only
+// from lib/cloud-card.ts, which accepts a github.com pull URL and the fixed Console list URL.
+function CloudBuildInfo({ request }: { request: LinkedRequest }) {
+  const v = cloudCardView(request)
+  if (!v) return null
+  const link = 'text-[11px] text-blue-400 hover:text-blue-300'
+  return (
+    <div className="flex flex-col gap-0.5 text-[11px] text-gray-300">
+      {v.headline && <p className="font-medium text-amber-300">{v.headline}</p>}
+      {v.sessionId && (
+        <p className="text-gray-400">
+          Session: <span className="font-mono">{v.sessionId}</span>
+          {v.consoleUrl && <> <a href={v.consoleUrl} target="_blank" rel="noopener noreferrer" className={link}>Open Console sessions →</a></>}
+        </p>
+      )}
+      {v.reason && <p className="text-orange-300 whitespace-pre-wrap">{v.reason}</p>}
+      {v.prUrl && <a href={v.prUrl} target="_blank" rel="noopener noreferrer" className={link}>Cloud build PR →</a>}
+      {v.verdict && <p>CodexQC: {v.verdict}</p>}
+      {v.binaryLine && <p className="text-amber-300">{v.binaryLine}</p>}
+      {v.cost && <p>Cost: {v.cost}</p>}
+    </div>
+  )
+}
+
 function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; projectId: string }) {
   const prUrl = request.status === 'completed' ? firstPrUrl(request.artifact_refs) : null
   const planReady = request.status === 'submitted' && request.phase === 'planned' && !!request.plan
@@ -881,6 +908,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
           View PR →
         </a>
       )}
+      <CloudBuildInfo request={request} />
       {planReady && <PlanApproval request={request} projectId={projectId} />}
       {request.status === 'in_progress' && !!request.cloud_start_claimed_at && <RetryFinish request={request} projectId={projectId} />}
     </div>
@@ -1002,10 +1030,12 @@ function DonePanel({
   project,
   doneTasks,
   handoffs,
+  linkedRequests,
 }: {
   project: Project
   doneTasks: Task[]
   handoffs: AgentHandoff[]
+  linkedRequests: Record<string, LinkedRequest>
 }) {
   const [archiveState, setArchiveState] = useState<'idle' | 'confirm' | 'loading' | 'done'>('idle')
   const [isPending, startTransition] = useTransition()
@@ -1109,6 +1139,7 @@ function DonePanel({
                     </a>
                   )}
                 </div>
+                {linkedRequests[task.id] && <CloudBuildInfo request={linkedRequests[task.id]} />}
                 {task.codex_qc_notes && task.codex_qc_status !== 'passed' && (
                   <p className="text-[11px] text-gray-500 leading-snug border-t border-white/5 pt-2">
                     {task.codex_qc_notes}
@@ -1141,6 +1172,7 @@ export function ProjectWorkspaceTabs({
   killCriteriaChecks,
   linkedRequests,
   cloudReady,
+  cloudNote,
 }: Props) {
   const router = useRouter()
   const [activeStage, setActiveStage] = useState<ActiveStage>('dumps')
@@ -1289,6 +1321,9 @@ export function ProjectWorkspaceTabs({
 
         {/* ── Main panel: flex-1 ── */}
         <div className="flex-1 min-w-0 px-5">
+          {cloudNote && (activeStage === 'spec_review' || activeStage === 'in_flight' || activeStage === 'done') && (
+            <p role="status" className="mb-3 rounded border border-amber-500/30 bg-amber-900/10 px-3 py-2 text-[11px] text-amber-300">{cloudNote}</p>
+          )}
 
           {/* DUMPS */}
           {activeStage === 'dumps' && (
@@ -1413,6 +1448,7 @@ export function ProjectWorkspaceTabs({
               project={project}
               doneTasks={doneTasks}
               handoffs={handoffs}
+              linkedRequests={linkedRequests}
             />
           )}
 
