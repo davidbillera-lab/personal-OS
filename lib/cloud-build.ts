@@ -8,7 +8,10 @@ import {
   GitHubHttpError, cloudReviewWrite, fetchGitHubCompareDiff, listPullsForHead, readBlob, readBranchHead, readMergeBase, readTree,
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
-import { EMPTY_BLOB_SHA, verifyReviewInput } from '@/lib/review-diff'
+import {
+  EMPTY_BLOB_SHA, binaryLine, binaryModeReason, binaryNotAllowedReason, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  type BinaryNote,
+} from '@/lib/review-diff'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 
 // Cloud builds (step 3). Spec: specs/2026-11-24-mc-step3-cloud-builds.md.
@@ -376,16 +379,19 @@ export function uuidV5(name: string, namespace: string = CLOUD_NAMESPACE): strin
 export const AGENT_TEXT_CAP = 2000
 export const capText = (t: string, cap: number = AGENT_TEXT_CAP): string => (t.length > cap ? `${t.slice(0, cap - 1)}…` : t)
 
-// GitHub: a fence longer than the longest backtick run in the text, so nothing inside can close it.
-export function fenceForGitHub(text: string): string {
-  const t = capText(text).replace(/\r/g, '')
+// GitHub: a fence longer than the longest backtick run in the text, so nothing inside can close it, and every @name
+// defused with a zero-width joiner after the @ (so it can never notify anyone, whatever renders it). `cap` is for text the
+// operator relies on in full (the binary list): pass Infinity there and enforce a size budget instead of clipping.
+export const defuseMentions = (t: string): string => t.replace(/@(?=[A-Za-z0-9_-])/g, '@\u200d')
+export function fenceForGitHub(text: string, cap: number = AGENT_TEXT_CAP): string {
+  const t = defuseMentions(capText(text, cap).replace(/\r/g, ''))
   const longest = Math.max(0, ...(t.match(/`+/g) ?? []).map(m => m.length))
   const fence = '`'.repeat(Math.max(3, longest + 1))
   return `${fence}\n${t}\n${fence}`
 }
 
 // Telegram: plain text, sent with no parse_mode (so no formatting character means anything). Control chars dropped.
-export const plainForTelegram = (text: string, cap: number = AGENT_TEXT_CAP): string => capText(text, cap).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+export const plainForTelegram = (text: string, cap: number = AGENT_TEXT_CAP): string => defuseMentions(capText(text, cap).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ''))
 
 const oneLine = (t: string, cap = 300) => capText(t.replace(/\s+/g, ' ').trim(), cap)
 
@@ -426,7 +432,7 @@ export function protectedPathReason(changes: PathChange[]): string | null {
   return oneLine(`protected paths changed: ${hits.slice(0, 10).join(', ')}${hits.length > 10 ? `, +${hits.length - 10} more` : ''}`, 600)
 }
 
-type DiffFile = { paths: string[]; hasHunk: boolean; rename: boolean; similarity100: boolean }
+type DiffFile = { paths: string[]; hasHunk: boolean; rename: boolean; similarity100: boolean; binary: boolean }
 
 // Reads the file headers of a unified diff. An unparseable header is an error, never a guess.
 export function parseDiffFiles(diff: string): { ok: true; files: DiffFile[] } | { ok: false; reason: string } {
@@ -456,6 +462,7 @@ export function parseDiffFiles(diff: string): { ok: true; files: DiffFile[] } | 
       hasHunk: blk.body.some(l => l.startsWith('@@ ')),
       rename,
       similarity100: blk.body.some(l => l === 'similarity index 100%'),
+      binary: !blk.body.some(l => l.startsWith('@@ ')) && blk.body.some(l => /^Binary files .* differ$/.test(l) || l === 'GIT binary patch'),
     })
   }
   return { ok: true, files }
@@ -466,13 +473,13 @@ export function parseDiffFiles(diff: string): { ok: true; files: DiffFile[] } | 
 // verifyReviewInput (lib/review-diff.ts), which rebuilds each file from its base blob and the exact diff text.
 export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok: true } | { ok: false; reason: string } {
   const parsed = parseDiffFiles(diff)
-  if (!parsed.ok) return parsed
+  if (!parsed.ok) return { ok: false, reason: unreadableDiffReason(changes.map(c => c.path)) }
   const inDiff = new Set(parsed.files.flatMap(f => f.paths))
   const expected = new Set(changes.map(c => c.path))
   const missing = [...expected].filter(p => !inDiff.has(p))
   const extra = [...inDiff].filter(p => !expected.has(p))
   if (missing.length || extra.length) {
-    return { ok: false, reason: oneLine(`diff paths differ from the change set (missing ${missing.slice(0, 5).join(', ') || 'none'}; extra ${extra.slice(0, 5).join(', ') || 'none'})`, 400) }
+    return { ok: false, reason: unreadableDiffReason(changes.map(c => c.path), oneLine(`GitHub's diff lists different files than the pushed change (missing ${missing.slice(0, 5).join(', ') || 'none'}; extra ${extra.slice(0, 5).join(', ') || 'none'}), so the reviewer can't check it`, 400)) }
   }
   for (const c of changes) {
     const contentChanged = c.status === 'modified' ? c.old_sha !== c.new_sha
@@ -481,7 +488,17 @@ export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok:
     if (!contentChanged) continue
     const file = parsed.files.find(f => f.paths.includes(c.path))!
     // An exact rename moves a blob without changing it, so git shows no hunk for it.
-    if (!file.hasHunk && !(file.rename && file.similarity100)) return { ok: false, reason: oneLine(`no hunk for ${c.path} (binary or omitted)`, 300) }
+    if (!file.hasHunk && !(file.rename && file.similarity100)) {
+      // A binary is let through only as an image or font (lib/review-diff.ts: proven by blob id and mode, listed as not reviewed).
+      if (file.binary) {
+        const refused = file.paths.find(p => !isReviewBinaryAllowed(p))
+        if (refused !== undefined) return { ok: false, reason: oneLine(binaryNotAllowedReason(refused), 400) }
+        const modeWhy = binaryModeReason(c.path, c.old_mode, c.new_mode)
+        if (modeWhy) return { ok: false, reason: oneLine(modeWhy, 400) }
+        continue
+      }
+      return { ok: false, reason: oneLine(`GitHub's diff shows no changes for ${c.path} although it changed (usually a file too large for the diff), so the reviewer can't see them`, 400) }
+    }
   }
   return { ok: true }
 }
@@ -513,7 +530,9 @@ export type CloudRow = {
   cloud_notified_at: string | null
   cloud_outcome: StoredOutcome | null
 }
-export type CloudQc = { repo: string; base_sha: string; head_sha: string; verdict: string; notes: string; qc_run_id?: string | null }
+// binaries: the image and font files this change adds or edits, which the reviewer was told it did not review (saved so a
+// later run's PR body can list them without re-reading the diff).
+export type CloudQc = { repo: string; base_sha: string; head_sha: string; verdict: string; notes: string; qc_run_id?: string | null; binaries?: BinaryNote[] }
 export type ReviewInputCheckpoint = { repo: string; base_sha: string; head_sha: string; diff_sha256: string; verified_at: string }
 
 const ROW_COLS = 'id,title,project_id,task_id,status,cloud_start_claimed_at,cloud_repo,cloud_session_id,cloud_branch,cloud_head_sha,cloud_base_sha,'
@@ -643,7 +662,7 @@ export type QcRunner = (a: {
 // The task's completion half (lib/codex-qc.ts completePassedTask, review -> done once, for exactly the review run
 // `qcRunId`). boardTimeoutMs 0 = no board. `superseded`: another review ran on the task since; nothing was touched.
 export type TaskCompleter = (a: { taskId: string; projectId: string; commitUrl: string; qcRunId: string; supabase: SupabaseClient; boardTimeoutMs: number })
-  => Promise<{ completed: boolean; superseded?: boolean }>
+  => Promise<{ completed: boolean; superseded?: boolean; boardSkipped?: string }>
 
 export type FinishDeps = {
   api: CloudApi
@@ -707,7 +726,9 @@ const realCompleteTask: TaskCompleter = async a => {
   }
 }
 
-// Plain text, no parse_mode, so request or agent text cannot break formatting (same as the stuck-jobs digest).
+// Plain text, no parse_mode, so request or agent text cannot break formatting (same as the stuck-jobs digest). Every @name
+// is defused here, at the boundary, so nothing sent can mention anyone. Bare URLs are NOT touched: Telegram may auto-link
+// a bare URL in plain text, which only ever lands in David's own private chat (spec item 2).
 async function sendTelegramPlain(text: string, timeoutMs: number, env: Env): Promise<boolean> {
   const botToken = env.TELEGRAM_BOT_TOKEN
   const chatId = env.TELEGRAM_CHAT_ID
@@ -716,7 +737,7 @@ async function sendTelegramPlain(text: string, timeoutMs: number, env: Env): Pro
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000), disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: chatId, text: defuseMentions(text).slice(0, 4000), disable_web_page_preview: true }),
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!resp.ok) console.error('[cloud-build] telegram send failed', resp.status)
@@ -758,6 +779,13 @@ export function boundedDb(sb: SupabaseClient, deadline: Deadline, now: () => num
   return new Proxy(sb, {
     get(target, prop) {
       const v = Reflect.get(target, prop)
+      if (prop === 'rpc') { // a stored function is a database call like any other: bounded the same way
+        return (fn: string, args?: Record<string, unknown>) => {
+          const ms = callTimeout(deadline, deadline.capMs ?? CAP_API_MS, now())
+          if (ms < MIN_CALL_MS) throw new OutOfTime()
+          return (target.rpc(fn, args) as unknown as { abortSignal(s: AbortSignal): unknown }).abortSignal(AbortSignal.timeout(ms))
+        }
+      }
       if (prop !== 'from') return typeof v === 'function' ? v.bind(target) : v
       return (table: string) => {
         const qb = target.from(table)
@@ -870,6 +898,7 @@ export type PendingOutcome = {
   reviewBranch?: string | null // named in the ping when a review branch was left without a PR
   testsResult?: string | null
   agent?: { testsCommand?: string; changed?: string[]; notes?: string } | null
+  binaryNote?: string | null // image/font files let through unreviewed: shown on the card and in the ping
 }
 export type StoredOutcome = {
   status: PendingOutcome['status']
@@ -898,7 +927,7 @@ function agentText(a: NonNullable<PendingOutcome['agent']>): string {
 function composeOutcome(o: PendingOutcome, ctx: { id: string; title: string | null; costs: Array<{ cost_cents: number | null; cost_recorded_at: string | null }> }): StoredOutcome {
   const label = o.status === 'awaiting_approval' ? 'Cloud build ready for review' : o.status === 'failed' ? 'Cloud build failed' : 'Cloud build blocked'
   const summary = o.status === 'awaiting_approval'
-    ? `${o.verdict === 'FIX-FIRST' ? 'Draft PR open for reading, not cleared to merge' : 'Draft PR ready for review'}: ${o.prUrl} (CodexQC ${o.verdict}; tests agent-reported: ${o.testsResult ?? 'passed'})`
+    ? `${o.verdict === 'FIX-FIRST' ? 'Draft PR open for reading, not cleared to merge' : 'Draft PR ready for review'}: ${o.prUrl} (CodexQC ${o.verdict}; tests agent-reported: ${o.testsResult ?? 'passed'})${o.binaryNote ? ` ${o.binaryNote}` : ''}`
     : `${label}: ${o.reason}${o.reviewBranch ? ` Review branch kept: ${o.reviewBranch}.` : ''}`
   let cost = ''
   if (ctx.costs.length) {
@@ -912,6 +941,7 @@ function composeOutcome(o: PendingOutcome, ctx: { id: string; title: string | nu
     o.verdict ? `CodexQC: ${o.verdict}` : '',
     o.testsResult ? `Tests (agent-reported): ${o.testsResult}` : '',
     o.prUrl ? `PR: ${o.prUrl}` : '',
+    o.binaryNote ?? '',
     o.reviewBranch ? `Review branch (no PR): ${o.reviewBranch}` : '',
     cost,
     o.agent ? `Agent text:\n${plainForTelegram(agentText(o.agent))}` : '',
@@ -992,6 +1022,8 @@ export async function finalizeCloudRequest(
         taskNote = ' Task not completed: another review was started on the task after this one, so it was left as that review set it.'
         console.error('[cloud-build] task completion skipped: another review took over the task')
       }
+      // The task is done but the project's ship board did not run (no time left in this run, or it failed): said on the card.
+      if (done.boardSkipped) taskNote += ` Ship board skipped: ${done.boardSkipped}.`
     }
   }
 
@@ -1015,11 +1047,21 @@ export async function finalizeCloudRequest(
 
 type Stop = { stop: 'outcome'; outcome: PendingOutcome } | { stop: 'running' } | { stop: 'defer'; why: 'no_time' | 'qc_lease' | 'no_review_token' }
 
-const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }> }) => [
+// The binary disclosure has its own budget, outside the 2,000-char cap on agent text. It is never clipped: when the fenced
+// list is over this many characters (GitHub's PR body limit is 65,536; the rest of the body is under 4,000) the build blocks.
+export const BINARY_LIST_MAX = 40_000
+export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
+  if (!binaries.length) return null
+  const n = fenceForGitHub(binaries.map(binaryLine).join('\n'), Infinity).length
+  return n <= BINARY_LIST_MAX ? null : `This change adds or changes ${binaries.length} binary files and the list of them is too long to show in full in the pull request (${n.toLocaleString('en-US')} characters, limit ${BINARY_LIST_MAX.toLocaleString('en-US')}), so the merge owner could not see every one; split it into smaller requests`
+}
+
+const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[] }) => [
   `Opened by a Mission Control cloud build. Request: \`${a.id}\``,
   `Reviewed commit: \`${a.headSha}\``,
   `CodexQC verdict: **${a.verdict}**${a.verdict === 'FIX-FIRST' ? ' (read the review before merging)' : ''}`,
   'Tests (agent-reported): passed',
+  ...(a.binaries.length ? ['', `Binary files NOT reviewed (${a.binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`, fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
   fenceForGitHub(`Title: ${oneLine(a.title ?? '', 200)}\n${agentText({ testsCommand: a.summary.testsCommand, changed: a.summary.changed, notes: a.summary.notes })}`),
@@ -1089,7 +1131,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     if (baseTree.truncated || headTree.truncated) return block('change set too large to verify', carry)
     const changes = diffTrees(baseTree.entries, headTree.entries)
     if (changes.length === 0) return block('agent pushed nothing', carry)
-    if (changes.length > MAX_CHANGED_PATHS) return block('too large to review', carry)
+    if (changes.length > MAX_CHANGED_PATHS) return block(`This change touches ${changes.length} files, over the ${MAX_CHANGED_PATHS} the reviewer takes, so it is too large to review; split it into smaller requests`, carry)
     // Deliberate boundary: the check covers the NET change between the pinned trees (what a merge applies), not each
     // pushed commit. Intermediate commits are already public on mc-build-* (spec decision 7); what confines the pushes
     // themselves is GitHub's ruleset (the bot writes mc-build-* only, no workflow write), proven in piece 0a/0b.
@@ -1130,11 +1172,12 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     return block('the saved review does not match this request (repo or commit differ); it was not reused', kept)
   }
   let verdict = row.cloud_qc?.verdict ?? null
+  let binaries: BinaryNote[] = row.cloud_qc?.binaries ?? []
   if (!row.cloud_qc) {
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     // Deliberate caps: 300 changed paths (step 4) and 100 for the proof below, one blob read per changed file; a bigger
     // change blocks with its reason rather than being reviewed in part.
-    if (paths.length > MAX_VERIFY_PATHS) return block('too many files to verify review input', kept)
+    if (paths.length > MAX_VERIFY_PATHS) return block(`This change has ${paths.length} files and the reviewer checks at most ${MAX_VERIFY_PATHS}, so it is too many to verify; split it into smaller requests`, kept)
     // The diff is read every run (it is what the reviewer gets). It must END by the reviewer's admission point, so on a
     // checkpointed run the review can still start after it.
     const verifyBy: Deadline = { ...deadline, at: deadline.at - QC_ADMISSION_MS + SAFETY_MS }
@@ -1142,11 +1185,11 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     try {
       diff = await gh.compareDiff(repo, baseSha, headSha, budget(deps, verifyBy))
     } catch (err) {
-      if (definite(err, [406, 413, 422])) return block("QC didn't complete (GitHub refused the diff)", kept)
+      if (definite(err, [406, 413, 422])) return block("GitHub refused to produce the diff of this change (usually because it is too large), so the reviewer can't check it", kept)
       throw err
     }
     const covered = checkDiffCoversPaths(diff, paths)
-    if (!covered.ok) return block(`review input incomplete: ${covered.reason}`, kept)
+    if (!covered.ok) return block(covered.reason, kept)
     // The whole-change proof: re-apply the exact diff to each base blob and compare with the pushed blob. A blob GitHub
     // refuses is a block; a timeout, 5xx or rate limit is transient and defers (never an outcome). A passing proof is
     // checkpointed (cloud_review_input) against the pinned repo, base and head and the diff's sha256, so a later run whose
@@ -1162,10 +1205,10 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       try {
         proof = await verifyReviewInput(diff, paths, sha => gh.blob(repo, sha, budget(deps, proofBy)))
       } catch (err) {
-        if (definite(err, [403, 404, 422])) return block('review input incomplete: a base file could not be read', kept)
+        if (definite(err, [403, 404, 422])) return block("A file from the base commit could not be read from GitHub, so the reviewer can't check this change", kept)
         throw err
       }
-      if (!proof.ok) return block(`review input incomplete: ${proof.reason}`, kept)
+      if (!proof.ok) return block(proof.reason, kept)
       const checkpoint: ReviewInputCheckpoint = { repo, base_sha: baseSha, head_sha: headSha, diff_sha256: diffSha, verified_at: new Date(deps.now()).toISOString() }
       await mustWrite(sb, row.id, lease, { cloud_review_input: checkpoint })
     }
@@ -1173,8 +1216,15 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     // Re-check admission right before the reviewer is paid for, so a verdict is never bought and then lost for lack of
     // time to save it. Defer (never an outcome); the next run reads the diff again and, with the checkpoint, goes straight here.
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
+    // Image and font binaries have no text to review: the reviewer is told exactly which files it did not see.
+    binaries = listBinaries(diff, paths)
+    const tooLong = binaryListTooLong(binaries)
+    if (tooLong) return block(tooLong, kept)
+    const reviewerDiff = binaries.length
+      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\nBinary files in this change, NOT reviewed (checked by blob id and mode only):\n${binaries.map(binaryLine).join('\n')}\n`
+      : diff
     const qc = await deps.qc({
-      taskId: row.task_id, projectId: row.project_id, diff, reviewedSha: headSha,
+      taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
       commitUrl: `https://github.com/${repo}/commit/${headSha}`, timeoutMs: budget(deps, deadline, CAP_QC_MS),
       db: sb, cleanupDb: plainDb,
     })
@@ -1190,7 +1240,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     // Write-once; the accepted repeat-call window is a crash between the reviewer answering and this write. The run id
     // binds the task's completion (finalizeCloudRequest) to this review and no other.
     await mustWrite(sb, row.id, lease, {
-      cloud_qc: { repo, base_sha: baseSha, head_sha: headSha, verdict, notes: qc.notes, qc_run_id: qc.runId ?? null } satisfies CloudQc,
+      cloud_qc: { repo, base_sha: baseSha, head_sha: headSha, verdict, notes: qc.notes, qc_run_id: qc.runId ?? null, ...(binaries.length ? { binaries } : {}) } satisfies CloudQc,
     }, 'cloud_qc')
   }
   if (verdict === 'RECONSIDER') return block('CodexQC verdict RECONSIDER, build not approvable', { ...kept, verdict })
@@ -1217,7 +1267,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   if (!prUrl) {
     const made = await gh.write({
       kind: 'open_draft_pr', title: row.title ? `${row.title} (cloud build)` : 'Cloud build',
-      body: prBody({ id: row.id, title: row.title, verdict, headSha, summary }),
+      body: prBody({ id: row.id, title: row.title, verdict, headSha, summary, binaries }),
     }, wctx, budget(deps, deadline))
     prUrl = made.url ?? null
     if (!prUrl) throw new Error('GitHub returned no pull request URL')
@@ -1237,7 +1287,9 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   }, wctx, budget(deps, deadline))
   // A FIX-FIRST commit gets a failing status and a draft PR to read; it is never described as passed or cleared.
   const reason = verdict === 'SHIP' ? 'QC: SHIP; draft PR open' : 'QC: FIX-FIRST; draft PR open for reading, not cleared to merge'
-  return { stop: 'outcome', outcome: { status: 'awaiting_approval', reason, verdict, prUrl, testsResult: 'passed', agent } }
+  // Count and a pointer, never a clipped list: the complete list is in the PR description and cloud_qc.binaries.
+  const binaryNote = binaries.length ? `Binary files not reviewed (${binaries.length}); the complete list is in the PR description.` : null
+  return { stop: 'outcome', outcome: { status: 'awaiting_approval', reason, verdict, prUrl, testsResult: 'passed', agent, binaryNote } }
 }
 
 // Claim, then steps 1-9 (spec § finishCloudBuild). Out of time, a held QC lease, a still-running session and a
@@ -1333,6 +1385,7 @@ export async function finishCloudBuild(requestId: string, ctx: { deadline: Deadl
 // at least 110 s left.
 
 export const SWEEP_UNTIL_MS = 20_000
+const SWEEP_ROWS = 200
 export const ORPHAN_OWN_MS = 10_000
 export const START_UNTIL_MS = 110_000
 export const START_RESERVE_MS = 20_000
@@ -1447,34 +1500,16 @@ async function ledgerSweep(rc: Rc): Promise<void> {
   const deps = withDb(rc.deps, dl)
   const { res } = rc
   const sb = deps.supabase
-  // Eligibility is applied in the query, BEFORE order and limit, so a backlog of rows that cannot be touched (the adopted
-  // session of a request still building, or any session of a request still waiting for its start to be settled) can
-  // never hide an eligible one. The in-flight set is small (builds running right now), so the exclusion list is short.
-  // minimal: one batch of 200 eligible rows per run, least recently tried first; at v1 volume that is all of them. The
-  // exclusion lists ride in the query string, fine for the handful of builds in flight; past ~150 in flight move it to an RPC.
-  const { data: building, error: buildErr } = await sb.from('mc_requests').select('id,cloud_session_id')
-    .eq('status', 'in_progress').not('cloud_start_claimed_at', 'is', null)
-  if (buildErr) throw new Error(`request read failed: ${buildErr.message}`)
-  const inFlight = (building ?? []) as Array<{ id: string; cloud_session_id: string | null }>
-  const adopted = inFlight.map(r => r.cloud_session_id).filter((x): x is string => !!x)
-  const unsettled = inFlight.filter(r => !r.cloud_session_id).map(r => r.id)
-  let query = sb.from('cloud_sessions').select('session_id,request_id,discovered_at').or('ended_at.is.null,cost_recorded_at.is.null')
-  if (adopted.length) query = query.not('session_id', 'in', `(${adopted.join(',')})`)
-  if (unsettled.length) query = query.not('request_id', 'in', `(${unsettled.join(',')})`)
-  const { data, error } = await query.order('last_attempt_at', { ascending: true, nullsFirst: true }).limit(200)
+  // Eligibility, ordering and the 200-row limit are one statement in Postgres (migration 036, cloud_ledger_sweep_rows), so a
+  // backlog of rows that cannot be touched (the adopted session of a request still building, any session of a request still
+  // waiting for its start to be settled) can never hide an eligible one, and no id list rides in a URL. Eligibility is
+  // stable: a request that is not in_progress never goes back, and adoption is write-once, so an extra stays an extra.
+  // minimal: one batch of 200 rows per run, least recently tried first; at v1 volume that is all of them.
+  const { data, error } = await sb.rpc('cloud_ledger_sweep_rows', { p_limit: SWEEP_ROWS })
   if (error) throw new Error(`ledger read failed: ${error.message}`)
-  const rows = (data ?? []) as Array<{ session_id: string; request_id: string; discovered_at: string }>
-  if (!rows.length) return
-  const { data: reqs, error: reqErr } = await sb.from('mc_requests').select('id,status,cloud_session_id').in('id', [...new Set(rows.map(r => r.request_id))])
-  if (reqErr) throw new Error(`request read failed: ${reqErr.message}`)
-  const byId = new Map(((reqs ?? []) as Array<{ id: string; status: string; cloud_session_id: string | null }>).map(r => [r.id, r]))
-  // Re-check against the requests as they are NOW (one read, close to the close-outs): the request is done building, or this
-  // row is an extra. Never the adopted session of a request still building.
-  const eligible = rows.filter(l => {
-    const q = byId.get(l.request_id)
-    return !!q && (q.status !== 'in_progress' || (!!q.cloud_session_id && q.cloud_session_id !== l.session_id))
-  })
-  const stillOpen: typeof rows = []
+  const eligible = (data ?? []) as Array<{ session_id: string; request_id: string; discovered_at: string }>
+  if (!eligible.length) return
+  const stillOpen: typeof eligible = []
   for (const l of eligible) {
     if (timeLeft(dl, deps.now()) < SAFETY_MS + MIN_CALL_MS) { stillOpen.push(l); continue }
     const r = await closeOutSession(l.session_id, deps, dl) // stamps last_attempt_at first, so a failing row goes to the back
@@ -1648,7 +1683,18 @@ async function finishOne(rc: Rc, c: FinCand, deadline: Deadline = rc.deadline): 
   if (result.state === 'running' && stalledFor(c, rc.deps.now())) await stall(rc, c)
 }
 
+// The stall decision was made on a read taken a moment ago (the probe, or the finisher's 'running'), and the agent may have
+// finished since (spec § Handle item 6). So the session is read again here, right before the tail: if it is idle or
+// terminated, nothing is called stalled: the finish marker is set and the normal finisher builds the outcome from the
+// agent's summary. A failed or out-of-time re-read throws (guarded: a finding or a defer), never a stall outcome.
 async function stall(rc: Rc, c: FinCand, dl: Deadline = rc.deadline): Promise<void> {
+  const s = await rc.deps.api.getSession(c.cloud_session_id, budget(rc.deps, dl))
+  if (s.status === 'idle' || s.status === 'terminated') {
+    await setFinishMarker(withDb(rc.deps, dl).supabase, c.id, rc.deps.now())
+    const result = await finishCloudBuild(c.id, { deadline: dl, deps: rc.deps }) // a defer leaves the marker for phase 4b
+    rc.res.finishes.push({ id: c.id, result })
+    return
+  }
   if (await tailBlocked(rc, c.id, 'cloud build stalled', c.cloud_session_id, dl)) rc.res.stalled.push(c.id)
 }
 

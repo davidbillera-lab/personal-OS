@@ -268,7 +268,7 @@ describe('a GitHub rate limit is never an outcome', () => {
     r2.seedBuild()
     r2.github.blob = async () => { throw new GitHubHttpError(403, 'forbidden') }
     expect(await fin(r2)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r2.row(ID).cloud_outcome.reason).toMatch(/a base file could not be read/)
+    expect(r2.row(ID).cloud_outcome.reason).toMatch(/base commit could not be read/)
   })
 
   it('a throttled diff read defers too (429)', async () => {

@@ -4,11 +4,40 @@ import { createHash } from 'node:crypto'
 // blob (empty for an added file), apply that file's hunks from the exact diff text, hash the result the way git does,
 // and compare with the head tree's blob sha, and check each block's mode headers against the tree modes. Pure: blobs
 // come in through `readBlob`.
-// Fail-closed by design (each returns a reason, never a pass): binary files (no hunk text), copies, paths git quotes
-// (tabs, quotes, non-ASCII) or that contain " b/", non-UTF-8 content (decoded lossily, so the hash cannot match), and
-// any file GitHub cut short. Binary and non-UTF-8 files will block ordinary builds; spec § Handle during the build.
+// Fail-closed by design (each returns a reason, never a pass): binary files (no hunk text) other than the image and font
+// allowlist below, copies, paths git quotes (tabs, quotes, non-ASCII) or that contain " b/", non-UTF-8 content (decoded
+// lossily, so the hash cannot match), and any file GitHub cut short. Every reason is one plain sentence the card shows as is.
+//
+// Deliberate boundary (spec § Handle during the build, item 5; decisions.md): image and font binaries are let through by
+// extension. They cannot be read as text, so they are NOT reviewed: they are proven by blob id and mode only, and only as regular
+// non-executable files (mode 100644; 100755, symlinks and submodules block). The diff's index line must be a prefix of the pushed trees' blob ids and the mode headers must match the trees. The reviewer's
+// input and the PR body list each one as "binary, not reviewed". Executable or loadable binaries (wasm, node, so, dll,
+// dylib, exe, jar, archives) and anything not on the list still block. What this does not cover: an allowlisted extension
+// can carry arbitrary bytes, so nothing may load a file because of its name, and a merge owner reads the binary list.
 
 export const EMPTY_BLOB_SHA = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
+
+export const REVIEW_BINARY_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'woff', 'woff2', 'ttf', 'otf']
+const extOf = (p: string): string => p.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? ''
+export const isReviewBinaryAllowed = (path: string): boolean => REVIEW_BINARY_EXT.includes(extOf(path))
+
+// A path as shown in a reason: printable ASCII only, short.
+const show = (p: string): string => { const t = p.replace(/[^ -~]/g, '?'); return t.length > 120 ? `${t.slice(0, 119)}…` : t }
+const cant = (what: string): string => `${what}, so the reviewer can't check it`
+// A path git writes in quotes (non-ASCII, tab, quote, backslash) or that contains " b/" breaks the diff's file headers.
+const oddPath = (paths: string[]): string | undefined => paths.find(p => /[^ -~]|["\\]| b\//.test(p))
+export const binaryNotAllowedReason = (path: string): string => {
+  const e = extOf(path)
+  return cant(`File ${show(path)} is a binary file${e ? ` (.${e})` : ''} and only images and fonts (${REVIEW_BINARY_EXT.join(', ')}) are let through`)
+}
+// For a diff whose headers or file list cannot be matched to the pushed change: name a file whose name is the likely cause.
+export function unreadableDiffReason(changePaths: string[], what = "GitHub's diff has a file header the reviewer can't read"): string {
+  const odd = oddPath(changePaths)
+  return odd ? `File ${show(odd)} has a name the reviewer can't check (non-ASCII, quote, backslash, tab or " b/" in it); rename it` : what
+}
+const notUtf8 = (path: string): string => cant(`File ${show(path)} is not UTF-8 text`)
+// Strict decode: null when the bytes are not valid UTF-8. A leading BOM is kept (git hashes it).
+const strictUtf8 = (buf: Buffer): string | null => { try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf) } catch { return null } }
 
 // git's blob id: sha1("blob <byteLength>\0" + content).
 export function gitBlobSha(content: Buffer): string {
@@ -131,61 +160,110 @@ function splitBlocks(diff: string): Block[] | null {
   return blocks.length ? blocks : null
 }
 
+// A block git printed as binary: no hunks, and a "Binary files ... differ" (or a binary patch) line.
+const isBinaryBlock = (blk: Block): boolean => !blk.body.some(l => l.startsWith('@@ ')) && blk.body.some(l => /^Binary files .* differ$/.test(l) || l === 'GIT binary patch')
+
+// A binary's proof: the diff's index line abbreviates the base and head blob ids (all zeros for a side that does not exist).
+function binaryIndexProblem(blk: Block, oldSha: string | null, newSha: string | null): string | null {
+  const m = blk.body.find(l => l.startsWith('index '))?.match(/^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: \d+)?$/)
+  if (!m) return 'its index line is missing'
+  const ok = (abbr: string, full: string | null) => abbr.length >= 7 && (full === null ? /^0+$/.test(abbr) : full.startsWith(abbr))
+  return ok(m[1], oldSha) && ok(m[2], newSha) ? null : 'its blob ids do not match the pushed commit'
+}
+
+// Binary files in the diff, as the reviewer and the PR body list them. Call after the proof passed (or was checkpointed).
+export type BinaryNote = { path: string; mode: string | null; old_blob: string | null; new_blob: string | null }
+export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[] {
+  const byPath = new Map(changes.map(c => [c.path, c]))
+  return (splitBlocks(diff) ?? []).filter(isBinaryBlock).flatMap(b => {
+    const c = byPath.get(b.b)
+    const src = b.a !== b.b ? byPath.get(b.a) : c
+    return c ? [{ path: c.path, mode: c.new_mode ?? c.old_mode, old_blob: src?.old_sha ?? null, new_blob: c.new_sha }] : []
+  }).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
+}
+// Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
+export const binaryLine = (b: BinaryNote): string => `binary, not reviewed: ${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
+
+// The binary exception is for regular, non-executable files only: mode 100644 on every side that exists. Executable
+// (100755), symlink (120000), submodule (160000) or any other mode fails closed, even when the diff and the trees agree.
+export const BINARY_OK_MODE = '100644'
+export const binaryModeReason = (path: string, oldMode: string | null, newMode: string | null): string | null => {
+  const bad = [oldMode, newMode].find(m => m !== null && m !== BINARY_OK_MODE)
+  return bad === undefined ? null : cant(`File ${show(path)} is a binary file with file mode ${bad}, and only regular non-executable files (mode ${BINARY_OK_MODE}) are let through`)
+}
+
 // readBlob returns the exact bytes of a git blob by sha. A rejection propagates (the caller decides defer vs block).
 export async function verifyReviewInput(
   diff: string, changes: ReviewChange[], readBlob: (sha: string) => Promise<Buffer>, opts: { concurrency?: number } = {},
 ): Promise<{ ok: true } | Fail> {
   const incomplete = (reason: string): Fail => ({ ok: false, reason })
   const blocks = splitBlocks(diff)
-  if (!blocks) return incomplete('no file headers in the diff')
+  if (!blocks) return incomplete(unreadableDiffReason(changes.map(c => c.path), "GitHub's diff of this change couldn't be read, so the reviewer can't check it"))
   const byPath = new Map(changes.map(c => [c.path, c]))
   const seen = new Set<string>()
 
-  type Job = { block: Block; baseSha: string | null; headSha: string | null; hunks: Hunk[] }
+  type Job = { block: Block; baseSha: string | null; headSha: string | null; hunks: Hunk[]; binary: boolean }
   const jobs: Job[] = []
   for (const blk of blocks) {
-    if (blk.body.some(l => l.startsWith('copy from '))) return incomplete(`${blk.b} is a copy, which cannot be verified`)
-    if (seen.has(blk.b)) return incomplete(`${blk.b} appears twice in the diff`)
+    if (blk.body.some(l => l.startsWith('copy from '))) return incomplete(cant(`File ${show(blk.b)} is a copy of another file`))
+    if (seen.has(blk.b)) return incomplete(cant(`File ${show(blk.b)} appears twice in GitHub's diff`))
     seen.add(blk.b)
     const parsed = parseHunks(blk.body)
-    if (!parsed.ok) return incomplete(`${blk.b}: ${parsed.reason}`)
+    if (!parsed.ok) return incomplete(cant(`GitHub's diff of ${show(blk.b)} is not readable (${parsed.reason})`))
     const rename = blk.a !== blk.b
     const target = byPath.get(blk.b)
-    if (!target) return incomplete(`${blk.b} is not in the change set`)
+    if (!target) return incomplete(cant(`File ${show(blk.b)} is in GitHub's diff but not in the pushed change`))
     const source = rename ? byPath.get(blk.a) : target
-    if (!source) return incomplete(`${blk.a} is not in the change set`)
+    if (!source) return incomplete(cant(`File ${show(blk.a)} is in GitHub's diff but not in the pushed change`))
     // A rename's old side is the removed path's base mode; its new side is the added path's head mode.
     const modeWhy = modeProblem(blk, rename ? source.old_mode : target.old_mode, target.new_mode)
-    if (modeWhy) return incomplete(`${blk.b}: file mode in the diff does not match the pushed trees (${modeWhy})`)
-    jobs.push({
-      block: blk,
-      baseSha: rename ? source.old_sha : target.old_sha, // null = the file did not exist at base
-      headSha: target.new_sha, // null = the file is gone at head
-      hunks: parsed.hunks,
-    })
+    if (modeWhy) return incomplete(cant(`File ${show(blk.b)}: file mode in the diff does not match the pushed trees (${modeWhy})`))
+    const binary = isBinaryBlock(blk)
+    const baseSha = rename ? source.old_sha : target.old_sha // null = the file did not exist at base
+    if (binary) {
+      // Image and font binaries only (extension allowlist, see the header comment); proven by blob id and mode, not by content.
+      const refused = (rename ? [blk.a, blk.b] : [blk.b]).find(p => !isReviewBinaryAllowed(p))
+      if (refused !== undefined) return incomplete(binaryNotAllowedReason(refused))
+      const modePolicy = binaryModeReason(blk.b, rename ? source.old_mode : target.old_mode, target.new_mode)
+      if (modePolicy) return incomplete(modePolicy)
+      const idxWhy = binaryIndexProblem(blk, baseSha, target.new_sha)
+      if (idxWhy) return incomplete(cant(`Binary file ${show(blk.b)}: ${idxWhy}`))
+    }
+    jobs.push({ block: blk, baseSha, headSha: target.new_sha, hunks: parsed.hunks, binary }) // headSha null = the file is gone at head
   }
 
   // Every changed path must be a target, or the removed side of a rename shown in the diff.
   const covered = new Set(jobs.flatMap(j => (j.block.a !== j.block.b ? [j.block.a, j.block.b] : [j.block.b])))
-  for (const c of changes) if (!covered.has(c.path)) return incomplete(`${c.path} has no entry in the diff`)
+  for (const c of changes) if (!covered.has(c.path)) return incomplete(cant(`File ${show(c.path)} is missing from GitHub's diff`))
 
   const check = async (j: Job): Promise<Fail | null> => {
     const { block: blk } = j
+    if (j.binary) return null // checked above by path, mode and blob ids
+    // A mismatch caused by text that is not UTF-8 (the diff comes back with U+FFFD in it) is named as that, once the
+    // pushed blob itself is confirmed not to be UTF-8. Any other mismatch keeps the generic reason.
+    const mismatch = async (generic: string): Promise<Fail> => {
+      if (j.headSha && j.headSha !== EMPTY_BLOB_SHA && blk.body.some(l => l.includes('\uFFFD'))) {
+        try { if (strictUtf8(await readBlob(j.headSha)) === null) return incomplete(notUtf8(blk.b)) } catch { /* the generic reason says it */ }
+      }
+      return incomplete(generic)
+    }
     let base = ''
     if (j.baseSha && j.baseSha !== EMPTY_BLOB_SHA) {
       if (j.hunks.length === 0) {
         // No hunk: content is unchanged (exact rename, mode-only change), so the blob id must not change.
-        return j.headSha === j.baseSha ? null : incomplete(`${blk.b} changed but the diff shows no hunk for it`)
+        return j.headSha === j.baseSha ? null : incomplete(cant(`GitHub's diff shows no changes for ${show(blk.b)} although it changed (usually a file too large for the diff)`))
       }
-      base = (await readBlob(j.baseSha)).toString('utf8')
+      const text = strictUtf8(await readBlob(j.baseSha))
+      if (text === null) return incomplete(notUtf8(blk.b))
+      base = text
     }
     const applied = applyHunks(base, j.hunks)
-    if (!applied.ok) return incomplete(`${blk.b}: ${applied.reason}`)
+    if (!applied.ok) return mismatch(cant(`File ${show(blk.b)}: GitHub's diff does not fit the original file (${applied.reason})`))
     const result = Buffer.from(applied.content, 'utf8')
     if (j.headSha === null) {
-      return result.byteLength === 0 ? null : incomplete(`${blk.b} is deleted but its hunks do not remove everything`)
+      return result.byteLength === 0 ? null : incomplete(cant(`File ${show(blk.b)} is deleted but GitHub's diff does not remove everything in it`))
     }
-    return gitBlobSha(result) === j.headSha ? null : incomplete(`${blk.b} does not match the pushed commit once the diff is applied`)
+    return gitBlobSha(result) === j.headSha ? null : mismatch(cant(`File ${show(blk.b)} does not match the pushed commit once GitHub's diff is applied`))
   }
 
   const width = Math.max(1, Math.min(10, opts.concurrency ?? 10))

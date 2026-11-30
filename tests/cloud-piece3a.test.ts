@@ -1,0 +1,428 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- loose fakes in tests */
+// Step 3 piece 3a: the spec's "Handle during the build" items 2, 5, 6, 7 and 8 (the Docker test for 8 is in
+// tests/cloud-ledger-sweep-pg.test.ts).
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// The real task completer (lib/codex-qc.ts) reads through createAdminSupabaseClient: point it at the rig's tables.
+const h = vi.hoisted(() => ({ tables: null as any, route: vi.fn() }))
+vi.mock('@/lib/supabase', async () => {
+  const { memDb } = await import('./helpers/cloud-rig')
+  return { createAdminSupabaseClient: () => { if (!h.tables) throw new Error('inject a client'); return memDb(h.tables) } }
+})
+vi.mock('@/lib/models/router', () => ({ routeTask: (...a: unknown[]) => h.route(...a) }))
+vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
+
+import {
+  BINARY_LIST_MAX, boundedDb, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
+} from '@/lib/cloud-build'
+import { gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
+import { BASE, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
+
+const ID = uid(1)
+const HOUR = 3_600_000
+const fin = (r: Rig, deps = r.deps(), deadline = makeDeadline(r.clock.t)) => finishCloudBuild(ID, { deadline, deps })
+const reconcile = (r: Rig, deadline = makeDeadline(r.clock.t)) => reconcileCloudBuilds({ deadline, deps: r.deps() })
+const setHead = (r: Rig, entries: any[]) => r.g.trees.set(HEAD, { entries, truncated: false })
+const boardCalls = () => h.route.mock.calls.filter(c => (c[0] as any).purpose === 'ship_advisory_board')
+
+beforeEach(() => { h.tables = null; h.route.mockReset() })
+afterEach(() => vi.restoreAllMocks())
+
+// ---- item 2: agent text is inert at each destination ---------------------------------------------------------------------
+
+describe('item 2: NOTES with a closing fence, an @name, a link and Telegram formatting is literal text in both destinations', () => {
+  const notes = 'done ``` closing fence\n````\n@someone @team-x [click](http://evil.test) *bold* _it_ `code` <b>x</b> &amp;'
+
+  it('GitHub: the fence cannot be closed from inside, no @name can notify, the link stays inside the fence', async () => {
+    const r = rig()
+    const { sid } = r.seedBuild()
+    r.sessions.get(sid).final = { text: summaryText({ notes }) }
+    await fin(r)
+    const lines = r.g.prs[0].body!.split('\n')
+    const open = lines.findIndex(l => /^`{3,}$/.test(l) && lines.some((m, i) => i > lines.indexOf(l) && m === l))
+    const fence = lines[open]
+    const close = lines.indexOf(fence, open + 1)
+    expect(fence.length).toBeGreaterThan(4) // longer than the 4-backtick run in the text
+    const inner = lines.slice(open + 1, close).join('\n')
+    expect(inner).toContain('````')
+    expect(inner).toContain('[click](http://evil.test)')
+    expect(inner).not.toMatch(/@[a-z]/) // every @name has a zero-width joiner after the @
+    expect(inner).toContain('@\u200dsomeone')
+    const outer = [...lines.slice(0, open), ...lines.slice(close + 1)].join('\n')
+    expect(outer).not.toMatch(/evil\.test|someone|team-x|closing fence/)
+  })
+
+  it('Telegram: plain text, the formatting characters untouched, and the send carries no parse_mode', async () => {
+    const r = rig()
+    const { sid } = r.seedBuild()
+    r.sessions.get(sid).final = { text: summaryText({ notes }) }
+    await fin(r)
+    // plain text, the formatting characters untouched; only the @ of each @name gets a zero-width joiner
+    const defused = notes.replace(/@(?=[a-z])/g, '@\u200d')
+    expect(defused).not.toBe(notes)
+    expect(r.sent[0]).toContain(defused)
+    expect(r.sent[0]).not.toMatch(/@[a-z]/)
+    expect(plainForTelegram(notes)).toBe(defused)
+    const fetchFn = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchFn)
+    const d = defaultFinishDeps({ ...r.deps(), telegram: undefined, env: { ...ENV, TELEGRAM_BOT_TOKEN: 'tg', TELEGRAM_CHAT_ID: '42' } })
+    expect(await d.telegram(r.sent[0], 5000)).toBe(true)
+    const sentBody = JSON.parse((fetchFn.mock.calls[0] as any)[1].body)
+    expect(sentBody).not.toHaveProperty('parse_mode')
+    // the boundary itself neutralises @ (whatever text reaches it), and leaves a bare URL alone (accepted, see spec item 2)
+    expect(await d.telegram('Why: file @scope/x.png changed http://example.test/a @bob', 5000)).toBe(true)
+    const t2 = JSON.parse((fetchFn.mock.calls[1] as any)[1].body).text as string
+    expect(t2).toBe('Why: file @\u200dscope/x.png changed http://example.test/a @\u200dbob')
+    vi.unstubAllGlobals()
+  })
+
+  it('a text with no @ or backticks is only fenced', () => {
+    expect(fenceForGitHub('plain')).toBe('```\nplain\n```')
+    expect(fenceForGitHub('mail me at a@b.test')).toContain('a@\u200db.test')
+  })
+})
+
+// ---- item 5: review-input cases ------------------------------------------------------------------------------------------
+
+describe('item 5: binaries and text the reviewer cannot check', () => {
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+  const addBinary = (r: Rig, path: string, bytes: Buffer) => {
+    const sha = gitBlobSha(bytes)
+    r.g.blobs.set(sha, bytes)
+    setHead(r, [...headTree(), ent(path, sha)])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/${path} b/${path}\nnew file mode 100644\nindex 0000000..${sha.slice(0, 7)}\nBinary files /dev/null and b/${path} differ\n`
+    return sha
+  }
+
+  it('a build that adds one PNG reaches the reviewer with the PNG listed, and the PR body and card say so', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = addBinary(r, 'public/logo.png', PNG)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const line = `binary, not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha}`
+    expect(r.qc.calls).toHaveLength(1)
+    expect(r.qc.calls[0].diff).toContain(line)
+    expect(r.qc.calls[0].diff).toContain('NOT reviewed')
+    expect(r.qc.calls[0].diff.startsWith(r.g.diff as string)).toBe(true) // the real diff is untouched; the list is appended
+    const body = r.g.prs[0].body!
+    expect(body).toContain('Binary files NOT reviewed (1)')
+    expect(body).toContain(line)
+    expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha }])
+    // the card and the ping carry the count and a pointer (never a clipped list); the full list is in the PR and cloud_qc
+    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
+    expect(r.sent[0]).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
+    expect(r.g.calls.blobs).not.toContain(sha) // proven by blob id and mode, no content read
+  })
+
+  it('a replay after the verdict (PR written later) still lists the binary, from the saved review', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'public/logo.png', PNG)
+    const write = r.github.write
+    r.github.write = async (op: any, ctx: any, t: number) => { if (op.kind === 'open_draft_pr') throw new Error('github down'); return write(op, ctx, t) }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    r.github.write = write
+    r.tick(60_000)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.qc.calls).toHaveLength(1) // the reviewer ran once
+    expect(r.g.prs[0].body).toContain('binary, not reviewed: public/logo.png')
+  })
+
+  // B1 (CodexQC round 1 on #57): the disclosure is complete, never clipped, or the build blocks.
+  const addMany = (r: Rig, paths: string[]) => {
+    const ents: any[] = []
+    let diff = diffOf(['lib/a.ts'])
+    paths.forEach((path, i) => {
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, i & 255, i >> 8])
+      const sha = gitBlobSha(bytes)
+      r.g.blobs.set(sha, bytes)
+      ents.push(ent(path, sha))
+      diff += `diff --git a/${path} b/${path}\nnew file mode 100644\nindex 0000000..${sha.slice(0, 7)}\nBinary files /dev/null and b/${path} differ\n`
+    })
+    setHead(r, [...headTree(), ...ents])
+    r.g.diff = diff
+    return ents
+  }
+
+  it('B1: enough binaries to pass 2,000 characters: the PR body, the reviewer and cloud_qc carry every entry, the last one in full', async () => {
+    const r = rig()
+    r.seedBuild()
+    const paths = Array.from({ length: 30 }, (_, i) => `public/images/generated/banner-large-${String(i).padStart(3, '0')}.png`)
+    const ents = addMany(r, paths)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const lastLine = `binary, not reviewed: ${paths[29]}, mode 100644, base blob none -> head blob ${ents[29].sha}`
+    const body = r.g.prs[0].body!
+    expect(body).toContain('Binary files NOT reviewed (30)')
+    expect(body).toContain(lastLine)
+    expect(body.length).toBeLessThan(65_536)
+    expect(r.qc.calls[0].diff).toContain(lastLine)
+    expect(r.row(ID).cloud_qc.binaries).toHaveLength(30)
+    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (30); the complete list is in the PR description.') // a count and a pointer, no clipped list
+  })
+
+  it('B1: a list too long to show in full blocks with a plain reason, before the reviewer is paid and before any PR', async () => {
+    const r = rig()
+    r.seedBuild()
+    const long = 'x'.repeat(300)
+    addMany(r, Array.from({ length: 99 }, (_, i) => `public/${long}-${i}.png`))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    const reason = r.row(ID).cloud_outcome.reason
+    expect(reason).toMatch(/^This change adds or changes 99 binary files and the list of them is too long to show in full in the pull request \(.*, limit 40,000\), so the merge owner could not see every one; split it into smaller requests$/)
+    expect(BINARY_LIST_MAX).toBe(40_000)
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+  })
+
+  it('B2: an allowlisted binary with a matching executable mode (diff and tree both 100755) blocks with a plain reason', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = gitBlobSha(PNG)
+    r.g.blobs.set(sha, PNG)
+    setHead(r, [...headTree(), ent('public/run.png', sha, '100755')])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/run.png b/public/run.png\nnew file mode 100755\nindex 0000000..${sha.slice(0, 7)}\nBinary files /dev/null and b/public/run.png differ\n`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe("File public/run.png is a binary file with file mode 100755, and only regular non-executable files (mode 100644) are let through, so the reviewer can't check it")
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+  })
+
+  it('a build that adds a .wasm ends blocked with a plain reason, before the reviewer', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'src/engine.wasm', Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    const reason = r.row(ID).cloud_outcome.reason
+    expect(reason).toBe("File src/engine.wasm is a binary file (.wasm) and only images and fonts (png, jpg, jpeg, gif, webp, ico, bmp, woff, woff2, ttf, otf) are let through, so the reviewer can't check it")
+    expect(r.row(ID).blocker).toBe(reason)
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+    expect(r.g.statuses).toEqual([])
+  })
+
+  it('a text file that is not UTF-8 ends blocked with a plain reason, before the reviewer', async () => {
+    const r = rig()
+    r.seedBuild()
+    const latin1 = Buffer.from('caf\xe9\n', 'latin1')
+    const sha = gitBlobSha(latin1)
+    r.g.blobs.set(sha, latin1)
+    setHead(r, [...headTree(), ent('docs/notes.txt', sha)])
+    // GitHub's diff is text: the bad byte comes back as U+FFFD.
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/docs/notes.txt b/docs/notes.txt\nnew file mode 100644\nindex 0000000..${sha.slice(0, 7)}\n--- /dev/null\n+++ b/docs/notes.txt\n@@ -0,0 +1 @@\n+caf\uFFFD\n`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe("File docs/notes.txt is not UTF-8 text, so the reviewer can't check it")
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+  })
+
+  it('a file with U+FFFD that really is in the UTF-8 blob still verifies (the check is on the blob, not on the character)', async () => {
+    const r = rig()
+    r.seedBuild()
+    const ok = Buffer.from('caf\uFFFD\n', 'utf8')
+    const sha = gitBlobSha(ok)
+    r.g.blobs.set(sha, ok)
+    setHead(r, [...headTree(), ent('docs/notes.txt', sha)])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/docs/notes.txt b/docs/notes.txt\nnew file mode 100644\nindex 0000000..${sha.slice(0, 7)}\n--- /dev/null\n+++ b/docs/notes.txt\n@@ -0,0 +1 @@\n+caf\uFFFD\n`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+  })
+
+  it('every other fail-closed case names the file or the cause in one plain sentence', async () => {
+    const r = rig()
+    r.seedBuild()
+    setHead(r, [...headTree(), ent('docs/café.md', 'e1')])
+    r.g.diff = diffOf(['lib/a.ts']) + 'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"\nnew file mode 100644\n'
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe(`File docs/caf?.md has a name the reviewer can't check (non-ASCII, quote, backslash, tab or " b/" in it); rename it`)
+  })
+
+  describe('verifyReviewInput on binaries', () => {
+    const add = (path: string, bytes: Buffer): ReviewChange => ({ path, old_sha: null, new_sha: gitBlobSha(bytes), old_mode: null, new_mode: '100644' })
+    const blk = (path: string, sha: string) => `diff --git a/${path} b/${path}\nnew file mode 100644\nindex 0000000..${sha.slice(0, 7)}\nBinary files /dev/null and b/${path} differ\n`
+    const noRead = async () => { throw new Error('no blob read expected') }
+
+    it('an allowlisted binary passes on its blob id and mode alone (no blob read); a wrong blob id, a wrong mode or an extra extension does not', async () => {
+      const c = add('a/i.PNG', PNG)
+      expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [c], noRead)).toEqual({ ok: true })
+      expect(await verifyReviewInput(blk('a/i.PNG', 'f'.repeat(40)), [c], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/blob ids do not match/) })
+      // a tree mode that differs from the diff's header is a mismatch (consistency; the policy test is below)
+      const exec = { ...c, new_mode: '100755' }
+      expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [exec], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode in the diff does not match/) })
+      const jar = add('a/x.jar', PNG)
+      expect(await verifyReviewInput(blk('a/x.jar', jar.new_sha!), [jar], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file \(\.jar\)/) })
+      const noExt = add('a/Makefile2', PNG)
+      expect(await verifyReviewInput(blk('a/Makefile2', noExt.new_sha!), [noExt], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file and only images/) })
+    })
+
+    it('policy, not just consistency: diff and tree agreeing on 100755, 120000 or 160000 is still refused; so is an old side that is not regular', async () => {
+      for (const mode of ['100755', '120000', '160000', '100664']) {
+        const c = { ...add('a/i.png', PNG), new_mode: mode }
+        const diff = blk('a/i.png', c.new_sha!).replace('new file mode 100644', `new file mode ${mode}`)
+        expect(await verifyReviewInput(diff, [c], noRead)).toEqual({ ok: false, reason: `File a/i.png is a binary file with file mode ${mode}, and only regular non-executable files (mode 100644) are let through, so the reviewer can't check it` })
+      }
+      // a binary removed from an executable mode (old side) is refused too
+      const old = Buffer.from('old')
+      const gone: ReviewChange = { path: 'a/g.png', old_sha: gitBlobSha(old), new_sha: null, old_mode: '100755', new_mode: null }
+      const delDiff = `diff --git a/a/g.png b/a/g.png\ndeleted file mode 100755\nindex ${gone.old_sha!.slice(0, 7)}..0000000\nBinary files a/a/g.png and /dev/null differ\n`
+      expect(await verifyReviewInput(delDiff, [gone], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode 100755/) })
+      // the regular case still passes, as a delete too
+      const ok = { ...gone, old_mode: '100644' }
+      expect(await verifyReviewInput(delDiff.replace('100755', '100644'), [ok], noRead)).toEqual({ ok: true })
+    })
+
+    it('the cheap pre-filter applies the same policy', () => {
+      const c = { path: 'a/i.png', status: 'added' as const, old_sha: null, new_sha: gitBlobSha(PNG), old_mode: null, new_mode: '100755' }
+      const diff = blk('a/i.png', c.new_sha).replace('new file mode 100644', 'new file mode 100755')
+      expect(checkDiffCoversPaths(diff, [c])).toEqual({ ok: false, reason: expect.stringMatching(/file mode 100755/) })
+      expect(checkDiffCoversPaths(blk('a/i.png', c.new_sha), [{ ...c, new_mode: '100644' }])).toEqual({ ok: true })
+    })
+
+    it('a modified binary needs both blob ids to match its index line', async () => {
+      const oldB = Buffer.from('old-bytes-\x00')
+      const newB = Buffer.from('new-bytes-\x00')
+      const c: ReviewChange = { path: 'f/x.woff2', old_sha: gitBlobSha(oldB), new_sha: gitBlobSha(newB), old_mode: '100644', new_mode: '100644' }
+      const diff = `diff --git a/f/x.woff2 b/f/x.woff2\nindex ${c.old_sha!.slice(0, 7)}..${c.new_sha!.slice(0, 7)} 100644\nBinary files a/f/x.woff2 and b/f/x.woff2 differ\n`
+      expect(await verifyReviewInput(diff, [c], noRead)).toEqual({ ok: true })
+      expect(await verifyReviewInput(diff.replace(c.old_sha!.slice(0, 7), '1234567'), [c], noRead)).toMatchObject({ ok: false })
+    })
+
+    it('a non-UTF-8 base file is named as that', async () => {
+      const base = Buffer.from('caf\xe9\n', 'latin1')
+      const c: ReviewChange = { path: 't.txt', old_sha: gitBlobSha(base), new_sha: gitBlobSha(Buffer.from('x\n')), old_mode: '100644', new_mode: '100644' }
+      const diff = 'diff --git a/t.txt b/t.txt\nindex 1..2 100644\n--- a/t.txt\n+++ b/t.txt\n@@ -1 +1 @@\n-caf\uFFFD\n+x\n'
+      expect(await verifyReviewInput(diff, [c], async () => base)).toEqual({ ok: false, reason: "File t.txt is not UTF-8 text, so the reviewer can't check it" })
+    })
+  })
+})
+
+// ---- item 6: a stall decided on a stale read ------------------------------------------------------------------------------
+
+describe('item 6: the stall tail re-reads the session', () => {
+  const stalled = (r: Rig) => r.seedBuild(1, { cloud_finish_requested_at: null, cloud_start_claimed_at: iso(T0 - 3 * HOUR) }, { status: 'running' })
+
+  it('the session turns idle between the probe and the tail: the outcome comes from the summary, never "stalled"', async () => {
+    const r = rig()
+    const { id, sid } = stalled(r)
+    // read 1 is the probe (running), read 2 is the tail's re-read (now idle)
+    r.hooks.onGet = i => { if (i === sid && r.calls.get.filter(x => x === sid).length === 2) r.sessions.get(sid).status = 'idle' }
+    const out = await reconcile(r)
+    expect(out.stalled).toEqual([])
+    expect(r.row(id).status).toBe('awaiting_approval')
+    expect(r.row(id).cloud_outcome.reason).not.toMatch(/stalled/)
+    expect(r.g.prs).toHaveLength(1)
+    expect(r.calls.interrupt).toEqual([]) // an idle session is never interrupted
+    expect(r.sent.some(t => /stalled/.test(t))).toBe(false)
+  })
+
+  it('still running at the re-read: stalled as before', async () => {
+    const r = rig()
+    const { id } = stalled(r)
+    const out = await reconcile(r)
+    expect(out.stalled).toEqual([id])
+    expect(r.row(id).cloud_outcome.reason).toBe('cloud build stalled')
+  })
+
+  it('a re-read that fails is never a stall outcome: a finding, the row untouched', async () => {
+    const r = rig()
+    const { id, sid } = stalled(r)
+    r.hooks.onGet = i => { if (i === sid && r.calls.get.filter(x => x === sid).length === 2) r.hooks.failGet.add(sid) }
+    const out = await reconcile(r)
+    expect(out.stalled).toEqual([])
+    expect(r.row(id)).toMatchObject({ status: 'in_progress', cloud_outcome: null })
+    expect(out.findings.join('\n')).toMatch(/session check failed for request/)
+    expect(r.calls.interrupt).toEqual([])
+  })
+
+  it('the same through the finisher: a stale marker, "running" at the claim, idle by the re-read', async () => {
+    const r = rig()
+    const { id, sid } = r.seedBuild(1, { cloud_finish_requested_at: iso(T0 - HOUR), cloud_start_claimed_at: iso(T0 - 3 * HOUR) }, { status: 'running' })
+    // read 1: probe-less path starts in finishing (running), read 2: the tail's re-read (idle)
+    r.hooks.onGet = i => { if (i === sid && r.calls.get.filter(x => x === sid).length === 2) r.sessions.get(sid).status = 'idle' }
+    const out = await reconcile(r)
+    expect(out.stalled).toEqual([])
+    expect(r.row(id).status).toBe('awaiting_approval')
+  })
+})
+
+// ---- item 7: the skipped ship board is visible -----------------------------------------------------------------------------
+
+describe('item 7: a ship board skipped for lack of time is logged and recorded on the request', () => {
+  function replayWorld() {
+    const r = rig()
+    h.tables = r.tables
+    r.tables.tasks = [{ id: 't1', project_id: 'p1', title: 'T', generated_spec: 's', status: 'review', codex_qc_status: 'passed', codex_qc_notes: null, codex_qc_run_id: 'run1' }]
+    r.tables.agent_handoffs = [{ id: 'h1', task_id: 't1', status: 'in_progress' }]
+    r.seedBuild(1, {
+      cloud_head_sha: HEAD, cloud_base_sha: BASE,
+      cloud_qc: { repo: REPO, base_sha: BASE, head_sha: HEAD, verdict: 'SHIP', notes: 'ok', qc_run_id: 'run1' },
+      cloud_pr_url: `https://github.com/${REPO}/pull/1`, cloud_notified_at: iso(T0),
+      cloud_outcome: {
+        status: 'awaiting_approval', reason: 'QC: SHIP; draft PR open', verdict: 'SHIP', pr_url: `https://github.com/${REPO}/pull/1`,
+        summary: `Draft PR ready for review: https://github.com/${REPO}/pull/1 (CodexQC SHIP; tests agent-reported: passed)`, ping_text: 'ping',
+      },
+    })
+    const real = defaultFinishDeps({ supabase: r.db, env: r.env })
+    return { r, deps: () => r.deps({ completeTask: real.completeTask }) }
+  }
+
+  it('with under 1 s of board time left: the task is done, the request is awaiting_approval, the skip is logged and on the card', async () => {
+    const { r, deps } = replayWorld()
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // 45 s left: enough to claim (30 s) and finish, but the board gets 45 - 2 x 20 - 10 < 0 s
+    expect(await fin(r, deps(), makeDeadline(r.clock.t, 45_000))).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.tables.tasks[0].status).toBe('done')
+    expect(boardCalls()).toHaveLength(0)
+    expect(r.row(ID).status).toBe('awaiting_approval')
+    expect(r.row(ID).result_summary).toContain('Ship board skipped: out of time.')
+    expect(log.mock.calls.some(c => String(c[0]).includes('ship board skipped'))).toBe(true)
+  })
+
+  it('with time for the board it runs and nothing is said', async () => {
+    const { r, deps } = replayWorld()
+    h.route.mockResolvedValue({ text: '{"verdict":"keep","reasoning":"ready"}', model: 'm', cost_usd: 0 })
+    expect(await fin(r, deps())).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(boardCalls()).toHaveLength(1)
+    expect(r.row(ID).result_summary).not.toContain('Ship board skipped')
+  })
+
+  it('a board that fails is said too', async () => {
+    const { r, deps } = replayWorld()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    h.route.mockRejectedValue(new Error('model down'))
+    expect(await fin(r, deps())).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.row(ID).result_summary).toContain('Ship board skipped: it failed.')
+  })
+})
+
+// ---- item 8: the call site (the SQL itself is tested in tests/cloud-ledger-sweep-pg.test.ts) ------------------------------------
+
+describe('item 8: the sweep reads its eligible rows through the stored function', () => {
+  it('250 in-flight requests holding open adopted sessions and one eligible ended request: the eligible row is swept in one run', async () => {
+    const r = rig()
+    for (let k = 1; k <= 250; k++) {
+      const id = uid(1000 + k)
+      const sid = `adopted_${k}`
+      r.tables.mc_requests.push({ id, status: 'in_progress', cloud_start_claimed_at: iso(T0 - 1000), cloud_session_id: sid, project_id: 'p1', task_id: 't1' })
+      r.tables.cloud_sessions.push({ session_id: sid, request_id: id, discovered_at: iso(T0), last_attempt_at: null, ended_at: null, cost_recorded_at: null })
+      r.sessions.set(sid, { id: sid, status: 'running', archived_at: null })
+    }
+    const { sid } = r.seedBuild(1, { status: 'blocked', cloud_finish_requested_at: null }, { status: 'running' })
+    r.tables.cloud_sessions.find(l => l.session_id === sid)!.last_attempt_at = iso(T0) // tried more recently: a naive 200-row read would never reach it
+    const out = await reconcile(r)
+    expect(out.swept).toBe(1)
+    expect(r.calls.archive).toEqual([sid])
+  })
+
+  it('the call is bounded by the deadline like every other database call, and a failure is a finding, not a skipped sweep', async () => {
+    const timeouts: number[] = []
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => { timeouts.push(ms); return new AbortController().signal })
+    const r = rig()
+    boundedDb(r.db, makeDeadline(T0 - 280_000 + 100_000), () => T0).rpc('cloud_ledger_sweep_rows', { p_limit: 200 })
+    expect(timeouts).toEqual([20_000])
+    vi.restoreAllMocks()
+
+    r.seedBuild(1, { status: 'blocked', cloud_finish_requested_at: null }, { status: 'running' })
+    r.fault = (t) => (t === 'rpc:cloud_ledger_sweep_rows' ? 'function does not exist' : null)
+    const out = await reconcile(r)
+    expect(out.findings.join('\n')).toMatch(/ledger sweep failed: ledger read failed: function does not exist/)
+    expect(out.swept).toBe(0)
+  })
+})

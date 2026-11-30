@@ -1003,3 +1003,16 @@ Containment confirmed end to end: new key generated client-side via CSPRNG and n
 - deliberate boundaries, which get a decision comment.
 
 **Made by:** David (on Claude's recommendation)
+
+### 2026-11-29 — Cloud build review input: image and font files pass unreviewed; everything else unreadable still blocks, in plain words
+
+**Decision:** The whole-change proof now lets through binary files whose extension is on a short list: `png jpg jpeg gif webp ico bmp woff woff2 ttf otf`. They are proven by blob id and file mode only (the diff's index line must match the pushed blob ids, the mode headers must match the trees). The reviewer's input and the PR body list each one as "binary, not reviewed: path, mode, base blob -> head blob", and the card shows "Binary files not reviewed (N)" with a pointer to the PR description. Anything else still ends the build `blocked`: executable or loadable binaries (`wasm node so dll dylib exe jar zip tar gz`) and any extension not on the list, text that is not UTF-8, copies, names git quotes, more than 100 changed files, files GitHub's diff leaves short. Each of those now stores one plain sentence as the outcome reason (for example "File src/engine.wasm is a binary file (.wasm) and only images and fonts (...) are let through, so the reviewer can't check it"), which the card shows as is. **Amended (CodexQC round 1 on #57):** the exception is for regular non-executable files only (mode 100644 on every side that exists; 100755, symlinks, submodules block); the binary list is complete (full path, mode, full blob ids) and never clipped, with its own 40,000-character budget (over it the build blocks); the card and ping carry the count and a pointer to the PR description, not a list.
+
+**Reasoning:**
+- Ordinary builds add an icon or a font. Blocking every one of them (the fail-closed default) would stop a normal web change for no safety gain; a PNG cannot be read as code by the reviewer either way.
+- A list by extension is the safest cheap rule: images and fonts are not executed by the build or the app unless something loads a file because of its name.
+- Nobody is told something false: the PR body and the reviewer's prompt both say the file was not reviewed, and the merge owner reads that line.
+
+**Trade-off (what this gives up):** An allowed extension can hold any bytes, so a file named `logo.png` that is really something else would pass the proof. What limits it: the protected-path rules, the owner reading the "not reviewed" list before merging, and the fact that nothing in the build loads a file because of its name. If that ever stops being true (a build step that opens uploaded images), shrink the list or review binaries by hand.
+
+**Made by:** the build lead (piece 3a brief), recorded for David's review
