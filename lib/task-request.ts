@@ -31,6 +31,13 @@ export type LinkedRequest = {
   plan_by: string | null
   updated_at: string
   cloud_start_claimed_at?: string | null
+  // Cloud-build fields (lib/cloud-card.ts shapes them for the card); absent on non-cloud rows.
+  cloud_session_id?: string | null
+  cloud_pr_url?: string | null
+  cloud_qc?: { verdict?: unknown; binaries?: unknown } | null
+  cloud_outcome?: { status?: unknown; reason?: unknown; verdict?: unknown; pr_url?: unknown } | null
+  cloud_cost_cents?: number | null
+  cloud_cost_open?: boolean
 }
 
 export const FINISHED_STATUSES = ['completed', 'failed', 'cancelled']
