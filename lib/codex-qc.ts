@@ -223,6 +223,10 @@ export async function completePassedTask(
     }
   }
   await closeOpenHandoff()
+  // Decision (CodexQC round 1 on #57): the skip is logged above first. The card note (`boardSkipped`, written by the caller
+  // with the final request update) is best-effort: if the handoff close or that write fails after the task moved to done, the
+  // replay takes the already-done path above and the note can be absent. Nothing more is persisted. The board is advisory and
+  // runs again on the project's next completed task.
   return { completed: true, ...(boardSkipped ? { boardSkipped } : {}) }
 }
 

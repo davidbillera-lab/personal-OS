@@ -1,11 +1,12 @@
 // Step 3 piece 3a, spec § Handle during the build item 8: migration 036's cloud_ledger_sweep_rows, run in a real (throwaway)
-// Postgres in Docker. Skipped, with a visible message, when Docker (or the image) is not available.
+// Postgres in Docker. When Docker (or the image) is not available the tests are SKIPPED (Vitest's ctx.skip, with the reason),
+// so a run without Docker shows them as skipped, never as passed.
 // What this proves: the function's eligibility, ordering, limit and grants in Postgres. What it does not: PostgREST's HTTP
 // layer (supabase-js .rpc); the call site is unit-tested with the fake in tests/cloud-piece3a.test.ts.
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest'
 
 const docker = (args: string[], input?: string, timeout = 120_000) =>
   spawnSync('docker', args, { input, encoding: 'utf8', timeout, windowsHide: true })
@@ -21,13 +22,14 @@ const psql = (sql: string): string => {
 }
 
 beforeAll(() => {
-  const info = docker(['info', '--format', '{{.ServerVersion}}'], undefined, 20_000)
+  const info = docker(['info', '--format', '{{.ServerVersion}}'], undefined, 60_000)
   if (info.status !== 0) { why = 'Docker is not available'; return }
   const run = docker(['run', '-d', '--rm', '--name', name, '-e', 'POSTGRES_PASSWORD=postgres', 'postgres:16-alpine'], undefined, 300_000)
   if (run.status !== 0) { why = `could not start postgres:16-alpine (${(run.stderr || '').slice(0, 120).trim()})`; return }
   for (let i = 0; i < 60; i++) {
-    // pg_isready is true during the image's init restart too, so ask for a real query from the final server
-    const q = docker(['exec', name, 'psql', '-U', 'postgres', '-At', '-c', 'select 1'], undefined, 10_000)
+    // The image first runs a temporary init server that listens on the Unix socket only, then restarts as the final server.
+    // Ask over TCP (-h 127.0.0.1): only the final server listens there.
+    const q = docker(['exec', name, 'psql', '-h', '127.0.0.1', '-U', 'postgres', '-At', '-c', 'select 1'], undefined, 10_000)
     if (q.status === 0 && q.stdout.trim() === '1') { ready = true; break }
     spawnSync(process.execPath, ['-e', 'setTimeout(()=>{},1000)'])
   }
@@ -36,12 +38,13 @@ beforeAll(() => {
 
 afterAll(() => { docker(['rm', '-f', name], undefined, 30_000) })
 
-describe('migration 036 against a real Postgres', () => {
+describe('migration 036 against a real Postgres', { timeout: 90_000 }, () => { // Docker is slow when the whole suite runs in parallel
   const migration = readFileSync(join(__dirname, '..', 'supabase', 'migrations', '036_cloud_ledger_sweep_rpc.sql'), 'utf8')
-  const skip = (): boolean => { if (!ready) console.warn(`SKIPPED (migration 036 Postgres test): ${why}. The function is untested in this run.`); return !ready }
+  // A real skip: the run reports these as skipped (with the reason), not passed.
+  const needPg = (ctx: TestContext) => { if (!ready) ctx.skip(`migration 036 Postgres test: ${why}; the function is untested in this run`) }
 
-  it('250 in-flight requests holding open adopted sessions and one eligible ended request: the eligible row comes back', () => {
-    if (skip()) return
+  it('250 in-flight requests holding open adopted sessions and one eligible ended request: the eligible row comes back', (ctx) => {
+    needPg(ctx)
     // The minimum of the real schema (migrations 033/034) plus the Supabase roles, which a plain Postgres does not have.
     psql(`
       DO $$ BEGIN
@@ -90,8 +93,8 @@ describe('migration 036 against a real Postgres', () => {
     expect(psql('SET ROLE service_role; SELECT session_id FROM cloud_ledger_sweep_rows(200) ORDER BY 1;')).toBe('ended_req_session\nextra_1')
   })
 
-  it('orders least recently tried first and never returns more than 200 rows', () => {
-    if (skip()) return
+  it('orders least recently tried first and never returns more than 200 rows', (ctx) => {
+    needPg(ctx)
     psql(`
       UPDATE mc_requests SET status = 'blocked' WHERE cloud_session_id LIKE 'adopted_%';   -- all 250 become eligible
       UPDATE cloud_sessions SET last_attempt_at = now() - (random() * interval '1 day') WHERE session_id LIKE 'adopted_%' AND session_id <> 'adopted_7';
@@ -103,8 +106,8 @@ describe('migration 036 against a real Postgres', () => {
     expect(psql('SET ROLE service_role; SELECT session_id FROM cloud_ledger_sweep_rows(2) OFFSET 1;')).toBe('adopted_7')
   })
 
-  it('anon and authenticated cannot call it; the service role can', () => {
-    if (skip()) return
+  it('anon and authenticated cannot call it; the service role can', (ctx) => {
+    needPg(ctx)
     for (const role of ['anon', 'authenticated']) {
       expect(() => psql(`SET ROLE ${role}; SELECT * FROM cloud_ledger_sweep_rows(1);`)).toThrow(/permission denied for function/)
     }

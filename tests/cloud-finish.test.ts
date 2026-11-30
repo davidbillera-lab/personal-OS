@@ -67,7 +67,7 @@ describe('per-destination escaping of agent text', () => {
     expect(fenceForGitHub('hello')).toBe('```\nhello\n```')
   })
   it('Telegram: plain text, capped, control characters dropped, formatting characters untouched', () => {
-    expect(plainForTelegram(nasty)).toBe(nasty)
+    expect(plainForTelegram(nasty)).toBe(nasty.replace('@someone', '@‍someone')) // only the @ of the @name is defused
     expect(plainForTelegram('a\u0000b\u0007c\nd')).toBe('abc\nd')
     expect(plainForTelegram('x'.repeat(5000)).length).toBe(2000)
   })

@@ -9,8 +9,8 @@ import { createHash } from 'node:crypto'
 // lossily, so the hash cannot match), and any file GitHub cut short. Every reason is one plain sentence the card shows as is.
 //
 // Deliberate boundary (spec § Handle during the build, item 5; decisions.md): image and font binaries are let through by
-// extension. They cannot be read as text, so they are NOT reviewed: they are proven by blob id and mode only (the diff's
-// index line must be a prefix of the pushed trees' blob ids, the mode headers must match the trees), and the reviewer's
+// extension. They cannot be read as text, so they are NOT reviewed: they are proven by blob id and mode only, and only as regular
+// non-executable files (mode 100644; 100755, symlinks and submodules block). The diff's index line must be a prefix of the pushed trees' blob ids and the mode headers must match the trees. The reviewer's
 // input and the PR body list each one as "binary, not reviewed". Executable or loadable binaries (wasm, node, so, dll,
 // dylib, exe, jar, archives) and anything not on the list still block. What this does not cover: an allowlisted extension
 // can carry arbitrary bytes, so nothing may load a file because of its name, and a merge owner reads the binary list.
@@ -181,7 +181,16 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
     return c ? [{ path: c.path, mode: c.new_mode ?? c.old_mode, old_blob: src?.old_sha ?? null, new_blob: c.new_sha }] : []
   }).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
 }
-export const binaryLine = (b: BinaryNote): string => `binary, not reviewed: ${show(b.path)}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob?.slice(0, 12) ?? 'none'} -> head blob ${b.new_blob?.slice(0, 12) ?? 'none'}`
+// Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
+export const binaryLine = (b: BinaryNote): string => `binary, not reviewed: ${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
+
+// The binary exception is for regular, non-executable files only: mode 100644 on every side that exists. Executable
+// (100755), symlink (120000), submodule (160000) or any other mode fails closed, even when the diff and the trees agree.
+export const BINARY_OK_MODE = '100644'
+export const binaryModeReason = (path: string, oldMode: string | null, newMode: string | null): string | null => {
+  const bad = [oldMode, newMode].find(m => m !== null && m !== BINARY_OK_MODE)
+  return bad === undefined ? null : cant(`File ${show(path)} is a binary file with file mode ${bad}, and only regular non-executable files (mode ${BINARY_OK_MODE}) are let through`)
+}
 
 // readBlob returns the exact bytes of a git blob by sha. A rejection propagates (the caller decides defer vs block).
 export async function verifyReviewInput(
@@ -215,6 +224,8 @@ export async function verifyReviewInput(
       // Image and font binaries only (extension allowlist, see the header comment); proven by blob id and mode, not by content.
       const refused = (rename ? [blk.a, blk.b] : [blk.b]).find(p => !isReviewBinaryAllowed(p))
       if (refused !== undefined) return incomplete(binaryNotAllowedReason(refused))
+      const modePolicy = binaryModeReason(blk.b, rename ? source.old_mode : target.old_mode, target.new_mode)
+      if (modePolicy) return incomplete(modePolicy)
       const idxWhy = binaryIndexProblem(blk, baseSha, target.new_sha)
       if (idxWhy) return incomplete(cant(`Binary file ${show(blk.b)}: ${idxWhy}`))
     }

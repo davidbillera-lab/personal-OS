@@ -504,7 +504,7 @@ describe('step 7: the PR', () => {
     r.sessions.get(sid).final = { text: summaryText({ notes }) }
     await fin(r)
     const ping = r.sent[0]
-    expect(ping).toContain(notes) // literal, unescaped
+    expect(ping).toContain(notes.replace('@someone', '@‍someone')) // literal text; only the @ of the @name is defused
     const fetchFn = vi.fn(async () => new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchFn)
     const d = defaultFinishDeps({ ...r.deps(), telegram: undefined, env: { ...ENV, TELEGRAM_BOT_TOKEN: 'tg', TELEGRAM_CHAT_ID: '42' } })

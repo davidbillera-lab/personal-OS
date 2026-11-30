@@ -13,7 +13,7 @@ vi.mock('@/lib/models/router', () => ({ routeTask: (...a: unknown[]) => h.route(
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
 
 import {
-  boundedDb, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
+  BINARY_LIST_MAX, boundedDb, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
 } from '@/lib/cloud-build'
 import { gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { BASE, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
@@ -57,13 +57,22 @@ describe('item 2: NOTES with a closing fence, an @name, a link and Telegram form
     const { sid } = r.seedBuild()
     r.sessions.get(sid).final = { text: summaryText({ notes }) }
     await fin(r)
-    expect(r.sent[0]).toContain(notes)
-    expect(plainForTelegram(notes)).toBe(notes)
+    // plain text, the formatting characters untouched; only the @ of each @name gets a zero-width joiner
+    const defused = notes.replace(/@(?=[a-z])/g, '@\u200d')
+    expect(defused).not.toBe(notes)
+    expect(r.sent[0]).toContain(defused)
+    expect(r.sent[0]).not.toMatch(/@[a-z]/)
+    expect(plainForTelegram(notes)).toBe(defused)
     const fetchFn = vi.fn(async () => new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchFn)
     const d = defaultFinishDeps({ ...r.deps(), telegram: undefined, env: { ...ENV, TELEGRAM_BOT_TOKEN: 'tg', TELEGRAM_CHAT_ID: '42' } })
     expect(await d.telegram(r.sent[0], 5000)).toBe(true)
-    expect(JSON.parse((fetchFn.mock.calls[0] as any)[1].body)).not.toHaveProperty('parse_mode')
+    const sentBody = JSON.parse((fetchFn.mock.calls[0] as any)[1].body)
+    expect(sentBody).not.toHaveProperty('parse_mode')
+    // the boundary itself neutralises @ (whatever text reaches it), and leaves a bare URL alone (accepted, see spec item 2)
+    expect(await d.telegram('Why: file @scope/x.png changed http://example.test/a @bob', 5000)).toBe(true)
+    const t2 = JSON.parse((fetchFn.mock.calls[1] as any)[1].body).text as string
+    expect(t2).toBe('Why: file @\u200dscope/x.png changed http://example.test/a @\u200dbob')
     vi.unstubAllGlobals()
   })
 
@@ -90,7 +99,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.seedBuild()
     const sha = addBinary(r, 'public/logo.png', PNG)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    const line = `binary, not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha.slice(0, 12)}`
+    const line = `binary, not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha}`
     expect(r.qc.calls).toHaveLength(1)
     expect(r.qc.calls[0].diff).toContain(line)
     expect(r.qc.calls[0].diff).toContain('NOT reviewed')
@@ -99,8 +108,9 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(body).toContain('Binary files NOT reviewed (1)')
     expect(body).toContain(line)
     expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha }])
-    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1): public/logo.png.')
-    expect(r.sent[0]).toContain('Binary files not reviewed (1): public/logo.png.')
+    // the card and the ping carry the count and a pointer (never a clipped list); the full list is in the PR and cloud_qc
+    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
+    expect(r.sent[0]).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
     expect(r.g.calls.blobs).not.toContain(sha) // proven by blob id and mode, no content read
   })
 
@@ -116,6 +126,64 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r.qc.calls).toHaveLength(1) // the reviewer ran once
     expect(r.g.prs[0].body).toContain('binary, not reviewed: public/logo.png')
+  })
+
+  // B1 (CodexQC round 1 on #57): the disclosure is complete, never clipped, or the build blocks.
+  const addMany = (r: Rig, paths: string[]) => {
+    const ents: any[] = []
+    let diff = diffOf(['lib/a.ts'])
+    paths.forEach((path, i) => {
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, i & 255, i >> 8])
+      const sha = gitBlobSha(bytes)
+      r.g.blobs.set(sha, bytes)
+      ents.push(ent(path, sha))
+      diff += `diff --git a/${path} b/${path}\nnew file mode 100644\nindex 0000000..${sha.slice(0, 7)}\nBinary files /dev/null and b/${path} differ\n`
+    })
+    setHead(r, [...headTree(), ...ents])
+    r.g.diff = diff
+    return ents
+  }
+
+  it('B1: enough binaries to pass 2,000 characters: the PR body, the reviewer and cloud_qc carry every entry, the last one in full', async () => {
+    const r = rig()
+    r.seedBuild()
+    const paths = Array.from({ length: 30 }, (_, i) => `public/images/generated/banner-large-${String(i).padStart(3, '0')}.png`)
+    const ents = addMany(r, paths)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const lastLine = `binary, not reviewed: ${paths[29]}, mode 100644, base blob none -> head blob ${ents[29].sha}`
+    const body = r.g.prs[0].body!
+    expect(body).toContain('Binary files NOT reviewed (30)')
+    expect(body).toContain(lastLine)
+    expect(body.length).toBeLessThan(65_536)
+    expect(r.qc.calls[0].diff).toContain(lastLine)
+    expect(r.row(ID).cloud_qc.binaries).toHaveLength(30)
+    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (30); the complete list is in the PR description.') // a count and a pointer, no clipped list
+  })
+
+  it('B1: a list too long to show in full blocks with a plain reason, before the reviewer is paid and before any PR', async () => {
+    const r = rig()
+    r.seedBuild()
+    const long = 'x'.repeat(300)
+    addMany(r, Array.from({ length: 99 }, (_, i) => `public/${long}-${i}.png`))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    const reason = r.row(ID).cloud_outcome.reason
+    expect(reason).toMatch(/^This change adds or changes 99 binary files and the list of them is too long to show in full in the pull request \(.*, limit 40,000\), so the merge owner could not see every one; split it into smaller requests$/)
+    expect(BINARY_LIST_MAX).toBe(40_000)
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+  })
+
+  it('B2: an allowlisted binary with a matching executable mode (diff and tree both 100755) blocks with a plain reason', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = gitBlobSha(PNG)
+    r.g.blobs.set(sha, PNG)
+    setHead(r, [...headTree(), ent('public/run.png', sha, '100755')])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/run.png b/public/run.png\nnew file mode 100755\nindex 0000000..${sha.slice(0, 7)}\nBinary files /dev/null and b/public/run.png differ\n`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe("File public/run.png is a binary file with file mode 100755, and only regular non-executable files (mode 100644) are let through, so the reviewer can't check it")
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
   })
 
   it('a build that adds a .wasm ends blocked with a plain reason, before the reviewer', async () => {
@@ -175,12 +243,36 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
       const c = add('a/i.PNG', PNG)
       expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [c], noRead)).toEqual({ ok: true })
       expect(await verifyReviewInput(blk('a/i.PNG', 'f'.repeat(40)), [c], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/blob ids do not match/) })
+      // a tree mode that differs from the diff's header is a mismatch (consistency; the policy test is below)
       const exec = { ...c, new_mode: '100755' }
-      expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [exec], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode/) })
+      expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [exec], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode in the diff does not match/) })
       const jar = add('a/x.jar', PNG)
       expect(await verifyReviewInput(blk('a/x.jar', jar.new_sha!), [jar], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file \(\.jar\)/) })
       const noExt = add('a/Makefile2', PNG)
       expect(await verifyReviewInput(blk('a/Makefile2', noExt.new_sha!), [noExt], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file and only images/) })
+    })
+
+    it('policy, not just consistency: diff and tree agreeing on 100755, 120000 or 160000 is still refused; so is an old side that is not regular', async () => {
+      for (const mode of ['100755', '120000', '160000', '100664']) {
+        const c = { ...add('a/i.png', PNG), new_mode: mode }
+        const diff = blk('a/i.png', c.new_sha!).replace('new file mode 100644', `new file mode ${mode}`)
+        expect(await verifyReviewInput(diff, [c], noRead)).toEqual({ ok: false, reason: `File a/i.png is a binary file with file mode ${mode}, and only regular non-executable files (mode 100644) are let through, so the reviewer can't check it` })
+      }
+      // a binary removed from an executable mode (old side) is refused too
+      const old = Buffer.from('old')
+      const gone: ReviewChange = { path: 'a/g.png', old_sha: gitBlobSha(old), new_sha: null, old_mode: '100755', new_mode: null }
+      const delDiff = `diff --git a/a/g.png b/a/g.png\ndeleted file mode 100755\nindex ${gone.old_sha!.slice(0, 7)}..0000000\nBinary files a/a/g.png and /dev/null differ\n`
+      expect(await verifyReviewInput(delDiff, [gone], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode 100755/) })
+      // the regular case still passes, as a delete too
+      const ok = { ...gone, old_mode: '100644' }
+      expect(await verifyReviewInput(delDiff.replace('100755', '100644'), [ok], noRead)).toEqual({ ok: true })
+    })
+
+    it('the cheap pre-filter applies the same policy', () => {
+      const c = { path: 'a/i.png', status: 'added' as const, old_sha: null, new_sha: gitBlobSha(PNG), old_mode: null, new_mode: '100755' }
+      const diff = blk('a/i.png', c.new_sha).replace('new file mode 100644', 'new file mode 100755')
+      expect(checkDiffCoversPaths(diff, [c])).toEqual({ ok: false, reason: expect.stringMatching(/file mode 100755/) })
+      expect(checkDiffCoversPaths(blk('a/i.png', c.new_sha), [{ ...c, new_mode: '100644' }])).toEqual({ ok: true })
     })
 
     it('a modified binary needs both blob ids to match its index line', async () => {

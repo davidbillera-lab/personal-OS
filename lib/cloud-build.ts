@@ -9,7 +9,7 @@ import {
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
 import {
-  EMPTY_BLOB_SHA, binaryLine, binaryNotAllowedReason, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  EMPTY_BLOB_SHA, binaryLine, binaryModeReason, binaryNotAllowedReason, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
 import { createAdminSupabaseClient } from '@/lib/supabase'
@@ -380,16 +380,18 @@ export const AGENT_TEXT_CAP = 2000
 export const capText = (t: string, cap: number = AGENT_TEXT_CAP): string => (t.length > cap ? `${t.slice(0, cap - 1)}…` : t)
 
 // GitHub: a fence longer than the longest backtick run in the text, so nothing inside can close it, and every @name
-// defused with a zero-width joiner after the @ (so it can never notify anyone, whatever renders it).
-export function fenceForGitHub(text: string): string {
-  const t = capText(text).replace(/\r/g, '').replace(/@(?=[A-Za-z0-9_-])/g, '@\u200d')
+// defused with a zero-width joiner after the @ (so it can never notify anyone, whatever renders it). `cap` is for text the
+// operator relies on in full (the binary list): pass Infinity there and enforce a size budget instead of clipping.
+export const defuseMentions = (t: string): string => t.replace(/@(?=[A-Za-z0-9_-])/g, '@\u200d')
+export function fenceForGitHub(text: string, cap: number = AGENT_TEXT_CAP): string {
+  const t = defuseMentions(capText(text, cap).replace(/\r/g, ''))
   const longest = Math.max(0, ...(t.match(/`+/g) ?? []).map(m => m.length))
   const fence = '`'.repeat(Math.max(3, longest + 1))
   return `${fence}\n${t}\n${fence}`
 }
 
 // Telegram: plain text, sent with no parse_mode (so no formatting character means anything). Control chars dropped.
-export const plainForTelegram = (text: string, cap: number = AGENT_TEXT_CAP): string => capText(text, cap).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+export const plainForTelegram = (text: string, cap: number = AGENT_TEXT_CAP): string => defuseMentions(capText(text, cap).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ''))
 
 const oneLine = (t: string, cap = 300) => capText(t.replace(/\s+/g, ' ').trim(), cap)
 
@@ -491,6 +493,8 @@ export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok:
       if (file.binary) {
         const refused = file.paths.find(p => !isReviewBinaryAllowed(p))
         if (refused !== undefined) return { ok: false, reason: oneLine(binaryNotAllowedReason(refused), 400) }
+        const modeWhy = binaryModeReason(c.path, c.old_mode, c.new_mode)
+        if (modeWhy) return { ok: false, reason: oneLine(modeWhy, 400) }
         continue
       }
       return { ok: false, reason: oneLine(`GitHub's diff shows no changes for ${c.path} although it changed (usually a file too large for the diff), so the reviewer can't see them`, 400) }
@@ -722,7 +726,9 @@ const realCompleteTask: TaskCompleter = async a => {
   }
 }
 
-// Plain text, no parse_mode, so request or agent text cannot break formatting (same as the stuck-jobs digest).
+// Plain text, no parse_mode, so request or agent text cannot break formatting (same as the stuck-jobs digest). Every @name
+// is defused here, at the boundary, so nothing sent can mention anyone. Bare URLs are NOT touched: Telegram may auto-link
+// a bare URL in plain text, which only ever lands in David's own private chat (spec item 2).
 async function sendTelegramPlain(text: string, timeoutMs: number, env: Env): Promise<boolean> {
   const botToken = env.TELEGRAM_BOT_TOKEN
   const chatId = env.TELEGRAM_CHAT_ID
@@ -731,7 +737,7 @@ async function sendTelegramPlain(text: string, timeoutMs: number, env: Env): Pro
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 4000), disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: chatId, text: defuseMentions(text).slice(0, 4000), disable_web_page_preview: true }),
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!resp.ok) console.error('[cloud-build] telegram send failed', resp.status)
@@ -1041,12 +1047,21 @@ export async function finalizeCloudRequest(
 
 type Stop = { stop: 'outcome'; outcome: PendingOutcome } | { stop: 'running' } | { stop: 'defer'; why: 'no_time' | 'qc_lease' | 'no_review_token' }
 
+// The binary disclosure has its own budget, outside the 2,000-char cap on agent text. It is never clipped: when the fenced
+// list is over this many characters (GitHub's PR body limit is 65,536; the rest of the body is under 4,000) the build blocks.
+export const BINARY_LIST_MAX = 40_000
+export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
+  if (!binaries.length) return null
+  const n = fenceForGitHub(binaries.map(binaryLine).join('\n'), Infinity).length
+  return n <= BINARY_LIST_MAX ? null : `This change adds or changes ${binaries.length} binary files and the list of them is too long to show in full in the pull request (${n.toLocaleString('en-US')} characters, limit ${BINARY_LIST_MAX.toLocaleString('en-US')}), so the merge owner could not see every one; split it into smaller requests`
+}
+
 const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[] }) => [
   `Opened by a Mission Control cloud build. Request: \`${a.id}\``,
   `Reviewed commit: \`${a.headSha}\``,
   `CodexQC verdict: **${a.verdict}**${a.verdict === 'FIX-FIRST' ? ' (read the review before merging)' : ''}`,
   'Tests (agent-reported): passed',
-  ...(a.binaries.length ? ['', `Binary files NOT reviewed (${a.binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`, fenceForGitHub(a.binaries.map(binaryLine).join('\n'))] : []),
+  ...(a.binaries.length ? ['', `Binary files NOT reviewed (${a.binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`, fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
   fenceForGitHub(`Title: ${oneLine(a.title ?? '', 200)}\n${agentText({ testsCommand: a.summary.testsCommand, changed: a.summary.changed, notes: a.summary.notes })}`),
@@ -1203,6 +1218,8 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     // Image and font binaries have no text to review: the reviewer is told exactly which files it did not see.
     binaries = listBinaries(diff, paths)
+    const tooLong = binaryListTooLong(binaries)
+    if (tooLong) return block(tooLong, kept)
     const reviewerDiff = binaries.length
       ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\nBinary files in this change, NOT reviewed (checked by blob id and mode only):\n${binaries.map(binaryLine).join('\n')}\n`
       : diff
@@ -1270,7 +1287,8 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   }, wctx, budget(deps, deadline))
   // A FIX-FIRST commit gets a failing status and a draft PR to read; it is never described as passed or cleared.
   const reason = verdict === 'SHIP' ? 'QC: SHIP; draft PR open' : 'QC: FIX-FIRST; draft PR open for reading, not cleared to merge'
-  const binaryNote = binaries.length ? oneLine(`Binary files not reviewed (${binaries.length}): ${binaries.map(b => b.path).join(', ')}.`, 200) : null
+  // Count and a pointer, never a clipped list: the complete list is in the PR description and cloud_qc.binaries.
+  const binaryNote = binaries.length ? `Binary files not reviewed (${binaries.length}); the complete list is in the PR description.` : null
   return { stop: 'outcome', outcome: { status: 'awaiting_approval', reason, verdict, prUrl, testsResult: 'passed', agent, binaryNote } }
 }
 
