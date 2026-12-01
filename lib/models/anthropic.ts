@@ -1,10 +1,11 @@
 import Anthropic from '@anthropic-ai/sdk'
+import { cleanEnv } from '@/lib/env-clean'
 
 export type AdapterResponse = { text: string; tokens_in: number; tokens_out: number; finish_reason?: string }
 
 let _client: Anthropic | null = null
 function client() {
-  if (!_client) _client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
+  if (!_client) _client = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
   return _client
 }
 

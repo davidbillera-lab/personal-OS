@@ -1,3 +1,4 @@
+import { cleanEnv } from '@/lib/env-clean'
 import { gitBlobSha } from '@/lib/review-diff'
 
 export async function fetchGitHubDiff(commitUrl: string): Promise<string> {
@@ -77,7 +78,7 @@ function assertRepo(repo: string): void {
 }
 
 async function ghRequest(path: string, accept: string, opts: GhOpts, init: { method?: string; body?: unknown } = {}): Promise<Response> {
-  const token = opts.token ?? process.env.GITHUB_PAT
+  const token = opts.token ?? cleanEnv(process.env.GITHUB_PAT)
   if (!token) throw new Error('GitHub token not configured')
   const f = opts.fetchImpl ?? fetch
   return f(`https://api.github.com${path}`, {
@@ -205,7 +206,7 @@ export async function cloudReviewWrite(op: ReviewWrite, ctx: ReviewWriteCtx, opt
   if (!ctx.allowedRepos.map(r => r.trim().toLowerCase()).includes(ctx.repo.toLowerCase())) throw new Error('Review write refused: repo is not allowlisted')
   if (!UUID_RE.test(ctx.requestId)) throw new Error('Review write refused: request id is not a uuid')
   if (!SHA_RE.test(ctx.rowHeadSha)) throw new Error('Review write refused: row has no pinned head sha')
-  const token = opts.token ?? process.env.CLOUD_BUILD_REVIEW_TOKEN
+  const token = opts.token ?? cleanEnv(process.env.CLOUD_BUILD_REVIEW_TOKEN)
   if (!token) throw new Error('Review write refused: review token not configured')
   const wopts = { ...opts, token }
   const branch = reviewBranchFor(ctx.requestId)
