@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { after, NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabaseClient } from '@/lib/supabase'
+import { cleanEnv } from '@/lib/env-clean'
 import { defaultFinishDeps, finishCloudBuild, makeDeadline } from '@/lib/cloud-build'
 
 export const runtime = 'nodejs'
@@ -18,7 +19,7 @@ const verifier = new Anthropic({ apiKey: 'webhook-verify-only' })
 
 export async function POST(req: NextRequest) {
   const startedAt = Date.now()
-  const key = process.env.CLOUD_BUILD_WEBHOOK_SECRET
+  const key = cleanEnv(process.env.CLOUD_BUILD_WEBHOOK_SECRET)
   if (!key) return NextResponse.json({ error: 'unauthorized' }, { status: 401 }) // fail closed
 
   const body = await req.text()

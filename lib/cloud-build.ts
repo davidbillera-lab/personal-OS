@@ -12,6 +12,7 @@ import {
   EMPTY_BLOB_SHA, binaryLine, binaryModeReason, binaryNotAllowedReason, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
+import { cleanEnv } from '@/lib/env-clean'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 
 // Cloud builds (step 3). Spec: specs/2026-11-24-mc-step3-cloud-builds.md.
@@ -39,8 +40,8 @@ export const CLEAR_FAILURE_STATUSES = [400, 401, 403, 404, 422]
 
 // Gates NEW approvals only. Webhook, finishing and recovery keep running with the flag off.
 export function cloudBuildReady(env: Env): boolean {
-  if (env.CLOUD_BUILD_ENABLED !== 'true') return false
-  return REQUIRED_ENV.every(k => typeof env[k] === 'string' && env[k]!.trim() !== '')
+  if (cleanEnv(env.CLOUD_BUILD_ENABLED) !== 'true') return false
+  return REQUIRED_ENV.every(k => cleanEnv(env[k]) !== undefined)
 }
 
 // Server-side wrappers over the live environment, so callers never touch the env object.
@@ -229,15 +230,15 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
     if (!repo) return block('no approved repo (none recorded at approval, or it is not on the cloud build allowlist)', row.title as string | null)
     const claimedAt = row.cloud_start_claimed_at as string
 
-    const client = deps.client ?? (new Anthropic({ apiKey: env.CLOUD_BUILD_ANTHROPIC_API_KEY }) as unknown as CloudClient)
+    const client = deps.client ?? (new Anthropic({ apiKey: cleanEnv(env.CLOUD_BUILD_ANTHROPIC_API_KEY) }) as unknown as CloudClient)
     const branch = cloudBranchFor(requestId)
     const body: SessionCreateParams = {
-      agent: env.CLOUD_BUILD_AGENT_ID!,
-      environment_id: env.CLOUD_BUILD_ENVIRONMENT_ID!,
+      agent: cleanEnv(env.CLOUD_BUILD_AGENT_ID)!,
+      environment_id: cleanEnv(env.CLOUD_BUILD_ENVIRONMENT_ID)!,
       resources: [{
         type: 'github_repository',
         url: `https://github.com/${repo}`,
-        authorization_token: env.CLOUD_BUILD_GITHUB_TOKEN!,
+        authorization_token: cleanEnv(env.CLOUD_BUILD_GITHUB_TOKEN)!,
       }],
       budget: { type: 'limit', max_list_cost: { amount: CLOUD_BUDGET_CENTS, currency: 'USD' } },
       metadata: { mc_request_id: requestId },
@@ -255,7 +256,7 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
       session = await client.beta.sessions.create(body, { maxRetries: 0, timeout: 60_000 })
     } catch (err) {
       const status = errStatus(err)
-      const msg = safeMessage(err, [env.CLOUD_BUILD_GITHUB_TOKEN, env.CLOUD_BUILD_ANTHROPIC_API_KEY])
+      const msg = safeMessage(err, [cleanEnv(env.CLOUD_BUILD_GITHUB_TOKEN), cleanEnv(env.CLOUD_BUILD_ANTHROPIC_API_KEY)])
       if (status !== null && CLEAR_FAILURE_STATUSES.includes(status)) return block(`${status} ${msg}`, row.title as string | null)
       return unclear(`Session create was inconclusive: ${msg}`)
     }
@@ -281,7 +282,7 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
     if (setErr || !won) return unclear(`Session started but the request write did not apply (${setErr?.message ?? 'the row changed'}); recovery will settle it`)
     return { ok: true, sessionId: session.id }
   } catch (err) {
-    return unclear(safeMessage(err, [env.CLOUD_BUILD_GITHUB_TOKEN, env.CLOUD_BUILD_ANTHROPIC_API_KEY]))
+    return unclear(safeMessage(err, [cleanEnv(env.CLOUD_BUILD_GITHUB_TOKEN), cleanEnv(env.CLOUD_BUILD_ANTHROPIC_API_KEY)]))
   }
 }
 
@@ -751,7 +752,7 @@ async function sendTelegramPlain(text: string, timeoutMs: number, env: Env): Pro
 export function defaultFinishDeps(o: Partial<FinishDeps> = {}): FinishDeps {
   const env = o.env ?? process.env
   let client: Anthropic | null = null
-  const getClient = () => (client ??= new Anthropic({ apiKey: env.CLOUD_BUILD_ANTHROPIC_API_KEY, maxRetries: 0 }))
+  const getClient = () => (client ??= new Anthropic({ apiKey: cleanEnv(env.CLOUD_BUILD_ANTHROPIC_API_KEY), maxRetries: 0 }))
   return {
     env,
     supabase: o.supabase ?? createAdminSupabaseClient(),
@@ -1440,7 +1441,7 @@ async function listAll(rc: Rc, dl: Deadline, createdAtGte: string, maxPages: num
       const t = callTimeout(dl, CAP_API_MS, rc.deps.now())
       if (t < MIN_CALL_MS) return out
       const r: { data: SessionLite[]; nextPage: string | null } = await rc.deps.api.listSessions(
-        { agentId: rc.deps.env.CLOUD_BUILD_AGENT_ID!, createdAtGte, page, limit: LIST_LIMIT }, t)
+        { agentId: cleanEnv(rc.deps.env.CLOUD_BUILD_AGENT_ID)!, createdAtGte, page, limit: LIST_LIMIT }, t)
       out.sessions.push(...r.data)
       if (!r.nextPage) { out.complete = true; return out }
       page = r.nextPage
@@ -1783,7 +1784,7 @@ export async function reconcileCloudBuilds(ctx: { deadline: Deadline; deps: Fini
   const res: ReconcileResult = { findings: [], swept: 0, orphansAdded: 0, adopted: [], startBlocked: [], stalled: [], finishes: [], findingsSent: false }
   const rc: Rc = {
     deps, deadline, res, t0: deadline.at - INVOCATION_MS,
-    secrets: [deps.env.CLOUD_BUILD_ANTHROPIC_API_KEY, deps.env.CLOUD_BUILD_GITHUB_TOKEN, deps.env.CLOUD_BUILD_REVIEW_TOKEN],
+    secrets: [cleanEnv(deps.env.CLOUD_BUILD_ANTHROPIC_API_KEY), cleanEnv(deps.env.CLOUD_BUILD_GITHUB_TOKEN), cleanEnv(deps.env.CLOUD_BUILD_REVIEW_TOKEN)],
     note: s => { res.findings.push(oneLine(s, 300)) },
   }
 
@@ -1821,7 +1822,7 @@ export async function reconcileOnCron(startedAt: number, o: Partial<FinishDeps> 
   try {
     return await reconcileCloudBuilds({ deadline: makeDeadline(startedAt), deps: defaultFinishDeps(o) })
   } catch (err) {
-    const msg = safeMessage(err, [env.CLOUD_BUILD_ANTHROPIC_API_KEY, env.CLOUD_BUILD_GITHUB_TOKEN, env.CLOUD_BUILD_REVIEW_TOKEN])
+    const msg = safeMessage(err, [cleanEnv(env.CLOUD_BUILD_ANTHROPIC_API_KEY), cleanEnv(env.CLOUD_BUILD_GITHUB_TOKEN), cleanEnv(env.CLOUD_BUILD_REVIEW_TOKEN)])
     console.error('[cloud-build] reconcile failed:', msg)
     try {
       await (o.telegram ?? ((t: string, ms: number) => sendTelegramPlain(t, ms, env)))(`Cloud builds: 1 issue\n- reconcile failed: ${msg}`, 10_000)

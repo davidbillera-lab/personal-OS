@@ -1,9 +1,10 @@
 import { GoogleGenerativeAI } from '@google/generative-ai'
+import { cleanEnv } from '@/lib/env-clean'
 import type { AdapterResponse } from './anthropic'
 
 let _client: GoogleGenerativeAI | null = null
 function client() {
-  if (!_client) _client = new GoogleGenerativeAI(process.env.GOOGLE_AI_API_KEY!)
+  if (!_client) _client = new GoogleGenerativeAI(cleanEnv(process.env.GOOGLE_AI_API_KEY)!)
   return _client
 }
 

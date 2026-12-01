@@ -4,8 +4,9 @@ import { createAdminSupabaseClient } from '@/lib/supabase'
 import { calcCost } from '@/lib/models/pricing'
 import { captureToVault } from '@/lib/vault'
 import { requireUser } from '@/lib/api-auth'
+import { cleanEnv } from '@/lib/env-clean'
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
+const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
 const MODEL = 'claude-sonnet-4-6'
 
 const SYSTEM_PROMPT = `You are the Advisory Board for a solo AI-native holdco operator. Four personas respond together to every message.
