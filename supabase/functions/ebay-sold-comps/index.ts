@@ -42,11 +42,14 @@ const APIFY_COST_PER_LISTING_USD = 0.0024;
 // four access fixes since 11-10). When it returns no usable sale or errors, the
 // same query runs once on a second vendor's actor. The cost log's `model` names
 // which actor served, so the two can be compared and the order swapped later.
-// minimal: per-listing price is the store's "from $5 / 1,000" rate; verify on
-// Apify Billing > Usage.
+// v11 (2026-12-01): prices from Apify Billing > Current period: $0.02 per run
+// start (charged even when nothing matches) + $0.003 per item.
 const FALLBACK_ACTOR = "memo23~ebay-search-scraper-ppe";
-const FALLBACK_COST_PER_RUN_USD = 0;
-const FALLBACK_COST_PER_LISTING_USD = 0.005;
+const FALLBACK_COST_PER_RUN_USD = 0.02;
+const FALLBACK_COST_PER_LISTING_USD = 0.003;
+// v11: daily Apify budget for live lookups, in UTC days to match Apify's billing
+// days. Past it, live lookups answer 429 until midnight UTC; cached ones still serve.
+const DAILY_BUDGET_USD = Number(Deno.env.get("EBAY_COMPS_DAILY_BUDGET_USD") ?? "5");
 // eBay's sold search covers ~90 days; anything older, or without a real item
 // number, is not a sale we can stand behind. Mirrors FlipRadar comps-guard.ts.
 const MAX_SOLD_AGE_DAYS = 120;
@@ -362,14 +365,22 @@ Deno.serve(async (req)=>{
       });
     }
   }
+  // Daily budget gate, checked before any paid call.
+  const dayStart = new Date().toISOString().slice(0, 10) + "T00:00:00Z";
+  const { data: spentRows } = await admin.from("model_costs").select("cost_usd").eq("provider", "apify").gte("created_at", dayStart);
+  const spent = (spentRows ?? []).reduce((s, r) => s + Number(r.cost_usd), 0);
+  if (spent >= DAILY_BUDGET_USD) {
+    return json({
+      error: `daily eBay comps budget reached: $${spent.toFixed(2)} of $${DAILY_BUDGET_USD} (resets 00:00 UTC)`
+    }, 429);
+  }
   // Live scrape: try each source in order until one returns a usable sale.
-  // v9 (2026-11-17): memo23 goes first. blackfalcondata failed every lookup on
-  // 2026-11-17 ("run-failed"), so calling it first only added its $0.01 start
-  // fee and a long wait before memo23 answered anyway. Swap back here if it recovers.
+  // v11 (2026-12-01): memo23 only. blackfalcondata answers "[EBA-1005] This Actor
+  // is currently unavailable" on every run and still charges its $0.01 start fee
+  // ($2.45 of pure waste on 2026-11-30/12-01). Add it back here if it recovers.
   // Each attempt is cost-logged under its own actor name.
   const SOURCES = [
-    { actor: FALLBACK_ACTOR, fetch: fetchSoldListingsFallback, perRun: FALLBACK_COST_PER_RUN_USD, perListing: FALLBACK_COST_PER_LISTING_USD },
-    { actor: APIFY_ACTOR, fetch: fetchSoldListings, perRun: APIFY_COST_PER_RUN_USD, perListing: APIFY_COST_PER_LISTING_USD }
+    { actor: FALLBACK_ACTOR, fetch: fetchSoldListingsFallback, perRun: FALLBACK_COST_PER_RUN_USD, perListing: FALLBACK_COST_PER_LISTING_USD }
   ];
   let rows = [];
   let source = null;
