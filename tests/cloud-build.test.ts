@@ -71,6 +71,10 @@ describe('buildCloudPrompt', () => {
     expect(prompt).toContain('## MC-BUILD-SUMMARY')
     expect(prompt).toContain('TESTS_RESULT: passed | failed | not_run')
   })
+  it('tells the agent to keep failing output and report it in NOTES', () => {
+    expect(prompt).toContain("Never discard a failing command's output")
+    expect(prompt).toContain('last ~20 lines of its output in NOTES')
+  })
   it('wraps request and plan as untrusted and stops text closing its own wrapper', () => {
     expect(prompt).toContain('<untrusted-request-text>')
     expect(prompt).toContain('<untrusted-approved-plan>\n1. step\n</untrusted-approved-plan>')
