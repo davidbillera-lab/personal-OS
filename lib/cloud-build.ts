@@ -92,6 +92,7 @@ export function buildCloudPrompt(row: CloudPromptRow): string {
     '- Do not modify package.json, lockfiles, CLAUDE.md, AGENTS.md, vercel.json, or anything under .claude/ or .github/. Install deps with `npm ci`, never `npm install`. If the task needs a dependency or config change, stop and say so instead of making it.',
     `- Never push to main. Push only the branch ${branch}. GitHub enforces this too; this rule is not the control.`,
     '- Run the tests that cover the change and report the exact command and result. "Tests not run" is a failure to report, not a pass.',
+    '- Never discard a failing command\'s output (no `>/dev/null 2>&1` on install or test commands). If install or tests fail, put the failing command and the last ~20 lines of its output in NOTES (no secrets or env values).',
     '- Commit your work, push it, and finish with the summary block below as the last thing you write.',
     '',
     'Final message must contain exactly this block:',
