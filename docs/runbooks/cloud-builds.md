@@ -160,3 +160,4 @@ Follow the order. Nothing may be stranded under the old owner.
 - A session still running in the Console that the ledger says ended (or the reverse).
 - Spend that looks wrong (Console Cost page).
 - Anything that needs a secret value, or a login you don't have.
+Last checked: smoke test.
