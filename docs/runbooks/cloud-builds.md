@@ -96,8 +96,9 @@ Until this is fixed builds still finish through the cron and Retry finish, just 
 
 1. Open the project card. Click **Retry finish** (only shown while the cloud build is in progress). It re-runs the finishing steps for that one request and tells you the result ("running" means the agent is still working: wait).
 2. Still stuck after Retry finish: copy the session id from the card, open the Console session list (`mission-control-builds` workspace), find that session, and read it. Status running = the agent is still going (long builds happen). Idle only means the agent stopped and finishing should have started: if the card still shows no PR and no reason a few minutes after Retry finish, the finish is failing: note the request id and call David. Terminated or archived with no PR and no reason on the card is the same.
-3. **Do not start another build for the same work while the first is running.** Two sessions cost twice.
-4. The system also cleans up after itself: the cron ends and costs sessions it finds, and reports anything still open after 24 hours in a Telegram message "Cloud builds: N issues". If you get one, the line names the session id: confirm in the Console that it ended (below) and call David if it didn't.
+3. **Blocked on install ("npm ci" fails, or "vitest: not found" in the agent's notes)?** The usual cause is `package-lock.json` being out of sync for Linux (npm 10.9), often because it was last written on Windows with a newer npm. Whenever dependencies change, regenerate or verify the lockfile in a `node:22` container before approving a cloud build. Don't tell the agent to hide or skip the failing step. Call David if you can't tell.
+4. **Do not start another build for the same work while the first is running.** Two sessions cost twice.
+5. The system also cleans up after itself: the cron ends and costs sessions it finds, and reports anything still open after 24 hours in a Telegram message "Cloud builds: N issues". If you get one, the line names the session id: confirm in the Console that it ended (below) and call David if it didn't.
 
 ## Confirm a session ended (and its cost was recorded)
 
@@ -122,11 +123,11 @@ A `blocked` build means a check refused it (for example "file X is not UTF-8 tex
 
 The proof shows GitHub still refuses what the bot must never do. Run it after rotating the bot token, after any change to branch or tag rules, and during a handover.
 
-1. David creates the throwaway refs the script expects (see the comments at the top of `scripts/cloud-build-containment-proof.mjs`): `mc-review-proof` and a branch to delete.
-2. Put the bot token on the clipboard (the script reads it from there and keeps it in memory only), then run `node scripts/cloud-build-containment-proof.mjs`.
+1. Nothing to set up first: the script creates its own throwaway refs (`mc-review-proof` and `proof-delete-me`) using the owner's pushes.
+2. Type `node scripts/cloud-build-containment-proof.mjs` but don't press Enter yet. **Last**, copy the bot's classic `ghp_` token to the clipboard (the script reads it from there and keeps it in memory only), then press Enter. Copying it last keeps it from being overwritten.
 3. Every refusal must hold: no push to `main`, to a non-`mc-build-*` branch, to `mc-review-proof`, no tag, no workflow-file change, no deleting other branches. Two pushes must succeed: the bot's push to `mc-build-proof`, and David's own push of another branch.
-4. **Nothing may deploy.** In Vercel, a bot push to `mc-build-proof` (and a second bot commit removing the `mc-build-*` line from `vercel.json`) must make **no deployment**. A draft PR from a branch `mc-review-proof2` must make no deployment and trigger only the `secret-scan` check. **Any deployment from a branch is a hard stop:** unset `CLOUD_BUILD_ENABLED`, redeploy, call David.
-5. Review-token proof: with the review token, David creates and deletes a branch `mc-review-proof3` from his own shell. A refusal means the token's permissions are wrong.
+4. **Nothing may deploy.** In Vercel, a bot push to `mc-build-proof` (and the script's second bot commit removing the `mc-build-*` line from `vercel.json`) must make **no deployment**. A normal live cloud build already proves the rest: open the Vercel deployment list after one and check that it shows only production deployments from `main`, none from `mc-build-*` or `mc-review-*` branches or draft PRs. Those PRs should only show the `secret-scan` and `mc/codex-qc` checks. **Any deployment from a branch is a hard stop:** unset `CLOUD_BUILD_ENABLED`, redeploy, call David.
+5. Review-token proof: a normal live build already proves it. If the server created the `mc-review-<id>` branch and the draft PR, the review token works. No separate shell test is needed. If a build is blocked with a review-branch or PR-creation error, the token's permissions are wrong: call David.
 6. Clean up: `node scripts/cloud-build-containment-proof.mjs --cleanup`.
 7. If any refusal did **not** hold: unset `CLOUD_BUILD_ENABLED`, redeploy, and call David before anything else.
 
