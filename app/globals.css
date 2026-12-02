@@ -128,3 +128,19 @@
     @apply font-sans;
   }
 }
+/* Readable text highlight: light background, black text (mouse selection + inputs). */
+::selection {
+  background: #c7d2fe;
+  color: #000;
+}
+
+/* Native select dropdown lists: black on light, highlighted option black on light indigo. */
+select option {
+  background-color: #fff;
+  color: #000;
+}
+select option:checked,
+select option:hover {
+  background-color: #c7d2fe;
+  color: #000;
+}
