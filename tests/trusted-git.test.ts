@@ -181,10 +181,20 @@ describe('trusted reader refusals', () => {
   })
 
   it('leaves no trusted temp dir behind when opening fails', () => {
-    const before = readdirSync(tmpdir()).filter((f) => f.startsWith('mc-trusted-') && !f.startsWith('mc-trusted-test-')).length
-    expect(() => openTrusted(ws, { budget: { ...BUDGET, objectsFiles: 2 } })).toThrow()
-    const after = readdirSync(tmpdir()).filter((f) => f.startsWith('mc-trusted-') && !f.startsWith('mc-trusted-test-')).length
-    expect(after).toBe(before)
+    // Private tmpdir: parallel test files cannot add or remove entries here.
+    const priv = mkdtempSync(join(tmpdir(), 'mc-iso-'))
+    const keys = ['TMPDIR', 'TEMP', 'TMP']
+    const saved = keys.map((k) => process.env[k])
+    try {
+      for (const k of keys) process.env[k] = priv
+      expect(fwd(tmpdir())).toBe(fwd(priv)) // the call below really allocates inside priv
+      // The budget error is only raised after the temp dir is created, so the empty-dir assertion below is not vacuous.
+      expect(() => openTrusted(ws, { budget: { ...BUDGET, objectsFiles: 2 } })).toThrow(/output over budget/)
+      expect(readdirSync(priv).filter((f) => f.startsWith('mc-trusted-'))).toEqual([])
+    } finally {
+      keys.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i] })
+      rmSync(priv, { recursive: true, force: true })
+    }
   })
 })
 
