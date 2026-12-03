@@ -24,7 +24,7 @@ async function callModel(
   model: string,
   options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
 ): Promise<AdapterResult> {
-  if (ANTHROPIC_TIERS.has(model)) return callAnthropic(prompt, model, { system: options?.system, signal: options?.signal })
+  if (ANTHROPIC_TIERS.has(model)) return callAnthropic(prompt, model, { system: options?.system, max_tokens: options?.max_tokens, signal: options?.signal })
   if (model.startsWith('gpt') || model.startsWith('codex')) return callOpenAI(prompt, model, options)
   if (model.startsWith('gemini')) return callGemini(prompt, model, options)
   throw new Error(`Unknown model: ${model}`)
@@ -71,7 +71,7 @@ export interface RouteTaskInput {
   brain_dump_id?: string
   allow_escalate?: boolean
   no_fallback?: boolean       // throw if the requested model fails instead of dropping a tier
-  max_tokens?: number         // OpenAI only
+  max_tokens?: number         // applies to all providers (Claude default 4096)
   signal?: AbortSignal        // aborts the provider request (callers that must be able to cancel, e.g. cloud-build QC)
   supabase: SupabaseClient
 }
@@ -88,8 +88,8 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
   // Tier 3: race Opus vs GPT-4o in parallel
   if (complexity_tier === 3 && !modelOverride) {
     const [opusResult, gptResult] = await Promise.allSettled([
-      callModel(prompt, 'claude-opus-4-7', { system, signal }),
-      callModel(prompt, 'gpt-4o', { system, signal }),
+      callModel(prompt, 'claude-opus-4-7', { system, max_tokens, signal }),
+      callModel(prompt, 'gpt-4o', { system, max_tokens, signal }),
     ])
 
     let winner: AdapterResult
@@ -134,20 +134,20 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
     if (fallbackModel === primaryModel) throw primaryErr // already at tier 1
 
     try {
-      const result = await callModel(prompt, fallbackModel, { system, signal })
+      const result = await callModel(prompt, fallbackModel, { system, max_tokens, signal })
       const cost_usd = calcCost(fallbackModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` })
-      return { text: result.text, model: fallbackModel, cost_usd }
+      return { text: result.text, model: fallbackModel, cost_usd, finish_reason: result.finish_reason }
     } catch (fallbackErr) {
       if (!allow_escalate) throw fallbackErr
 
       // Escalate: one tier up from primary
       const escalateTier = Math.min(3, complexity_tier + 1) as ComplexityTier
       const escalateModel = TIER_MODEL[escalateTier]
-      const result = await callModel(prompt, escalateModel, { system, signal })
+      const result = await callModel(prompt, escalateModel, { system, max_tokens, signal })
       const cost_usd = calcCost(escalateModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: escalateModel, ...result, cost_usd, purpose: `${purpose}:escalation` })
-      return { text: result.text, model: escalateModel, cost_usd }
+      return { text: result.text, model: escalateModel, cost_usd, finish_reason: result.finish_reason }
     }
   }
 }

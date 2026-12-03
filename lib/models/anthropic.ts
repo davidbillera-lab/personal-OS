@@ -9,14 +9,19 @@ function client() {
   return _client
 }
 
+// Maps Anthropic stop_reason to the OpenAI words lib/codex-qc.ts checks: only a length cut-off is 'length'.
+export function mapStopReason(stop: string | null | undefined): 'length' | 'stop' {
+  return stop === 'max_tokens' ? 'length' : 'stop'
+}
+
 export async function callAnthropic(
   prompt: string,
   model: string,
-  options?: { system?: string; signal?: AbortSignal }
+  options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
 ): Promise<AdapterResponse> {
   const response = await client().messages.create({
     model,
-    max_tokens: 1024,
+    max_tokens: options?.max_tokens ?? 4096,
     system: options?.system,
     messages: [{ role: 'user', content: prompt }],
   }, options?.signal ? { signal: options.signal } : undefined)
@@ -30,5 +35,6 @@ export async function callAnthropic(
     text,
     tokens_in: response.usage.input_tokens,
     tokens_out: response.usage.output_tokens,
+    finish_reason: mapStopReason(response.stop_reason),
   }
 }

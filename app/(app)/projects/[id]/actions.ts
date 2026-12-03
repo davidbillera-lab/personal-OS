@@ -99,13 +99,17 @@ The spec must include:
 
 Be specific. No fluff. The engineer reading this has zero context about the project.`
   const prompt = `CLAUDE.md:\n${claudeMd || '(not available)'}\n\ndecisions.md:\n${decisionsMd || '(not available)'}\n\nBrain dump:\n"${dump.raw_text}"\n\nAdvisory Board verdict: ${dump.ab_verdict ?? 'none'} — ${dump.ab_reasoning ?? ''}\n\nGenerate the implementation spec.`
-  let result: { text: string; model: string; cost_usd: number }
+  let result: { text: string; model: string; cost_usd: number; finish_reason?: string }
   try {
-    result = await routeTask({ prompt, system, complexity_tier: 2, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
+    result = await routeTask({ prompt, system, complexity_tier: 2, max_tokens: 4096, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
   } catch (err) {
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
-  const specContent = result.text
+  const specContent = result.finish_reason === 'length'
+    ? `> WARNING: this spec was cut off by the model's length limit. Regenerate or edit before sending.
+
+${result.text}`
+    : result.text
   const today = new Date().toISOString().slice(0, 10)
   const slug = dump.raw_text.toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').slice(0, 60)
   const specPath = `docs/superpowers/plans/${today}-${slug}.md`
