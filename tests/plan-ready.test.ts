@@ -24,8 +24,9 @@ describe('buildPlanReadyMessage', () => {
     expect(msg).toContain('…')
   })
 
-  it('includes the wake instruction', () => {
+  it('points at Mission Control, not the rig', () => {
     const msg = buildPlanReadyMessage('Anything', ID)
-    expect(msg).toContain('npm run rig:wake')
+    expect(msg).toContain('Open the request in Mission Control to review and approve it.')
+    expect(msg).not.toContain('rig:wake')
   })
 })
