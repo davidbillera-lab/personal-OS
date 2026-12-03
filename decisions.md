@@ -1016,3 +1016,43 @@ Containment confirmed end to end: new key generated client-side via CSPRNG and n
 **Trade-off (what this gives up):** An allowed extension can hold any bytes, so a file named `logo.png` that is really something else would pass the proof. What limits it: the protected-path rules, the owner reading the "not reviewed" list before merging, and the fact that nothing in the build loads a file because of its name. If that ever stops being true (a build step that opens uploaded images), shrink the list or review binaries by hand.
 
 **Made by:** the build lead (piece 3a brief), recorded for David's review
+
+### 2026-12-02 — Step 3c settled: three rules for cloud builds
+
+**Decision:** Three rules stand after the 3c live runs (report: `specs/2026-12-02-step3-cloud-report.md`):
+1. `allowed_hosts` stays `[]` with `allow_package_managers` true. The registry was reachable and `npm ci` plus the full suite ran.
+2. The agent's protected-file rule is not loosened. In request 52e699de the agent refused `vercel.json` even though the plan allowed it. So the server-side protected-path check (layer 2) is proven in tests only (`tests/cloud-finish-flow.test.ts`), never live.
+3. Regenerate or verify `package-lock.json` on Linux (node:22, npm 10.9) whenever dependencies change.
+
+**Reasoning:**
+- The first smoke run failed on a lockfile written on Windows with a newer npm.
+- Loosening the agent rule just to watch layer 2 fire would weaken the layer that held.
+- No network was needed beyond package managers.
+
+**Trade-off:** Layer 2 has never fired on a live build. It is a backstop, and layer 1 held.
+
+**Made by:** David / Claude
+
+### 2026-12-02 — Plans without the HQ window: a "Draft plan" button, not the dispatcher
+
+**Decision:** Friction item 3 (plans depend on the HQ window) is fixed with an owner-clicked **Draft plan** action in Mission Control, not by turning the dispatcher back on. It runs server-side:
+- it reads the project repo through the existing GitHub helpers, with credential paths dropped;
+- a cheap model picks up to 10 files;
+- a tier-2 model writes the plan into the existing `mc_requests.plan` fields with the same compare-and-set as `mc_submit_plan`, as actor `mc-planner`.
+
+The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) can be redrafted, or replaced through `mc_submit_plan`; human and Hermes plans stay write-once. The same PR raises the Claude output cap from a hard-coded 1,024 tokens to 4,096 by default and reports truncation (`finish_reason: 'length'`). Spec: `specs/2026-12-02-mc-draft-plan.md`. AB: vault `1f0f312d-c04c-444e-9c51-4ab21668ef0b`.
+
+**Reasoning:**
+- The dispatcher never writes plans; it only nudges Hermes, and Hermes ignored nudges before (rows 02af8552 and 26d1849b, 2026-08).
+- `ecosystem.config.cjs` has `DISPATCHER_CLAIM_PLANNED: '1'`, and `isClaimablePlanned` matches the same rows the card shows as "Plan ready". So, going by the code, turning it on would build plans before the owner approves them.
+- It reverses two locked decisions: dispatcher off (2026-10-17) and rig path shelved (2026-11-24, because the rig is founder-dependent).
+- Three of four 3c specs were cut off at 1,024 tokens (`lib/models/anthropic.ts:19`), and the HQ plans added repo-checked facts the specs lacked. Plan quality depends on reading the repo and on complete specs, which this delivers without the rig.
+
+**Trade-off:**
+- The planner can't run code or tests and sees at most 10 files, so it is weaker than an HQ plan on cross-cutting work.
+- Picked file contents go to the model.
+- Estimated $0.10-0.25 per plan, logged to `model_costs`.
+
+**Stop-loss:** one PR, at most two build sessions. If two of the first three real plans need an HQ rewrite, stop and reassess.
+
+**Made by:** David (on Claude's recommendation; AB unanimous)
