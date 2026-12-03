@@ -4,6 +4,7 @@ import { fetchGitHubDiff } from '@/lib/github'
 import { runCodexQCCore, rerunCodexQCCore } from '@/lib/codex-qc'
 import { captureToVault } from '@/lib/vault'
 import { buildPlanReadyMessage } from '@/lib/alerts/plan-ready'
+import { MC_SUBMIT_PLAN_MAX_LENGTH, validatePlanArg, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import {
   buildWorkflowRequestText,
   JARVIS_WORKFLOW_TYPE,
@@ -667,30 +668,8 @@ async function transitionRequest(
   return data
 }
 
-// Hard size cap for a submitted planning artifact (mc_submit_plan). Kept as a
-// named export so the limit is documented in one place and testable.
-export const MC_SUBMIT_PLAN_MAX_LENGTH = 32768
-
-// Pure input check for mc_submit_plan's `plan` argument — no DB access, so it's
-// unit-testable on its own. Throws a clean Error; returns the validated plan.
-export function validatePlanArg(plan: string | undefined): string {
-  if (!plan || !plan.trim()) throw new Error('plan is required')
-  if (plan.length > MC_SUBMIT_PLAN_MAX_LENGTH) {
-    throw new Error(`plan exceeds max length of ${MC_SUBMIT_PLAN_MAX_LENGTH} characters`)
-  }
-  return plan
-}
-
-// Pure precondition + write-once check for mc_submit_plan, run against the
-// fetched mc_requests row. No DB access, so it's unit-testable on its own.
-export function validatePlanPrecondition(current: { status: string; assigned_to: string | null; plan?: string | null }): void {
-  if (current.status !== 'submitted' || current.assigned_to !== 'hermes') {
-    throw new Error('Plan intake requires a submitted request assigned to hermes')
-  }
-  if (current.plan) {
-    throw new Error('plan already submitted')
-  }
-}
+// Plan checks and the compare-and-set write live in lib/plan-write.ts (shared with the MC planner).
+export { MC_SUBMIT_PLAN_MAX_LENGTH, validatePlanArg, validatePlanPrecondition }
 
 export async function callTool(name: string, args: ToolArgs, actor = 'system'): Promise<string> {
   const supabase = createAdminSupabaseClient()
@@ -1540,31 +1519,14 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
 
     const { data: current, error: currentError } = await supabase
       .from('mc_requests')
-      .select('status, assigned_to, plan, title, updated_at')
+      .select('status, assigned_to, plan, plan_by, title, updated_at')
       .eq('id', request_id)
       .single()
     if (currentError || !current) throw new Error(`Request not found: ${request_id}`)
 
     validatePlanPrecondition(current)
 
-    const now = new Date().toISOString()
-    const { data, error } = await supabase
-      .from('mc_requests')
-      .update({
-        plan,
-        phase: 'planned',
-        plan_submitted_at: now,
-        plan_by: actor,
-        updated_at: now,
-      })
-      .eq('id', request_id)
-      .eq('status', 'submitted')
-      .eq('assigned_to', 'hermes')
-      .is('plan', null)
-      .eq('updated_at', current.updated_at)
-      .select('id, phase, plan_submitted_at')
-      .maybeSingle()
-    if (error) throw new Error(error.message)
+    const data = await writePlan(supabase, { id: request_id, plan, actor, expectedUpdatedAt: current.updated_at })
     if (!data) throw new Error('Request changed while plan was being submitted; re-fetch and retry')
 
     // Best-effort instant ping so the operator doesn't have to remember to check

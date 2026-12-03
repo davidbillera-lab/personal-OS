@@ -24,6 +24,7 @@ const calls: Record<string, () => Promise<unknown>> = {
   sendTaskToAgent: () => actions.sendTaskToAgent(ID, ID, 'codex'),
   approvePlan: () => actions.approvePlan({ id: ID, projectId: ID, expectedStatus: 'submitted', expectedUpdatedAt: 'x', builder: 'codex' }),
   retryCloudFinish: () => actions.retryCloudFinish({ id: ID, projectId: ID }),
+  draftPlan: () => actions.draftPlan({ id: ID, projectId: ID, expectedUpdatedAt: 'x' }),
   runCodexQC: () => actions.runCodexQC(ID, ID, 'diff'),
   rerunCodexQCOnSpec: () => actions.rerunCodexQCOnSpec(ID, ID, 'diff'),
   fetchRepoContents: () => actions.fetchRepoContents('https://github.com/o/r'),

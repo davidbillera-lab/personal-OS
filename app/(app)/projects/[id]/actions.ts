@@ -17,6 +17,9 @@ import { buildTaskRequest, isTaskRoute, routeWorker } from '@/lib/task-request'
 import { runCodexQCCore, rerunCodexQCCore, type QcResult } from '@/lib/codex-qc'
 import { fetchGitHubPrDiff, parsePrUrl } from '@/lib/github'
 import { approvedRepoNow, defaultFinishDeps, finishCloudBuild, makeDeadline, setFinishMarker, startCloudBuild, cloudBuildReadyNow } from '@/lib/cloud-build'
+import { repoSlug } from '../../../../scripts/lib/clone-target.mjs'
+import { draftPlanForRequest, defaultPlanDraftDeps } from '@/lib/plan-draft'
+import { MC_PLANNER_ACTOR, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import { revalidatePath } from 'next/cache'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
@@ -99,13 +102,17 @@ The spec must include:
 
 Be specific. No fluff. The engineer reading this has zero context about the project.`
   const prompt = `CLAUDE.md:\n${claudeMd || '(not available)'}\n\ndecisions.md:\n${decisionsMd || '(not available)'}\n\nBrain dump:\n"${dump.raw_text}"\n\nAdvisory Board verdict: ${dump.ab_verdict ?? 'none'} — ${dump.ab_reasoning ?? ''}\n\nGenerate the implementation spec.`
-  let result: { text: string; model: string; cost_usd: number }
+  let result: { text: string; model: string; cost_usd: number; finish_reason?: string }
   try {
-    result = await routeTask({ prompt, system, complexity_tier: 2, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
+    result = await routeTask({ prompt, system, complexity_tier: 2, max_tokens: 4096, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
   } catch (err) {
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
-  const specContent = result.text
+  const specContent = result.finish_reason === 'length'
+    ? `> WARNING: this spec was cut off by the model's length limit. Regenerate or edit before sending.
+
+${result.text}`
+    : result.text
   const today = new Date().toISOString().slice(0, 10)
   const slug = dump.raw_text.toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').slice(0, 60)
   const specPath = `docs/superpowers/plans/${today}-${slug}.md`
@@ -314,6 +321,71 @@ export async function approvePlan(input: {
     if (input.projectId) revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
     return startError ? { ok: false, error: startError } : pending ? { ok: true, pending } : { ok: true }
+  } catch (err) {
+    console.error(`[owner] ${tool} failed:`, err)
+    return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }
+  }
+}
+
+export type DraftPlanResult = { ok: true } | { ok: false; error: string }
+
+// Owner clicks "Draft plan": the server reads the repo and writes a plan (actor mc-planner) with the same
+// compare-and-set as mc_submit_plan. A machine plan can be redrafted; Hermes and human plans stay write-once.
+// No Telegram ping: the owner is already on the page. Never throws.
+export async function draftPlan(input: { id: string; projectId: string; expectedUpdatedAt: string }): Promise<DraftPlanResult> {
+  const tool = 'owner_draft_plan'
+  let id: string
+  try {
+    id = validateRequestId(input?.id)
+  } catch (err) {
+    return { ok: false, error: (err as Error).message }
+  }
+  try {
+    const supabase = createAdminSupabaseClient()
+    const refuse = async (error: string): Promise<DraftPlanResult> => {
+      await recordOwnerAudit(supabase, { tool, ok: false, error, request_id: id })
+      return { ok: false, error }
+    }
+    if (!(await isOwner())) return refuse(NOT_AUTHORIZED.error)
+    if (typeof input.expectedUpdatedAt !== 'string') return refuse('Missing expected version')
+
+    const { data: row, error } = await supabase.from('mc_requests')
+      .select('id,title,status,assigned_to,plan,plan_by,updated_at,request_text,project_id')
+      .eq('id', id).maybeSingle()
+    if (error) return refuse(`Lookup failed: ${error.message}`)
+    if (!row) return refuse('Request not found')
+    if (row.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
+    try {
+      validatePlanPrecondition(row)
+    } catch (err) {
+      return refuse((err as Error).message)
+    }
+
+    const { data: project, error: projectError } = await supabase.from('projects').select('repo_url').eq('id', row.project_id).maybeSingle()
+    if (projectError) return refuse(`Lookup failed: ${projectError.message}`)
+    const repo = project?.repo_url ? repoSlug(project.repo_url as string) : null
+    if (!repo) return refuse('This project has no GitHub repo')
+
+    let drafted
+    try {
+      drafted = await draftPlanForRequest(
+        { repo, title: row.title, requestText: row.request_text, projectId: row.project_id ?? undefined, signal: AbortSignal.timeout(240_000) },
+        defaultPlanDraftDeps(supabase),
+      )
+    } catch (err) {
+      return refuse(`Drafting failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!drafted.ok) return refuse(drafted.error)
+
+    const written = await writePlan(supabase, { id, plan: drafted.plan, actor: MC_PLANNER_ACTOR, expectedUpdatedAt: row.updated_at })
+    if (!written) return refuse(CONFLICT_MESSAGE)
+    await recordOwnerAudit(supabase, {
+      tool, ok: true, request_id: id,
+      detail: { files_read: drafted.files_read, model: drafted.model, cost_usd: drafted.cost_usd },
+    })
+    if (input.projectId) revalidatePath(`/projects/${input.projectId}`)
+    revalidatePath('/queue')
+    return { ok: true }
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }

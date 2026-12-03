@@ -14,9 +14,9 @@ export function buildPlanReadyMessage(title: string | null, id: string): string 
     ? `${trimmed.length > MAX_TITLE_LENGTH ? `${trimmed.slice(0, MAX_TITLE_LENGTH - 1)}…` : trimmed} (${shortId})`
     : `Request ${shortId}`
   return [
-    '🕒 Plan ready — wake the rig',
+    '📋 Plan ready',
     label,
     '',
-    'Hermes finished planning this one. Run `npm run rig:wake` or log into the rig.',
+    'Open the request in Mission Control to review and approve it.',
   ].join('\n')
 }

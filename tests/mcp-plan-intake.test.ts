@@ -87,3 +87,19 @@ describe('validatePlanPrecondition (pure)', () => {
     ).toThrow('plan already submitted')
   })
 })
+
+describe('validatePlanPrecondition redraft rule', () => {
+  it('accepts an existing plan written by mc-planner', () => {
+    expect(() =>
+      validatePlanPrecondition({ status: 'submitted', assigned_to: 'hermes', plan: 'machine plan', plan_by: 'mc-planner' }),
+    ).not.toThrow()
+  })
+
+  it('still rejects a Hermes or human plan', () => {
+    for (const plan_by of ['hermes', 'claude', 'owner', null]) {
+      expect(() =>
+        validatePlanPrecondition({ status: 'submitted', assigned_to: 'hermes', plan: 'p', plan_by }),
+      ).toThrow('plan already submitted')
+    }
+  })
+})

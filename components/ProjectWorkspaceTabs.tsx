@@ -16,6 +16,7 @@ import {
   archiveProject,
   sendTaskToAgent,
   approvePlan,
+  draftPlan,
   retryCloudFinish,
   type RepoEntry,
 } from '@/app/(app)/projects/[id]/actions'
@@ -780,6 +781,30 @@ const REQUEST_STATUS_COLOR: Record<string, string> = {
   cancelled:         'bg-gray-800 text-gray-400',
 }
 
+function DraftPlanButton({ request, projectId, label }: { request: LinkedRequest; projectId: string; label: string }) {
+  const [isPending, startTransition] = useTransition()
+  const [error, setError] = useState<string | null>(null)
+  function handleDraft() {
+    setError(null)
+    startTransition(async () => {
+      const res = await draftPlan({ id: request.id, projectId, expectedUpdatedAt: request.updated_at })
+      if (!res.ok) setError(res.error)
+    })
+  }
+  return (
+    <>
+      <button
+        onClick={handleDraft}
+        disabled={isPending}
+        className="rounded bg-white/10 px-3 py-1 text-[11px] text-gray-200 hover:bg-white/20 disabled:opacity-40"
+      >
+        {isPending ? 'Reading the repo and drafting... up to 4 min' : label}
+      </button>
+      {error && <p role="alert" className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">{error}</p>}
+    </>
+  )
+}
+
 function PlanApproval({ request, projectId }: { request: LinkedRequest; projectId: string }) {
   const cloudReady = useContext(CloudReadyContext)
   const [builder, setBuilder] = useState('codex')
@@ -831,6 +856,7 @@ function PlanApproval({ request, projectId }: { request: LinkedRequest; projectI
         >
           {isPending ? 'Approving…' : 'Approve plan'}
         </button>
+        {request.plan_by === 'mc-planner' && <DraftPlanButton request={request} projectId={projectId} label="Redraft" />}
         <span className="text-[10px] text-gray-500">To reject it, close it in the queue.</span>
       </div>
       {error && <p role="alert" className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">{error}</p>}
@@ -909,6 +935,11 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
         </a>
       )}
       <CloudBuildInfo request={request} />
+      {request.status === 'submitted' && request.assigned_to === 'hermes' && !request.plan && (
+        <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1.5">
+          <DraftPlanButton request={request} projectId={projectId} label="Draft plan" />
+        </div>
+      )}
       {planReady && <PlanApproval request={request} projectId={projectId} />}
       {request.status === 'in_progress' && !!request.cloud_start_claimed_at && <RetryFinish request={request} projectId={projectId} />}
     </div>
