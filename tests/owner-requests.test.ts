@@ -381,7 +381,7 @@ function memRequests(initial: MemRow) {
     let cols = selCols
     const run = async (single: boolean) => {
       if (mode === 'update' && hook) { const h = hook; hook = null; await h() }
-      const hit = [...rows.values()].find(r => preds.every(([c, v]) => (r[c] ?? null) === v))
+      const hit = [...rows.values()].find(r => preds.every(([c, v]) => c === '__plan_or_machine__' ? (r.plan == null || r.plan_by === 'mc-planner') : (r[c] ?? null) === v))
       if (!hit) return { data: null, error: single ? { message: 'no rows' } : null }
       if (mode === 'update') { Object.assign(hit, payload); hit.updated_at = stamp() }
       return { data: pick(hit, cols), error: null }
@@ -389,6 +389,8 @@ function memRequests(initial: MemRow) {
     const b: Record<string, unknown> = {
       eq: (c: string, v: unknown) => { preds.push([c, v]); return b },
       is: (c: string, v: unknown) => { preds.push([c, v]); return b },
+      // writePlan's "plan is null or plan_by = mc-planner" filter; the only .or() the code under test uses.
+      or: () => { preds.push(['__plan_or_machine__', true]); return b },
       select: (c: string) => { cols = c; return b },
       single: () => run(true),
       maybeSingle: () => run(false),
