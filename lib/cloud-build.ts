@@ -685,6 +685,7 @@ export type GithubOps = {
 export type QcRunner = (a: {
   taskId: string; projectId: string; diff: string; commitUrl: string; reviewedSha: string; timeoutMs: number
   db: SupabaseClient; cleanupDb: SupabaseClient
+  checkedBinaries?: number // how many images/fonts the pipeline checked itself; only the count reaches the reviewer's system prompt
 }) => Promise<{ error: string; transient?: boolean } | { verdict: 'SHIP' | 'FIX-FIRST' | 'RECONSIDER' | null; notes: string; runId?: string }>
 
 // The task's completion half (lib/codex-qc.ts completePassedTask, review -> done once, for exactly the review run
@@ -726,7 +727,7 @@ const realQc: QcRunner = async a => {
   const timer = setTimeout(() => ac.abort(), a.timeoutMs)
   try {
     const { runCodexQCCore } = await import('@/lib/codex-qc')
-    const r = await runCodexQCCore(a.taskId, a.projectId, a.diff, a.commitUrl, a.reviewedSha, ac.signal, { db: a.db, cleanupDb: a.cleanupDb })
+    const r = await runCodexQCCore(a.taskId, a.projectId, a.diff, a.commitUrl, a.reviewedSha, ac.signal, { db: a.db, cleanupDb: a.cleanupDb, checkedBinaries: a.checkedBinaries })
     // A returned verdict was saved by the core (it checks the signal before saving), so it stands even if the timer fired after.
     if (r.error === undefined) return { verdict: r.verdict, notes: r.notes, runId: r.runId }
     if (ac.signal.aborted) return { error: 'The review timed out.' }
@@ -1303,7 +1304,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
       commitUrl: `https://github.com/${repo}/commit/${headSha}`, timeoutMs: budget(deps, deadline, CAP_QC_MS),
-      db: sb, cleanupDb: plainDb,
+      db: sb, cleanupDb: plainDb, checkedBinaries: looked.checked,
     })
     if ('error' in qc) {
       if (/already running/i.test(qc.error)) return { stop: 'defer', why: 'qc_lease' }

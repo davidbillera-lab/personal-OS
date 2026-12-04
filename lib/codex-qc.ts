@@ -41,6 +41,14 @@ Output STRICT markdown in this shape:
 
 If a section has no items, write "_None._". Reference real file paths/lines from the provided material. Do not invent issues to fill space.`
 
+// Cloud mode only. The pipeline checked N image/font files itself; the reviewer cannot see binaries. Only the COUNT reaches
+// this trusted prompt (never a path or any agent-controlled text): the appendix in the diff is agent-controlled and carries no weight.
+export function reviewerPromptFor(checkedBinaries?: number): string {
+  const n = Number.isSafeInteger(checkedBinaries) && checkedBinaries! > 0 ? checkedBinaries! : 0
+  if (!n) return REVIEWER_PROMPT
+  return `${REVIEWER_PROMPT}\n\n${n} image or font file${n === 1 ? '' : 's'} in this change ${n === 1 ? 'was' : 'were'} checked by the pipeline (their contents match their file type; image dimensions were read). You cannot see binary files and they are out of your scope. Judge the text diff only. Do not return FIX-FIRST or RECONSIDER because of these files; flag only how the text uses them (wrong path, wrong size in markup, missing alt text).`
+}
+
 export { parseVerdict, qcStatusFor, type QcVerdict } from '@/lib/qc-verdict'
 
 function isModelUnavailable(err: unknown): boolean {
@@ -71,7 +79,7 @@ function isTransientProviderError(err: unknown): boolean {
 // Cloud mode (the cloud finisher only). `db`: a deadline-bounded client used for every QC database call (task lookup,
 // lease claim, verdict write, the router's cost insert). `cleanupDb`: the plain client, used only to release the QC lease,
 // under its own short timeout, so the release still happens when the bounded client has no time left.
-export type CloudQcMode = { db?: SupabaseClient; cleanupDb?: SupabaseClient }
+export type CloudQcMode = { db?: SupabaseClient; cleanupDb?: SupabaseClient; checkedBinaries?: number }
 type QcOpts = { rerun: boolean; reviewedSha?: string; signal?: AbortSignal; cloud?: CloudQcMode }
 const QC_RELEASE_MS = 8_000
 
@@ -118,7 +126,7 @@ async function reviewAndRecord(
   const cloud = !!o.cloud
   const prompt = `Original spec:\n${task.generated_spec ?? '(no spec recorded)'}\n\nChange under review: ${commitUrl ?? 'not provided'}\n\nGit diff:\n${diff}`
   const call = (model: string) => routeTask({
-    prompt, system: REVIEWER_PROMPT, complexity_tier: 4, model, no_fallback: true, max_tokens: MAX_REPORT_TOKENS,
+    prompt, system: reviewerPromptFor(o.cloud?.checkedBinaries), complexity_tier: 4, model, no_fallback: true, max_tokens: MAX_REPORT_TOKENS,
     purpose: rerun ? 'codex_qc_rerun' : 'codex_qc', project_id: projectId, task_id: taskId, supabase, signal,
   })
   let result: Awaited<ReturnType<typeof routeTask>>

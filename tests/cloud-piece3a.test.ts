@@ -109,6 +109,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(r.qc.calls[0].diff).toContain(line)
     expect(r.qc.calls[0].diff).toContain('NOT reviewed')
     expect(r.qc.calls[0].diff).toContain('checked by the pipeline')
+    expect(r.qc.calls[0].checkedBinaries).toBe(1) // a count only, for the reviewer's trusted prompt
     expect(r.qc.calls[0].diff.startsWith(r.g.diff as string)).toBe(true) // the real diff is untouched; the list is appended
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (1)')
