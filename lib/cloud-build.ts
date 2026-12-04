@@ -68,6 +68,8 @@ export type CloudPromptRow = {
   request_text: string | null
   plan: string | null
   repo_url?: string | null
+  // Set on a fix round (spec 2026-12-03): the session starts at the parent's reviewed commit and gets the review findings.
+  fixRound?: { parentId: string; parentHeadSha: string; findings: string }
 }
 
 // Untrusted text can't close its own wrapper.
@@ -87,6 +89,12 @@ export function buildCloudPrompt(row: CloudPromptRow): string {
     wrap('untrusted-request-title', row.title),
     wrap('untrusted-request-text', row.request_text),
     wrap('untrusted-approved-plan', row.plan),
+    ...(row.fixRound ? [
+      wrap('untrusted-review-findings', capText(row.fixRound.findings, 20_000)),
+      '',
+      `This is a fix round. The workspace is checked out at ${row.fixRound.parentHeadSha}, the commit the reviewer read (first attempt, request ${row.fixRound.parentId}). Build on it: run \`git checkout -b ${branch}\` here. Do not start over from main.`,
+      'Fix what the review findings ask for, where the approved plan supports it. If a finding is wrong or out of scope, leave the code and say why in NOTES.',
+    ] : []),
     '',
     'Rules:',
     '- Do not modify package.json, lockfiles, CLAUDE.md, AGENTS.md, vercel.json, or anything under .claude/ or .github/. Install deps with `npm ci`, never `npm install`. If the task needs a dependency or config change, stop and say so instead of making it.',
@@ -218,7 +226,7 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
 
   try {
     const { data: row, error: rowErr } = await supabase.from('mc_requests')
-      .select('id,title,request_text,plan,project_id,status,cloud_start_claimed_at,cloud_session_id,cloud_repo,cloud_outcome')
+      .select('id,title,request_text,plan,project_id,status,cloud_start_claimed_at,cloud_session_id,cloud_repo,cloud_outcome,fix_of_request_id')
       .eq('id', requestId).maybeSingle()
     if (rowErr || !row) return unclear(`Lookup failed: ${rowErr?.message ?? 'request not found'}`)
     if (row.cloud_session_id) return { ok: true, sessionId: row.cloud_session_id as string }
@@ -231,6 +239,22 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
     if (!repo) return block('no approved repo (none recorded at approval, or it is not on the cloud build allowlist)', row.title as string | null)
     const claimedAt = row.cloud_start_claimed_at as string
 
+    // A fix round starts at the parent's reviewed commit, chosen by the server from the parent row, never by the agent.
+    let fixRound: CloudPromptRow['fixRound']
+    if (row.fix_of_request_id) {
+      const parentId = row.fix_of_request_id as string
+      const { data: parent, error: parentErr } = await supabase.from('mc_requests')
+        .select('cloud_head_sha,cloud_repo,cloud_qc').eq('id', parentId).maybeSingle()
+      if (parentErr) return unclear(`Lookup of the first attempt failed: ${parentErr.message}`)
+      const qc = (parent?.cloud_qc ?? null) as { head_sha?: string; notes?: string } | null
+      const title = row.title as string | null
+      if (!parent) return block('fix round: the first attempt was not found', title)
+      if (!parent.cloud_head_sha) return block('fix round: the first attempt has no reviewed commit', title)
+      if (qc?.head_sha !== parent.cloud_head_sha) return block('fix round: the review does not match the reviewed commit of the first attempt', title)
+      if (repoSlug(parent.cloud_repo as string)?.toLowerCase() !== repo.toLowerCase()) return block('fix round: the first attempt was built on a different repo', title)
+      fixRound = { parentId, parentHeadSha: parent.cloud_head_sha as string, findings: qc?.notes ?? '(no review notes were saved)' }
+    }
+
     const client = deps.client ?? (new Anthropic({ apiKey: cleanEnv(env.CLOUD_BUILD_ANTHROPIC_API_KEY) }) as unknown as CloudClient)
     const branch = cloudBranchFor(requestId)
     const body: SessionCreateParams = {
@@ -240,13 +264,14 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
         type: 'github_repository',
         url: `https://github.com/${repo}`,
         authorization_token: cleanEnv(env.CLOUD_BUILD_GITHUB_TOKEN)!,
+        ...(fixRound ? { checkout: { type: 'commit' as const, sha: fixRound.parentHeadSha } } : {}),
       }],
       budget: { type: 'limit', max_list_cost: { amount: CLOUD_BUDGET_CENTS, currency: 'USD' } },
       metadata: { mc_request_id: requestId },
       // A non-empty initial_events creates the session already running.
       initial_events: [{
         type: 'user.message',
-        content: [{ type: 'text', text: buildCloudPrompt({ ...(row as Omit<CloudPromptRow, 'repo_url'>), repo_url: repo }) }],
+        content: [{ type: 'text', text: buildCloudPrompt({ ...(row as Omit<CloudPromptRow, 'repo_url' | 'fixRound'>), repo_url: repo, fixRound }) }],
       }],
     }
 
@@ -531,6 +556,7 @@ export type CloudRow = {
   cloud_pr_url: string | null
   cloud_notified_at: string | null
   cloud_outcome: StoredOutcome | null
+  fix_of_request_id?: string | null // set on a fix round (migration 037)
 }
 // binaries: the image and font files this change adds or edits, which the reviewer was told it did not review (saved so a
 // later run's PR body can list them without re-reading the diff).
@@ -539,7 +565,7 @@ export type ReviewInputCheckpoint = { repo: string; base_sha: string; head_sha: 
 
 const ROW_COLS = 'id,title,project_id,task_id,status,cloud_start_claimed_at,cloud_repo,cloud_session_id,cloud_branch,cloud_head_sha,cloud_base_sha,'
   + 'cloud_finish_requested_at,cloud_finish_lease_id,cloud_finish_lease_at,cloud_paths_checked_at,cloud_paths,cloud_qc,cloud_review_input,cloud_pr_url,'
-  + 'cloud_notified_at,cloud_outcome'
+  + 'cloud_notified_at,cloud_outcome,fix_of_request_id'
 
 // Spec § finishCloudBuild step 1 "Claim": one conditional update. Returns the row as claimed (so the marker value
 // seen at claim is `cloud_finish_requested_at`), or null when someone else holds it or it is already finished.
@@ -1058,11 +1084,12 @@ export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
   return n <= BINARY_LIST_MAX ? null : `This change adds or changes ${binaries.length} binary files and the list of them is too long to show in full in the pull request (${n.toLocaleString('en-US')} characters, limit ${BINARY_LIST_MAX.toLocaleString('en-US')}), so the merge owner could not see every one; split it into smaller requests`
 }
 
-const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[] }) => [
+const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[]; replaces?: string | null }) => [
   `Opened by a Mission Control cloud build. Request: \`${a.id}\``,
   `Reviewed commit: \`${a.headSha}\``,
   `CodexQC verdict: **${a.verdict}**${a.verdict === 'FIX-FIRST' ? ' (read the review before merging)' : ''}`,
   'Tests (agent-reported): passed',
+  ...(a.replaces ? [`Replaces the first attempt's draft PR: ${a.replaces}. Close that one; this PR contains its commits.`] : []),
   ...(a.binaries.length ? ['', `Binary files NOT reviewed (${a.binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`, fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
@@ -1267,9 +1294,15 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   }
   // 7b: open the draft only when none exists (lookup before create, so a replay never opens a second one), and save it.
   if (!prUrl) {
+    let replaces: string | null = null
+    if (row.fix_of_request_id) {
+      const { data: par, error: parErr } = await sb.from('mc_requests').select('cloud_pr_url').eq('id', row.fix_of_request_id).maybeSingle()
+      if (parErr) throw new Error(`Could not read the first attempt: ${parErr.message}`)
+      replaces = (par?.cloud_pr_url as string | null) ?? null
+    }
     const made = await gh.write({
       kind: 'open_draft_pr', title: row.title ? `${row.title} (cloud build)` : 'Cloud build',
-      body: prBody({ id: row.id, title: row.title, verdict, headSha, summary, binaries }),
+      body: prBody({ id: row.id, title: row.title, verdict, headSha, summary, binaries, replaces }),
     }, wctx, budget(deps, deadline))
     prUrl = made.url ?? null
     if (!prUrl) throw new Error('GitHub returned no pull request URL')

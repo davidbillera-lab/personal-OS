@@ -53,6 +53,19 @@ describe('finishCloudBuild: the happy path', () => {
     expect(row.cloud_notified_at).toBeTruthy()
   })
 
+  it('the PR body links the first draft PR only on a fix round', async () => {
+    const r = rig()
+    r.seedBuild()
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.g.prs[0].body).not.toContain('Replaces the first attempt')
+
+    const r2 = rig()
+    r2.seedBuild(1, { fix_of_request_id: uid(9) })
+    r2.seedBuild(9, { status: 'cancelled', cloud_pr_url: `https://github.com/${REPO}/pull/41` })
+    expect(await fin(r2)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r2.g.prs[0].body).toContain(`Replaces the first attempt's draft PR: https://github.com/${REPO}/pull/41. Close that one; this PR contains its commits.`)
+  })
+
   it('an already-finished row, or one with no marker, is a no-op that makes no calls', async () => {
     const r = rig()
     r.seedBuild(1, { status: 'awaiting_approval' })
