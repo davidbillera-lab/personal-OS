@@ -138,7 +138,7 @@ describe('approvePlan claude_cloud', () => {
     h.row.cloud_start_claimed_at = '2026-11-28T00:00:00Z'
     for (const builder of ['codex', 'claude_cloud']) {
       const res = await approvePlan({ ...input(), builder })
-      expect(res).toEqual({ ok: false, error: 'Cloud builds are one attempt per request; submit a new request to retry' })
+      expect(res).toEqual({ ok: false, error: 'Cloud builds are one attempt per request; to retry, close this request on the Queue page, then start a new request from the task' })
     }
     expect(requestUpdates()).toEqual([])
   })

@@ -150,7 +150,7 @@ describe('sendFixesBack', () => {
     const res = await sendFixesBack(input())
     expect(res).toMatchObject({ ok: false })
     const error = (res as { error: string }).error
-    expect(error).toMatch(/cloud build was refused.*start a new request from the task/)
+    expect(error).toMatch(/cloud build was refused.*close this request on the Queue page, then start a new request from the task/)
     expect(error).not.toMatch(/approve it/)
     expect(h.rows[CHILD].status).not.toBe('submitted') // no Approve button to retry with
     expect(h.rows[CHILD].cloud_start_claimed_at).toBeTruthy()

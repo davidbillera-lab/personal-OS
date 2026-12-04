@@ -68,7 +68,7 @@ export function fixRoundNote(r: Pick<CloudCardInput, 'status' | 'cloud_start_cla
   if (r.status === 'submitted' && !r.cloud_start_claimed_at) return 'Fix round created but not started. Approve it with Claude (cloud) below to start it.'
   if (!r.cloud_start_claimed_at || r.cloud_session_id) return r.cloud_session_id && r.status === 'in_progress' ? 'Fix round started.' : null
   const reason = typeof r.cloud_outcome?.reason === 'string' && r.cloud_outcome.reason.trim() ? `: ${r.cloud_outcome.reason}` : ''
-  if (r.cloud_outcome || r.status === 'blocked' || r.status === 'failed') return `Fix round created, but the cloud build did not start${reason}. Its one attempt is closed; start a new request from the task.`
+  if (r.cloud_outcome || r.status === 'blocked' || r.status === 'failed') return `Fix round created, but the cloud build did not start${reason}. Its one attempt is closed; close this request on the Queue page, then start a new request from the task.`
   if (r.status === 'in_progress') return 'Fix round created; the cloud start is pending confirmation (recovery will settle it).'
   return null
 }

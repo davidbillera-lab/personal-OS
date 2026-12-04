@@ -169,7 +169,7 @@ export type PlanBuilder = 'codex' | 'claude' | 'claude_cloud'
 export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now: Date = new Date(), cloudRepo?: string | null): OwnerPlan {
   if (builder !== 'codex' && builder !== 'claude' && builder !== 'claude_cloud') return fail('Builder must be codex, claude or claude_cloud')
   if (row.fix_of_request_id && builder !== 'claude_cloud') return fail('A fix round can only be built with Claude (cloud)')
-  if (row.cloud_start_claimed_at) return fail('Cloud builds are one attempt per request; submit a new request to retry')
+  if (row.cloud_start_claimed_at) return fail('Cloud builds are one attempt per request; to retry, close this request on the Queue page, then start a new request from the task')
   if (row.status !== 'submitted') return fail(`Can only approve a submitted plan (this request is ${row.status})`)
   if (row.assigned_to !== 'hermes') return fail('Only a Hermes plan can be approved')
   if (row.phase !== 'planned') return fail('This request has no finished plan yet')

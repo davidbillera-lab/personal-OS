@@ -414,6 +414,8 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       return refuse(duplicate ? 'This build already has a fix round.' : (rpcError?.message ?? 'Could not create the fix round'))
     }
 
+    await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
+
     const { data: child, error: childError } = await supabase.from('mc_requests')
       .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id')
       .eq('id', childId).maybeSingle()
@@ -422,14 +424,12 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     if (childError || !child) {
       return { ok: false, error: `Fix round created but could not be read back (${childError?.message ?? 'not found'}). Refresh the page to see it.` }
     }
-    await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
-
     const row = child as unknown as ApprovableRow
     const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool)
     if (!result.ok) {
       // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
       return { ok: false, error: wrote
-        ? `Fix round created, but the cloud build was refused: ${result.error}. Its one attempt is closed, so start a new request from the task.`
+        ? `Fix round created, but the cloud build was refused: ${result.error}. Its one attempt is closed, so close this request on the Queue page, then start a new request from the task.`
         : `Fix round created but did not start: ${result.error}. It is on the card; approve it with Claude (cloud) to retry.` }
     }
     return result.pending ? { ok: true, requestId: childId, pending: result.pending } : { ok: true, requestId: childId }

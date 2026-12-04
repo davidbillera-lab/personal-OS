@@ -76,6 +76,6 @@ describe('fixRoundNote (outcome of Send fixes back, from the child alone)', () =
   it('start failed: shows the reason and that a new request is needed', () => {
     const n = fixRoundNote({ ...fix, ...base, status: 'blocked', cloud_outcome: { reason: 'no approved repo' } })
     expect(n).toMatch(/did not start: no approved repo/)
-    expect(n).toMatch(/new request/)
+    expect(n).toMatch(/close this request on the Queue page, then start a new request from the task/)
   })
 })
