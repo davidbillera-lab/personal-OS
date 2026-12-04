@@ -1,6 +1,6 @@
 // "Send fixes back" piece 1: migration 037's mc_start_fix_round, run in a real (throwaway) Postgres in Docker.
 // Same pattern as cloud-ledger-sweep-pg.test.ts: with no Docker the tests are SKIPPED (with the reason), never passed.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest'
@@ -104,12 +104,29 @@ describe('migration 037 against a real Postgres', { timeout: 90_000 }, () => {
     ['no repo', `UPDATE mc_requests SET cloud_repo = NULL WHERE id = '${P}'`, /missing its reviewed commit/, undefined],
     ['no task', `UPDATE mc_requests SET task_id = NULL WHERE id = '${P}'`, /missing its reviewed commit/, undefined],
     ['unknown id', '', /Request not found/, undefined],
-  ])('refusal (%s) leaves every row unchanged', (label, mutate, msg, at) => {
-    if (!ready) return // the earlier tests already report the skip with its reason
+  ])('refusal (%s) leaves every row unchanged', (label, mutate, msg, at, ...rest) => {
+    needPg(rest[0] as unknown as TestContext) // vitest passes the test context after the row's values
     seed(mutate)
     const before = snapshot()
     const id = label === 'unknown id' ? '00000000-0000-4000-8000-0000000000ff' : P
     expect(() => psql(call(id, at ?? parentStamp()))).toThrow(msg)
     expect(snapshot()).toBe(before)
+  })
+
+  it('two concurrent calls on one parent create exactly one child; the other fails', async (ctx) => {
+    needPg(ctx)
+    seed()
+    // Two separate connections (two psql processes) racing on the same parent and the same expected updated_at.
+    const run = (sql: string) => new Promise<{ code: number | null; err: string }>((resolve) => {
+      const c = spawn('docker', ['exec', '-i', name, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-qAt', '-f', '-'], { windowsHide: true })
+      let err = ''
+      c.stderr.on('data', d => { err += d })
+      c.on('close', code => resolve({ code, err }))
+      c.stdin.end(sql)
+    })
+    const [a, b] = await Promise.all([run(call()), run(call())])
+    expect([a.code, b.code].filter(c => c === 0)).toHaveLength(1)
+    expect(psql(`SELECT count(*) FROM mc_requests WHERE fix_of_request_id = '${P}'`)).toBe('1')
+    expect(psql(`SELECT status FROM mc_requests WHERE id = '${P}'`)).toBe('cancelled')
   })
 })
