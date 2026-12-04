@@ -1056,3 +1056,21 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Stop-loss:** one PR, at most two build sessions. If two of the first three real plans need an HQ rewrite, stop and reassess.
 
 **Made by:** David (on Claude's recommendation; AB unanimous)
+
+## 2026-12-03 — "Send fixes back" is a linked fix-round request, not a second attempt on the same row
+
+**Decision:** After a CodexQC FIX-FIRST cloud build, the owner's **Send fixes back** button closes the parent request and creates one linked child request (`fix_of_request_id`) in a single database transaction. It then approves the child through the existing approve path with builder `claude_cloud`. The server pins the child's session checkout to the parent's reviewed head sha and passes it the parent's CodexQC report as untrusted findings. One fix round per parent, and a fix round gets no further round. Spec: `specs/2026-12-03-mc-send-fixes-back.md`.
+
+**Reasoning:**
+- Cloud builds are one attempt per request by design (`planOwnerApprovePlan`). The build branch, review branch, `cloud_head_sha` and `cloud_qc` are keyed to the request id and written once, and nothing can move the review branch. Reusing the row would mean loosening those guarantees.
+- A new row reuses the whole finishing path unchanged. Its review covers the full change against main (attempt 1 plus the fixes), so attempt 1 never has to be trusted.
+- Only one request per task can be live (`mc_requests_live_task_key`) and a FIX-FIRST parent is still live, so the close and the insert must be atomic. That means an RPC, not two app writes.
+
+**Trade-off:**
+- The first draft PR stays open until David closes it by hand. The review token gets no close operation, and the PR's failing `mc/codex-qc` status already blocks a merge.
+- The parent ends as `cancelled` ("replaced").
+- Needs migration 037.
+
+**Stop-loss:** one PR, at most two build sessions. If the first two real fix rounds both need a manual push or come back FIX-FIRST again, reassess.
+
+**Made by:** David ("go"), on Claude's recommendation.
