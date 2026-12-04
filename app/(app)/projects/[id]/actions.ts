@@ -379,7 +379,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     if (note.length > 2000) return refuse('The note is too long (2,000 characters at most)')
 
     const { data: parent, error: parentError } = await supabase.from('mc_requests')
-      .select('id,status,updated_at,cloud_repo,cloud_qc,fix_of_request_id')
+      .select('id,status,updated_at,cloud_repo,cloud_qc,cloud_head_sha,task_id,fix_of_request_id')
       .eq('id', id).maybeSingle()
     if (parentError) return refuse(`Lookup failed: ${parentError.message}`)
     if (!parent) return refuse('Request not found')
@@ -390,6 +390,12 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     if (parent.fix_of_request_id) return refuse('A fix round gets no further round')
     if (!cloudBuildReadyNow()) return refuse("Cloud builds aren't set up yet")
     if (!approvedRepoNow(parent.cloud_repo as string | null | undefined)) return refuse("This build's repo isn't on the cloud build allowlist")
+
+    // Refuse deterministic start failures before the parent is closed (same checks as startCloudBuild). The RPC's updated_at
+    // compare-and-set makes this pre-check race-free: anything that changes the row after this read makes the RPC refuse.
+    if (!parent.cloud_head_sha) return refuse('This build has no reviewed commit to fix from')
+    if ((parent.cloud_qc as { head_sha?: string } | null)?.head_sha !== parent.cloud_head_sha) return refuse('The review does not match the reviewed commit of this build')
+    if (!parent.task_id) return refuse('This build has no task to attach the fix round to')
 
     const { data: childId, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
       p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null,
@@ -404,16 +410,19 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       .eq('id', childId).maybeSingle()
     revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
-    const notStarted = (why: string) => ({
-      ok: false as const,
-      error: `Fix round created but did not start: ${why}. It is on the card; approve it with Claude (cloud) to retry.`,
-    })
-    if (childError || !child) return notStarted(`could not read it back (${childError?.message ?? 'not found'})`)
+    if (childError || !child) {
+      return { ok: false, error: `Fix round created but could not be read back (${childError?.message ?? 'not found'}). Refresh the page to see it.` }
+    }
     await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
 
     const row = child as unknown as ApprovableRow
-    const { result } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool, parent.cloud_repo as string)
-    if (!result.ok) return notStarted(result.error)
+    const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool, parent.cloud_repo as string)
+    if (!result.ok) {
+      // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
+      return { ok: false, error: wrote
+        ? `Fix round created, but the cloud build was refused: ${result.error}. Its one attempt is closed, so start a new request from the task.`
+        : `Fix round created but did not start: ${result.error}. It is on the card; approve it with Claude (cloud) to retry.` }
+    }
     return result.pending ? { ok: true, requestId: childId, pending: result.pending } : { ok: true, requestId: childId }
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)

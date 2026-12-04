@@ -78,7 +78,7 @@ beforeEach(() => {
   h.rows = {
     [PARENT]: {
       id: PARENT, status: 'awaiting_approval', updated_at: 'u1', cloud_repo: 'davidbillera-lab/personal-OS', fix_of_request_id: null,
-      cloud_head_sha: SHA, cloud_qc: { head_sha: SHA, verdict: 'FIX-FIRST', notes: 'Fix the null check' },
+      cloud_head_sha: SHA, task_id: 'task-1', cloud_qc: { head_sha: SHA, verdict: 'FIX-FIRST', notes: 'Fix the null check' },
     },
     [CHILD]: {
       id: CHILD, task_id: 'task-1', project_id: 'proj-1', status: 'submitted', updated_at: 'c1', assigned_to: 'hermes', phase: 'planned',
@@ -143,12 +143,36 @@ describe('sendFixesBack', () => {
     expect(await sendFixesBack(input())).toMatchObject({ ok: true, requestId: CHILD, pending: expect.stringContaining('pending') })
   })
 
-  it('a refused or blocked start says the fix round was created but did not start', async () => {
+  it('a start refused after the approval write says the attempt is spent and a new request is needed', async () => {
     stubReady()
     h.create.mockRejectedValue(Object.assign(new Error('bad request'), { status: 400 }))
     const res = await sendFixesBack(input())
     expect(res).toMatchObject({ ok: false })
+    const error = (res as { error: string }).error
+    expect(error).toMatch(/cloud build was refused.*start a new request from the task/)
+    expect(error).not.toMatch(/approve it/)
+    expect(h.rows[CHILD].status).not.toBe('submitted') // no Approve button to retry with
+    expect(h.rows[CHILD].cloud_start_claimed_at).toBeTruthy()
+  })
+
+  it('a refusal before any approval write leaves the child submitted and says to retry from the card', async () => {
+    stubReady()
+    h.rows[CHILD].plan = null // planOwnerApprovePlan refuses: "This request has no plan"
+    const res = await sendFixesBack(input())
     expect((res as { error: string }).error).toMatch(/^Fix round created but did not start: .*approve it with Claude \(cloud\) to retry\.$/)
+    expect(h.rows[CHILD].status).toBe('submitted')
+    expect(h.create).not.toHaveBeenCalled()
+  })
+
+  it('refuses before the RPC when the review does not match the reviewed commit, and leaves the parent untouched', async () => {
+    stubReady()
+    h.rows[PARENT].cloud_qc.head_sha = 'd'.repeat(40)
+    const res = await sendFixesBack(input())
+    expect(res).toMatchObject({ ok: false })
+    expect((res as { error: string }).error).toMatch(/review does not match/)
+    expect(h.rpc).not.toHaveBeenCalled()
+    expect(h.rows[PARENT].status).toBe('awaiting_approval')
+    expect(h.ops.some(o => o.table === 'mc_requests' && o.op !== 'select')).toBe(false)
   })
 
   it('a refusal from the RPC is shown, and a unique violation says the build already has a fix round', async () => {
