@@ -35,6 +35,12 @@ describe('inspectBinary', () => {
     expect(inspectBinary('a.ttf', font(Buffer.from('true')))).toMatchObject({ ok: true })
     expect(inspectBinary('a.otf', font(Buffer.from('OTTO')))).toMatchObject({ ok: true, kind: 'OpenType' })
     expect(inspectBinary('a.otf', font(Buffer.from('OTTO')))).not.toHaveProperty('width')
+    // either outline kind is valid under either extension; an uppercase extension is the same file type
+    expect(inspectBinary('a.otf', font(Buffer.from([0, 1, 0, 0])))).toMatchObject({ ok: true, kind: 'OpenType' })
+    expect(inspectBinary('a.ttf', font(Buffer.from('OTTO')))).toMatchObject({ ok: true, kind: 'TrueType' })
+    expect(inspectBinary('a.otf', font(Buffer.from('wOFF')))).toMatchObject({ ok: false })
+    expect(inspectBinary('A.PNG', png(3, 4))).toMatchObject({ ok: true, kind: 'PNG', width: 3, height: 4 })
+    expect(inspectBinary('x.constructor', png(1, 1))).toEqual({ ok: false, reason: 'File x.constructor is not an image or font type the pipeline can check' })
   })
 
   it('refuses bytes that do not match the extension, in plain English', () => {

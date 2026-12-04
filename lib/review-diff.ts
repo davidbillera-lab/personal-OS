@@ -200,6 +200,9 @@ export const binaryModeReason = (path: string, oldMode: string | null, newMode: 
 // carries nothing else (the extension allowlist, mode 100644 and "nothing loads a file by its name" stay the safety boundary).
 export const MAX_IMAGE_SIDE = 16_384
 export type BinaryInspection = { ok: true; kind: string; width?: number; height?: number; bytes: number } | Fail
+// Any sfnt font starts with one of three tags whatever its extension: 00 01 00 00 (TrueType outlines), 'true' (Apple) or 'OTTO' (CFF outlines);
+// .ttf and .otf files in the wild carry either kind of outline, so both extensions take all three.
+const isSfnt = (b: Buffer): boolean => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || b.toString('latin1', 0, 4) === 'true' || b.toString('latin1', 0, 4) === 'OTTO')
 const FAMILY: Record<string, { kind: string; noun: 'image' | 'font'; min: number; magic: (b: Buffer) => boolean }> = {
   png: { kind: 'PNG', noun: 'image', min: 24, magic: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
   jpg: { kind: 'JPEG', noun: 'image', min: 4, magic: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
@@ -209,8 +212,8 @@ const FAMILY: Record<string, { kind: string; noun: 'image' | 'font'; min: number
   bmp: { kind: 'BMP', noun: 'image', min: 26, magic: b => b.length >= 2 && b.toString('latin1', 0, 2) === 'BM' },
   woff: { kind: 'WOFF', noun: 'font', min: 44, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'wOFF' },
   woff2: { kind: 'WOFF2', noun: 'font', min: 48, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'wOF2' },
-  ttf: { kind: 'TrueType', noun: 'font', min: 12, magic: b => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || b.toString('latin1', 0, 4) === 'true') },
-  otf: { kind: 'OpenType', noun: 'font', min: 12, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'OTTO' },
+  ttf: { kind: 'TrueType', noun: 'font', min: 12, magic: isSfnt },
+  otf: { kind: 'OpenType', noun: 'font', min: 12, magic: isSfnt },
 }
 FAMILY.jpeg = FAMILY.jpg
 function jpegSize(b: Buffer): [number, number] | null {
@@ -253,7 +256,7 @@ function sizeOf(ext: string, b: Buffer): [number, number] | null | 'none' {
 }
 export function inspectBinary(path: string, bytes: Buffer): BinaryInspection {
   const ext = extOf(path)
-  const f = FAMILY[ext]
+  const f = Object.hasOwn(FAMILY, ext) ? FAMILY[ext] : undefined // hasOwn: a name ending .constructor must not find Object's own members
   if (!f) return { ok: false, reason: `File ${show(path)} is not an image or font type the pipeline can check` }
   if (!f.magic(bytes)) return { ok: false, reason: `File ${show(path)} has a .${ext} name but its contents are not ${f.noun === 'font' ? `a ${f.kind} font` : `a${/^[AEIOU]/.test(f.kind) ? 'n' : ''} ${f.kind} image`}` }
   const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header` }
