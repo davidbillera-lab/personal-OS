@@ -1084,12 +1084,14 @@ export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
   return n <= BINARY_LIST_MAX ? null : `This change adds or changes ${binaries.length} binary files and the list of them is too long to show in full in the pull request (${n.toLocaleString('en-US')} characters, limit ${BINARY_LIST_MAX.toLocaleString('en-US')}), so the merge owner could not see every one; split it into smaller requests`
 }
 
-const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[]; replaces?: string | null }) => [
+const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[]; replaces?: string | null; contains?: boolean }) => [
   `Opened by a Mission Control cloud build. Request: \`${a.id}\``,
   `Reviewed commit: \`${a.headSha}\``,
   `CodexQC verdict: **${a.verdict}**${a.verdict === 'FIX-FIRST' ? ' (read the review before merging)' : ''}`,
   'Tests (agent-reported): passed',
-  ...(a.replaces ? [`Replaces the first attempt's draft PR: ${a.replaces}. Close that one; this PR contains its commits.`] : []),
+  ...(a.replaces ? [a.contains
+    ? `Replaces the first attempt's draft PR: ${a.replaces}. Close that one; this PR contains its commits.`
+    : `Follows up on the first attempt's draft PR: ${a.replaces}. This PR is NOT confirmed to contain its reviewed commit; check before closing that one.`] : []),
   ...(a.binaries.length ? ['', `Binary files NOT reviewed (${a.binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`, fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
@@ -1295,14 +1297,21 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   // 7b: open the draft only when none exists (lookup before create, so a replay never opens a second one), and save it.
   if (!prUrl) {
     let replaces: string | null = null
+    let contains = false
     if (row.fix_of_request_id) {
-      const { data: par, error: parErr } = await sb.from('mc_requests').select('cloud_pr_url').eq('id', row.fix_of_request_id).maybeSingle()
+      const { data: par, error: parErr } = await sb.from('mc_requests').select('cloud_pr_url,cloud_head_sha').eq('id', row.fix_of_request_id).maybeSingle()
       if (parErr) throw new Error(`Could not read the first attempt: ${parErr.message}`)
       replaces = (par?.cloud_pr_url as string | null) ?? null
+      const parentHead = (par?.cloud_head_sha as string | null) ?? null
+      if (replaces && parentHead) {
+        // Claim containment only when the first attempt's reviewed commit is an ancestor of this head. Any lookup failure
+        // just downgrades the wording; it never fails the finish.
+        try { contains = (await gh.mergeBase(repo, parentHead, headSha, budget(deps, deadline))) === parentHead } catch { contains = false }
+      }
     }
     const made = await gh.write({
       kind: 'open_draft_pr', title: row.title ? `${row.title} (cloud build)` : 'Cloud build',
-      body: prBody({ id: row.id, title: row.title, verdict, headSha, summary, binaries, replaces }),
+      body: prBody({ id: row.id, title: row.title, verdict, headSha, summary, binaries, replaces, contains }),
     }, wctx, budget(deps, deadline))
     prUrl = made.url ?? null
     if (!prUrl) throw new Error('GitHub returned no pull request URL')

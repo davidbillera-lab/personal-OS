@@ -23,6 +23,17 @@ const crashOnce = (r: Rig, match: (t: string, m: string, p: any) => boolean) => 
 
 afterEach(() => vi.unstubAllGlobals())
 
+// A fix round (child 1 of parent 9). `parentMb` answers merge-base(parentHead, childHead); the base-vs-head call keeps the rig's answer.
+const SHA_P = 'f'.repeat(40)
+const fixRig = (parentMb: () => string) => {
+  const r = rig()
+  r.seedBuild(1, { fix_of_request_id: uid(9) })
+  r.seedBuild(9, { status: 'cancelled', cloud_pr_url: `https://github.com/${REPO}/pull/41`, cloud_head_sha: SHA_P })
+  const mb = r.github.mergeBase
+  r.github.mergeBase = async (repo, base, head, t) => (base === SHA_P ? parentMb() : mb(repo, base, head, t))
+  return r
+}
+
 describe('finishCloudBuild: the happy path', () => {
   it('pins, checks, reviews by sha, opens one draft PR, closes out, pings once, sets the status', async () => {
     const r = rig()
@@ -59,11 +70,21 @@ describe('finishCloudBuild: the happy path', () => {
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r.g.prs[0].body).not.toContain('Replaces the first attempt')
 
-    const r2 = rig()
-    r2.seedBuild(1, { fix_of_request_id: uid(9) })
-    r2.seedBuild(9, { status: 'cancelled', cloud_pr_url: `https://github.com/${REPO}/pull/41` })
+    const r2 = fixRig(() => SHA_P)
     expect(await fin(r2)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r2.g.prs[0].body).toContain(`Replaces the first attempt's draft PR: https://github.com/${REPO}/pull/41. Close that one; this PR contains its commits.`)
+  })
+
+  it.each([
+    ['the first attempt is not an ancestor', () => 'e'.repeat(40)],
+    ['the ancestry lookup throws', () => { throw new Error('github down') }],
+  ])('a fix round whose PR cannot be confirmed to contain the first attempt warns instead (%s), and still finishes', async (_n, mb) => {
+    const r = fixRig(mb)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const body = r.g.prs[0].body as string
+    expect(body).not.toContain('this PR contains its commits')
+    expect(body).toContain(`Follows up on the first attempt's draft PR: https://github.com/${REPO}/pull/41. This PR is NOT confirmed to contain its reviewed commit; check before closing that one.`)
+    expect(r.row(ID).cloud_pr_url).toBe(`https://github.com/${REPO}/pull/1`)
   })
 
   it('an already-finished row, or one with no marker, is a no-op that makes no calls', async () => {
