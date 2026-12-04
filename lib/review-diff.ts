@@ -172,7 +172,8 @@ function binaryIndexProblem(blk: Block, oldSha: string | null, newSha: string | 
 }
 
 // Binary files in the diff, as the reviewer and the PR body list them. Call after the proof passed (or was checkpointed).
-export type BinaryNote = { path: string; mode: string | null; old_blob: string | null; new_blob: string | null }
+// kind/width/height/bytes: what the pipeline's own check read (inspectBinary). Absent on notes saved before that check existed.
+export type BinaryNote = { path: string; mode: string | null; old_blob: string | null; new_blob: string | null; kind?: string; width?: number; height?: number; bytes?: number }
 export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[] {
   const byPath = new Map(changes.map(c => [c.path, c]))
   return (splitBlocks(diff) ?? []).filter(isBinaryBlock).flatMap(b => {
@@ -182,7 +183,9 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
   }).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
 }
 // Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
-export const binaryLine = (b: BinaryNote): string => `binary, not reviewed: ${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
+export const binaryChecked = (b: BinaryNote): boolean => typeof b.kind === 'string' && b.kind !== ''
+const checkedDetail = (b: BinaryNote): string => [b.kind, b.width && b.height ? `${b.width}x${b.height}` : null, typeof b.bytes === 'number' ? `${b.bytes.toLocaleString('en-US')} bytes` : null].filter(Boolean).join(', ')
+export const binaryLine = (b: BinaryNote): string => `binary, ${binaryChecked(b) ? `checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: ${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
 
 // The binary exception is for regular, non-executable files only: mode 100644 on every side that exists. Executable
 // (100755), symlink (120000), submodule (160000) or any other mode fails closed, even when the diff and the trees agree.
@@ -190,6 +193,75 @@ export const BINARY_OK_MODE = '100644'
 export const binaryModeReason = (path: string, oldMode: string | null, newMode: string | null): string | null => {
   const bad = [oldMode, newMode].find(m => m !== null && m !== BINARY_OK_MODE)
   return bad === undefined ? null : cant(`File ${show(path)} is a binary file with file mode ${bad}, and only regular non-executable files (mode ${BINARY_OK_MODE}) are let through`)
+}
+
+// The pipeline's own look at an allowlisted binary: the bytes really are the type the extension says, and for images the
+// size. Reads headers only, never decodes pixels. Proves type and size, not that the picture is right, and not that the file
+// carries nothing else (the extension allowlist, mode 100644 and "nothing loads a file by its name" stay the safety boundary).
+export const MAX_IMAGE_SIDE = 16_384
+export type BinaryInspection = { ok: true; kind: string; width?: number; height?: number; bytes: number } | Fail
+const FAMILY: Record<string, { kind: string; noun: 'image' | 'font'; min: number; magic: (b: Buffer) => boolean }> = {
+  png: { kind: 'PNG', noun: 'image', min: 24, magic: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  jpg: { kind: 'JPEG', noun: 'image', min: 4, magic: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  gif: { kind: 'GIF', noun: 'image', min: 10, magic: b => b.length >= 6 && /^GIF8[79]a$/.test(b.toString('latin1', 0, 6)) },
+  webp: { kind: 'WebP', noun: 'image', min: 30, magic: b => b.length >= 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' },
+  ico: { kind: 'ICO', noun: 'image', min: 22, magic: b => b.length >= 4 && b.readUInt32BE(0) === 0x00000100 },
+  bmp: { kind: 'BMP', noun: 'image', min: 26, magic: b => b.length >= 2 && b.toString('latin1', 0, 2) === 'BM' },
+  woff: { kind: 'WOFF', noun: 'font', min: 44, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'wOFF' },
+  woff2: { kind: 'WOFF2', noun: 'font', min: 48, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'wOF2' },
+  ttf: { kind: 'TrueType', noun: 'font', min: 12, magic: b => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || b.toString('latin1', 0, 4) === 'true') },
+  otf: { kind: 'OpenType', noun: 'font', min: 12, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'OTTO' },
+}
+FAMILY.jpeg = FAMILY.jpg
+function jpegSize(b: Buffer): [number, number] | null {
+  let i = 2
+  while (i + 4 <= b.length) {
+    if (b[i] !== 0xff) return null
+    const m = b[i + 1]
+    if (m === 0xff) { i++; continue } // fill byte
+    if (m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue } // standalone markers
+    if (m === 0xd9 || m === 0xda) return null // end of image / start of scan before any frame header
+    const len = b.readUInt16BE(i + 2)
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return i + 9 <= b.length ? [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)] : null // [width, height]
+    }
+    if (len < 2) return null
+    i += 2 + len
+  }
+  return null
+}
+function sizeOf(ext: string, b: Buffer): [number, number] | null | 'none' {
+  switch (ext) {
+    case 'png': return b.toString('latin1', 12, 16) === 'IHDR' ? [b.readUInt32BE(16), b.readUInt32BE(20)] : null
+    case 'jpg': case 'jpeg': return jpegSize(b)
+    case 'gif': return [b.readUInt16LE(6), b.readUInt16LE(8)]
+    case 'webp': {
+      const c = b.toString('latin1', 12, 16)
+      if (c === 'VP8 ') return b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a ? [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff] : null
+      if (c === 'VP8L') { if (b[20] !== 0x2f) return null; const v = b.readUInt32LE(21); return [(v & 0x3fff) + 1, ((v >>> 14) & 0x3fff) + 1] }
+      if (c === 'VP8X') return [b.readUIntLE(24, 3) + 1, b.readUIntLE(27, 3) + 1]
+      return null
+    }
+    case 'ico': return b.readUInt16LE(4) >= 1 ? [b[6] || 256, b[7] || 256] : null
+    case 'bmp': {
+      const dib = b.readUInt32LE(14)
+      if (dib === 12) return [b.readUInt16LE(18), b.readUInt16LE(20)]
+      return dib >= 40 ? [Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22))] : null
+    }
+    default: return 'none'
+  }
+}
+export function inspectBinary(path: string, bytes: Buffer): BinaryInspection {
+  const ext = extOf(path)
+  const f = FAMILY[ext]
+  if (!f) return { ok: false, reason: `File ${show(path)} is not an image or font type the pipeline can check` }
+  if (!f.magic(bytes)) return { ok: false, reason: `File ${show(path)} has a .${ext} name but its contents are not ${f.noun === 'font' ? `a ${f.kind} font` : `a${/^[AEIOU]/.test(f.kind) ? 'n' : ''} ${f.kind} image`}` }
+  const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header` }
+  if (bytes.length < f.min) return bad
+  const s = sizeOf(ext, bytes)
+  if (s === 'none') return { ok: true, kind: f.kind, bytes: bytes.length }
+  if (!s || s.some(n => n < 1 || n > MAX_IMAGE_SIDE)) return bad
+  return { ok: true, kind: f.kind, width: s[0], height: s[1], bytes: bytes.length }
 }
 
 // readBlob returns the exact bytes of a git blob by sha. A rejection propagates (the caller decides defer vs block).
