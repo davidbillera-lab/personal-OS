@@ -4,9 +4,9 @@ import { draftPlanForRequest, type PlanDraftDeps } from '../lib/plan-draft'
 const HEAD = 'a'.repeat(40)
 const sha = (c: string) => c.repeat(40)
 
-function makeDeps(opts: { pickText: string; planText?: string; planFinish?: string }) {
+function makeDeps(opts: { pickText: string; planText?: string; planFinish?: string; body?: string }) {
   const paths = ['.env.local', 'config/credentials.json', 'src/a.ts', 'src/b.ts', 'CLAUDE.md', 'node_modules/x/index.js', 'package-lock.json', 'logo.png']
-  const blobs = vi.fn(async (_repo: string, _sha: string) => Buffer.from('file body'))
+  const blobs = vi.fn(async (_repo: string, _sha: string) => Buffer.from(opts.body ?? 'file body'))
   const route = vi.fn(async (input: { purpose: string }) =>
     input.purpose === 'plan_draft_pick'
       ? { text: opts.pickText, model: 'haiku', cost_usd: 0.01 }
@@ -56,6 +56,26 @@ describe('draftPlanForRequest', () => {
     const { deps } = makeDeps({ pickText: '["src/a.ts"]', planFinish: 'length' })
     const res = await draftPlanForRequest(input, deps)
     expect(res).toEqual({ ok: false, error: 'The plan was cut off; nothing was saved. Try again.' })
+  })
+
+  it('sends file text to the plan call with 1-based line numbers', async () => {
+    const { deps, route } = makeDeps({ pickText: '["src/a.ts"]', body: 'alpha\nbeta\ngamma\n' })
+    await draftPlanForRequest(input, deps)
+    const planPrompt = (route.mock.calls[1][0] as unknown as { prompt: string }).prompt
+    expect(planPrompt).toContain('1: alpha\n2: beta\n3: gamma\n')
+    expect(planPrompt).not.toContain('4: ')
+  })
+
+  it('cuts an oversized file at a line boundary and says where', async () => {
+    const body = Array.from({ length: 20_000 }, (_, i) => `line ${i + 1}`).join('\n')
+    const { deps, route } = makeDeps({ pickText: '["src/a.ts"]', body })
+    await draftPlanForRequest(input, deps)
+    const planPrompt = (route.mock.calls[1][0] as unknown as { prompt: string }).prompt
+    const m = planPrompt.match(/(\d+): line \d+\n\[\.\.\. truncated after line (\d+) of 20000 \.\.\.\]/)
+    expect(m).not.toBeNull()
+    expect(m![1]).toBe(m![2]) // last kept line is the line the marker names, so no half line
+    expect(Number(m![2])).toBeGreaterThan(0)
+    expect(Number(m![2])).toBeLessThan(20_000)
   })
 
   it('appends the footer and sums cost on success', async () => {
