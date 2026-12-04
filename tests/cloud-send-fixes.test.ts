@@ -53,7 +53,7 @@ vi.mock('@/lib/supabase', () => ({
   }),
 }))
 
-import { sendFixesBack } from '../app/(app)/projects/[id]/actions'
+import { approvePlan, sendFixesBack } from '../app/(app)/projects/[id]/actions'
 
 const READY_ENV: Record<string, string> = {
   CLOUD_BUILD_ENABLED: 'true',
@@ -78,7 +78,7 @@ beforeEach(() => {
   h.rows = {
     [PARENT]: {
       id: PARENT, status: 'awaiting_approval', updated_at: 'u1', cloud_repo: 'davidbillera-lab/personal-OS', fix_of_request_id: null,
-      cloud_head_sha: SHA, task_id: 'task-1', cloud_qc: { head_sha: SHA, verdict: 'FIX-FIRST', notes: 'Fix the null check' },
+      cloud_head_sha: SHA, task_id: 'task-1', plan: '1. do it', cloud_qc: { head_sha: SHA, verdict: 'FIX-FIRST', notes: 'Fix the null check' },
     },
     [CHILD]: {
       id: CHILD, task_id: 'task-1', project_id: 'proj-1', status: 'submitted', updated_at: 'c1', assigned_to: 'hermes', phase: 'planned',
@@ -101,6 +101,7 @@ describe('sendFixesBack', () => {
     ['a stale page', () => { h.rows[PARENT].updated_at = 'u2' }, /changed|refresh/i],
     ['a build whose repo is off the allowlist', () => { h.rows[PARENT].cloud_repo = 'someone/else' }, /allowlist/],
     ['cloud builds not set up', () => { for (const k of Object.keys(READY_ENV)) vi.stubEnv(k, '') }, "Cloud builds aren't set up yet"],
+    ['a parent with no plan', () => { h.rows[PARENT].plan = null }, /no plan/],
     ['a note over 2,000 characters', () => { /* via input */ }, /too long/],
   ]
   it.each(refusals)('refuses %s and calls no RPC', async (name, arrange, msg) => {
@@ -182,5 +183,28 @@ describe('sendFixesBack', () => {
     h.rpc.mockResolvedValueOnce({ data: null, error: { code: '23505', message: 'duplicate key value' } })
     expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'This build already has a fix round.' })
     expect(h.create).not.toHaveBeenCalled()
+  })
+})
+
+describe('approvePlan on a fix-round child (every approval path)', () => {
+  const approve = (builder: string) => approvePlan({ id: CHILD, projectId: 'proj-1', expectedStatus: 'submitted', expectedUpdatedAt: 'c1', builder })
+
+  it("a retry builds on the parent's repo even after projects.repo_url changed", async () => {
+    stubReady()
+    vi.stubEnv('CLOUD_BUILD_REPOS', 'davidbillera-lab/personal-OS,other/allowed')
+    h.projectRepo = 'https://github.com/other/allowed'
+    h.create.mockResolvedValue({ id: 'sesn_1' })
+    expect(await approve('claude_cloud')).toEqual({ ok: true })
+    expect(h.rows[CHILD].cloud_repo).toBe('davidbillera-lab/personal-OS')
+    expect(h.ops.some(o => o.table === 'projects')).toBe(false)
+  })
+
+  it.each(['codex', 'claude'])('refuses builder %s and writes nothing', async builder => {
+    stubReady()
+    const res = await approve(builder)
+    expect(res).toMatchObject({ ok: false })
+    expect((res as { error: string }).error).toMatch(/fix round/i)
+    expect(h.ops.some(o => o.op === 'update')).toBe(false)
+    expect(h.rows[CHILD].status).toBe('submitted')
   })
 })

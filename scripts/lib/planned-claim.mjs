@@ -6,6 +6,8 @@ export function isClaimablePlanned(row, claimPlanned) {
   if (!claimPlanned) return false
   if (!row) return false
   if (!isDispatcherRow(row)) return false
+  // A fix-round child only ever runs through the owner's cloud approval, never a local rig claim.
+  if (row.fix_of_request_id) return false
   return row.status === 'submitted' && row.phase === 'planned' && row.plan != null
 }
 

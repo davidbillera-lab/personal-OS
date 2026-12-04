@@ -258,13 +258,13 @@ export async function sendTaskToAgent(taskId: string, projectId: string, route: 
 export type ApprovePlanResult = { ok: true; pending?: string } | { ok: false; error: string }
 const CLOUD_START_PENDING = 'Cloud start pending confirmation (recovery will settle it)'
 
-type ApprovableRow = OwnerRequestRow & { task_id: string | null; project_id: string | null }
+type ApprovableRow = OwnerRequestRow & { task_id: string | null; project_id: string | null; fix_of_request_id?: string | null }
 
 // Shared by approvePlan and sendFixesBack: the cloud checks (before any write), the compare-and-set approval, and the cloud
 // start. `wrote`: the approval landed, so the caller should revalidate. Never throws past its caller's try/catch.
 async function approveAndStart(
   supabase: ReturnType<typeof createAdminSupabaseClient>, row: ApprovableRow, builder: string,
-  expectedStatus: string, expectedUpdatedAt: string, tool: string, repoOverride?: string | null,
+  expectedStatus: string, expectedUpdatedAt: string, tool: string,
 ): Promise<{ result: ApprovePlanResult; wrote: boolean }> {
   const id = row.id
   const refuseWith = async (error: string, detail?: Record<string, unknown>): Promise<{ result: ApprovePlanResult; wrote: boolean }> => {
@@ -272,14 +272,21 @@ async function approveAndStart(
     return { result: { ok: false, error }, wrote: false }
   }
   const cloud = builder === 'claude_cloud'
+  // Invariant for EVERY approval path: a fix-round child (fix_of_request_id) is only ever built by claude_cloud, on the PARENT's repo.
+  if (row.fix_of_request_id && !cloud) return refuseWith('A fix round can only be built with Claude (cloud)', { task_id: row.task_id, builder })
   let cloudRepo: string | null = null
   if (cloud) {
     // Before any write, so a refusal never spends the request's one attempt.
     const why = { task_id: row.task_id, builder, cloud }
     if (!cloudBuildReadyNow()) return refuseWith("Cloud builds aren't set up yet", why)
-    // A fix round passes the parent's repo (repoOverride) and skips the projects lookup: it must build on the repo the reviewed commit lives in.
-    let repoUrl: string | null | undefined = repoOverride
-    if (repoOverride === undefined) {
+    let repoUrl: string | null | undefined
+    if (row.fix_of_request_id) {
+      // Never projects.repo_url: a fix round builds on the repo the reviewed commit lives in, even on a retry after that changed.
+      const { data: parent, error: parentError } = await supabase.from('mc_requests').select('cloud_repo').eq('id', row.fix_of_request_id).maybeSingle()
+      if (parentError) return refuseWith(`Lookup failed: ${parentError.message}`)
+      if (!parent?.cloud_repo) return refuseWith('The first attempt has no recorded repo to fix on', why)
+      repoUrl = parent.cloud_repo as string
+    } else {
       const { data: project, error: projectError } = await supabase.from('projects').select('repo_url').eq('id', row.project_id).maybeSingle()
       if (projectError) return refuseWith(`Lookup failed: ${projectError.message}`)
       repoUrl = project?.repo_url as string | null | undefined
@@ -333,11 +340,11 @@ export async function approvePlan(input: {
     if (typeof input.expectedStatus !== 'string' || typeof input.expectedUpdatedAt !== 'string') return refuse('Missing expected version')
 
     const { data, error } = await supabase.from('mc_requests')
-      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at')
+      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id')
       .eq('id', id).maybeSingle()
     if (error) return refuse(`Lookup failed: ${error.message}`)
     if (!data) return refuse('Request not found')
-    const row = data as unknown as OwnerRequestRow & { task_id: string | null; project_id: string | null }
+    const row = data as unknown as ApprovableRow
     if (row.status !== input.expectedStatus || row.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
 
     const { result, wrote } = await approveAndStart(supabase, row, input.builder, input.expectedStatus, input.expectedUpdatedAt, tool)
@@ -379,7 +386,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     if (note.length > 2000) return refuse('The note is too long (2,000 characters at most)')
 
     const { data: parent, error: parentError } = await supabase.from('mc_requests')
-      .select('id,status,updated_at,cloud_repo,cloud_qc,cloud_head_sha,task_id,fix_of_request_id')
+      .select('id,status,updated_at,cloud_repo,cloud_qc,cloud_head_sha,task_id,fix_of_request_id,plan')
       .eq('id', id).maybeSingle()
     if (parentError) return refuse(`Lookup failed: ${parentError.message}`)
     if (!parent) return refuse('Request not found')
@@ -396,6 +403,8 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     if (!parent.cloud_head_sha) return refuse('This build has no reviewed commit to fix from')
     if ((parent.cloud_qc as { head_sha?: string } | null)?.head_sha !== parent.cloud_head_sha) return refuse('The review does not match the reviewed commit of this build')
     if (!parent.task_id) return refuse('This build has no task to attach the fix round to')
+    // The child copies the parent's plan and planOwnerApprovePlan refuses a null one: never close a parent for a child that can't be approved.
+    if (typeof parent.plan !== 'string') return refuse('This build has no plan to carry into a fix round')
 
     const { data: childId, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
       p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null,
@@ -406,7 +415,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     }
 
     const { data: child, error: childError } = await supabase.from('mc_requests')
-      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at')
+      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id')
       .eq('id', childId).maybeSingle()
     revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
@@ -416,7 +425,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
 
     const row = child as unknown as ApprovableRow
-    const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool, parent.cloud_repo as string)
+    const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool)
     if (!result.ok) {
       // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
       return { ok: false, error: wrote
