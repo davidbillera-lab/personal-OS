@@ -13,9 +13,10 @@ vi.mock('@/lib/models/router', () => ({ routeTask: (...a: unknown[]) => h.route(
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
 
 import {
-  BINARY_LIST_MAX, boundedDb, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
+  BINARY_LIST_MAX, BINARY_READ_CONCURRENCY, boundedDb, checkBinaries, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
 } from '@/lib/cloud-build'
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
+import { GitHubHttpError } from '@/lib/github'
 import { BASE, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
 const ID = uid(1)
@@ -172,6 +173,81 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.github.blob = blob
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+  })
+
+  it('a definite GitHub answer about a binary (a blob that is permanently 404) blocks with the file named; the reviewer is not paid for', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = addBinary(r, 'public/logo.png', PNG)
+    const blob = r.github.blob
+    r.github.blob = async (repo: string, s: string, t: number) => { if (s === sha) throw new GitHubHttpError(404, 'Not Found'); return blob(repo, s, t) }
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe("File public/logo.png could not be read from GitHub, so the pipeline can't check it")
+    expect(r.qc.calls).toEqual([])
+  })
+
+  it('an image over 5 MB by its tree size blocks without being downloaded', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = gitBlobSha(PNG)
+    r.g.blobs.set(sha, PNG)
+    setHead(r, [...headTree(), ent('public/big.png', sha, '100644', 'blob', 5 * 1024 * 1024 + 1)])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/big.png b/public/big.png
+new file mode 100644
+index 0000000..${sha.slice(0, 7)}
+Binary files /dev/null and b/public/big.png differ
+`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/big.png is over 5 MB; keep large files out of the repo or split the request.')
+    expect(r.g.calls.blobs).not.toContain(sha)
+    expect(r.qc.calls).toEqual([])
+  })
+
+  it('a re-entry after a deferred run reuses the saved check: no binary is read again and the notes are the same', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = addBinary(r, 'public/logo.png', PNG)
+    r.qc.impl = async () => ({ error: 'provider 503', transient: true })
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    expect(r.g.calls.blobs.filter((b: string) => b === sha)).toHaveLength(1)
+    expect(r.row(ID).cloud_review_input.binaries).toEqual([{ path: 'public/logo.png', sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
+    r.qc.impl = async () => ({ verdict: 'SHIP', notes: 'looks fine' })
+    r.tick(60_000)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.g.calls.blobs.filter((b: string) => b === sha)).toHaveLength(1) // still the one read
+    expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
+    // a checkpoint for a different blob at the same path is not trusted: the file is read again
+    const r2 = rig()
+    r2.seedBuild()
+    const sha2 = addBinary(r2, 'public/logo.png', PNG)
+    r2.qc.impl = async () => ({ error: 'provider 503', transient: true })
+    expect(await fin(r2)).toMatchObject({ state: 'deferred' })
+    r2.row(ID).cloud_review_input.binaries[0].sha = 'f'.repeat(40)
+    r2.qc.impl = async () => ({ verdict: 'SHIP', notes: 'looks fine' })
+    r2.tick(60_000)
+    expect(await fin(r2)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r2.g.calls.blobs.filter((b: string) => b === sha2)).toHaveLength(2)
+  })
+
+  describe('checkBinaries', () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ path: `p/i${String(i).padStart(2, '0')}.png`, status: 'added' as const, old_sha: null, new_sha: String(i).padStart(40, 'a'), old_mode: null, new_mode: '100644' }))
+    it('once one read fails, no further read starts (at most the reads already in flight), and what was checked is returned for saving', async () => {
+      let calls = 0
+      const out = await checkBinaries(many(12), [], async () => { calls++; throw new Error('github down') })
+      expect(calls).toBeLessThanOrEqual(BINARY_READ_CONCURRENCY)
+      expect(out).toMatchObject({ ok: false, deferred: expect.any(Error), results: [] })
+      let n = 0
+      const part = await checkBinaries(many(12), [], async () => { if (++n > 2) throw new Error('timeout'); return PNG })
+      expect(part).toMatchObject({ ok: false, deferred: expect.any(Error) })
+      expect((part as any).results.length).toBe(2)
+      expect(n).toBeLessThanOrEqual(2 + BINARY_READ_CONCURRENCY)
+    })
+    it('a file refused stops further reads too', async () => {
+      let calls = 0
+      const out = await checkBinaries(many(12), [], async () => { calls++; return Buffer.from('not an image') })
+      expect(out).toMatchObject({ ok: false, reason: expect.stringContaining('p/i00.png has a .png name') })
+      expect(calls).toBeLessThanOrEqual(BINARY_READ_CONCURRENCY)
+    })
   })
 
   it('an old saved review whose binary notes have no type or size still lists them and opens the PR the old way', async () => {

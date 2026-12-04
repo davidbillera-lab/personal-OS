@@ -427,6 +427,7 @@ export type PathChange = {
   status: 'added' | 'removed' | 'modified'
   old_sha: string | null; new_sha: string | null
   old_mode: string | null; new_mode: string | null
+  new_size?: number // bytes of the head blob, from the tree (absent on a path saved before this field)
 }
 
 // Complete change set from two full recursive trees, by path, blob sha and mode. A rename is a removed path plus an
@@ -435,11 +436,12 @@ export function diffTrees(base: GitTreeEntry[], head: GitTreeEntry[]): PathChang
   const leaf = (e: GitTreeEntry) => e.type !== 'tree'
   const b = new Map(base.filter(leaf).map(e => [e.path, e]))
   const h = new Map(head.filter(leaf).map(e => [e.path, e]))
+  const sz = (e: GitTreeEntry) => (typeof e.size === 'number' ? { new_size: e.size } : {})
   const out: PathChange[] = []
   for (const [path, e] of h) {
     const o = b.get(path)
-    if (!o) out.push({ path, status: 'added', old_sha: null, new_sha: e.sha, old_mode: null, new_mode: e.mode })
-    else if (o.sha !== e.sha || o.mode !== e.mode) out.push({ path, status: 'modified', old_sha: o.sha, new_sha: e.sha, old_mode: o.mode, new_mode: e.mode })
+    if (!o) out.push({ path, status: 'added', old_sha: null, new_sha: e.sha, old_mode: null, new_mode: e.mode, ...sz(e) })
+    else if (o.sha !== e.sha || o.mode !== e.mode) out.push({ path, status: 'modified', old_sha: o.sha, new_sha: e.sha, old_mode: o.mode, new_mode: e.mode, ...sz(e) })
   }
   for (const [path, o] of b) if (!h.has(path)) out.push({ path, status: 'removed', old_sha: o.sha, new_sha: null, old_mode: o.mode, new_mode: null })
   return out.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
@@ -561,7 +563,8 @@ export type CloudRow = {
 // binaries: the image and font files this change adds or edits, which the reviewer was told it did not review (saved so a
 // later run's PR body can list them without re-reading the diff).
 export type CloudQc = { repo: string; base_sha: string; head_sha: string; verdict: string; notes: string; qc_run_id?: string | null; binaries?: BinaryNote[] }
-export type ReviewInputCheckpoint = { repo: string; base_sha: string; head_sha: string; diff_sha256: string; verified_at: string }
+// binaries: the image and font files already checked at this head (path, blob id, type, size), so a re-entry never reads them again.
+export type ReviewInputCheckpoint = { repo: string; base_sha: string; head_sha: string; diff_sha256: string; verified_at: string; binaries?: CheckedBinary[] }
 
 const ROW_COLS = 'id,title,project_id,task_id,status,cloud_start_claimed_at,cloud_repo,cloud_session_id,cloud_branch,cloud_head_sha,cloud_base_sha,'
   + 'cloud_finish_requested_at,cloud_finish_lease_id,cloud_finish_lease_at,cloud_paths_checked_at,cloud_paths,cloud_qc,cloud_review_input,cloud_pr_url,'
@@ -1086,35 +1089,69 @@ export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
 }
 
 // The pipeline's own look at every image and font with contents at the head (lib/review-diff.ts inspectBinary), before the
-// reviewer is paid for. Caps: 20 files (checked before any read) and 5 MB each. A refusal is a block with a reason naming
-// the file. A failed or timed-out read is infrastructure, never an answer: it throws, so the run defers.
+// reviewer is paid for. Caps: 20 files and 5 MB each, both checked from the tree BEFORE any read (the tree entry's size).
+// A refusal, and a definite GitHub answer about a file (403/404/422: a submodule, a missing object), is a block with a reason
+// naming the file. A transient failure (timeout, 5xx, rate limit) is infrastructure, never an answer: it defers. Bounded:
+// once one read fails or one file is refused no further read starts (at most BINARY_READ_CONCURRENCY are in flight), and a
+// file already checked (same path and blob id, kept in the cloud_review_input checkpoint) is never read again, so even a
+// run that defers part way adds to what the next run starts from.
 // Covers every allowlisted-extension path with a head blob, not only the ones git printed as binary: an empty or text file
 // named .png is not a binary block in the diff, but its bytes must match its extension all the same.
 export const MAX_CHECKED_BINARIES = 20
 export const MAX_BINARY_BYTES = 5 * 1024 * 1024
 export const BINARY_READ_CONCURRENCY = 4
+export type CheckedBinary = { path: string; sha: string; kind: string; width?: number; height?: number; bytes: number }
+const shownPath = (p: string): string => p.replace(/[^ -~]/g, '?').slice(0, 120)
+const validChecked = (c: unknown): c is CheckedBinary => {
+  const o = c as Record<string, unknown> | null
+  return !!o && typeof o.path === 'string' && typeof o.sha === 'string' && typeof o.kind === 'string' && typeof o.bytes === 'number'
+    && (o.width === undefined || typeof o.width === 'number') && (o.height === undefined || typeof o.height === 'number')
+}
+export type BinaryCheck =
+  | { ok: true; binaries: BinaryNote[]; checked: number; results: CheckedBinary[]; read: number }
+  | { ok: false; reason: string }
+  | { ok: false; deferred: unknown; results: CheckedBinary[] }
 export async function checkBinaries(
-  paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>,
-): Promise<{ ok: true; binaries: BinaryNote[]; checked: number } | { ok: false; reason: string }> {
+  paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>, prior: unknown = undefined,
+): Promise<BinaryCheck> {
   const todo = paths.filter(c => c.new_sha && isReviewBinaryAllowed(c.path)).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
   if (todo.length > MAX_CHECKED_BINARIES) return { ok: false, reason: `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.` }
-  // minimal: a blob is read whole (readBlob verifies length and sha), so one oversized file is downloaded before the size
-  // block. Upgrade path: read sizes from the tree first.
-  const bytes: Buffer[] = new Array(todo.length)
-  let next = 0
-  await Promise.all(Array.from({ length: Math.min(BINARY_READ_CONCURRENCY, todo.length) }, async () => {
-    while (next < todo.length) { const i = next++; bytes[i] = await read(todo[i].new_sha!) }
+  const over = (p: string) => ({ ok: false as const, reason: `File ${shownPath(p)} is over 5 MB; keep large files out of the repo or split the request.` })
+  for (const c of todo) if (typeof c.new_size === 'number' && c.new_size > MAX_BINARY_BYTES) return over(c.path)
+  const have = new Map<string, CheckedBinary>()
+  if (Array.isArray(prior)) for (const c of prior) if (validChecked(c)) have.set(c.path, c)
+  const done: Array<CheckedBinary | undefined> = todo.map(c => { const h = have.get(c.path); return h && h.sha === c.new_sha ? h : undefined })
+  const pending = todo.map((_, i) => i).filter(i => !done[i])
+  let next = 0, read_ = 0
+  let halted = false
+  const blocks = new Map<number, string>()
+  const errors = new Map<number, unknown>()
+  await Promise.all(Array.from({ length: Math.min(BINARY_READ_CONCURRENCY, pending.length) }, async () => {
+    while (!halted && next < pending.length) {
+      const i = pending[next++]
+      const c = todo[i]
+      try {
+        read_++
+        const bytes = await read(c.new_sha!)
+        if (bytes.length > MAX_BINARY_BYTES) { blocks.set(i, over(c.path).reason); halted = true; return } // backstop: the tree size was missing or wrong
+        const r = inspectBinary(c.path, bytes)
+        if (!r.ok) { blocks.set(i, r.reason); halted = true; return }
+        done[i] = { path: c.path, sha: c.new_sha!, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes }
+      } catch (err) {
+        halted = true
+        if (definite(err, [403, 404, 422])) blocks.set(i, `File ${shownPath(c.path)} could not be read from GitHub, so the pipeline can't check it`)
+        else errors.set(i, err)
+      }
+    }
   }))
-  const found = new Map<string, ReturnType<typeof inspectBinary> & { ok: true }>()
-  for (let i = 0; i < todo.length; i++) {
-    const shown = todo[i].path.replace(/[^ -~]/g, '?').slice(0, 120)
-    if (bytes[i].length > MAX_BINARY_BYTES) return { ok: false, reason: `File ${shown} is over 5 MB; keep large files out of the repo or split the request.` }
-    const r = inspectBinary(todo[i].path, bytes[i])
-    if (!r.ok) return { ok: false, reason: r.reason }
-    found.set(todo[i].path, r)
-  }
+  // A definite answer ends the build (the lowest path first, so the reason is stable); a transient error only defers.
+  const firstBlock = [...blocks.keys()].sort((a, b) => a - b)[0]
+  if (firstBlock !== undefined) return { ok: false, reason: blocks.get(firstBlock)! }
+  const results = done.filter((d): d is CheckedBinary => !!d)
+  if (errors.size) return { ok: false, deferred: errors.get([...errors.keys()].sort((a, b) => a - b)[0]), results }
+  const found = new Map(results.map(r => [r.path, r]))
   return {
-    ok: true, checked: todo.length,
+    ok: true, checked: todo.length, results, read: read_,
     binaries: binaries.map(b => {
       const r = found.get(b.path)
       return r ? { ...b, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes } : b
@@ -1272,6 +1309,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const diffSha = createHash('sha256').update(diff, 'utf8').digest('hex')
     const cp = row.cloud_review_input
     const checkpointed = !!cp && cp.repo?.toLowerCase() === repo.toLowerCase() && cp.base_sha === baseSha && cp.head_sha === headSha && cp.diff_sha256 === diffSha
+    let cpNow: ReviewInputCheckpoint | null = checkpointed ? cp : null
     if (!checkpointed) {
       const proofBy: Deadline = { ...deadline, at: deadline.at - (deadline.capMs ?? CAP_API_MS) }
       let proof: Awaited<ReturnType<typeof verifyReviewInput>>
@@ -1282,8 +1320,8 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
         throw err
       }
       if (!proof.ok) return block(proof.reason, kept)
-      const checkpoint: ReviewInputCheckpoint = { repo, base_sha: baseSha, head_sha: headSha, diff_sha256: diffSha, verified_at: new Date(deps.now()).toISOString() }
-      await mustWrite(sb, row.id, lease, { cloud_review_input: checkpoint })
+      cpNow = { repo, base_sha: baseSha, head_sha: headSha, diff_sha256: diffSha, verified_at: new Date(deps.now()).toISOString() }
+      await mustWrite(sb, row.id, lease, { cloud_review_input: cpNow })
     }
     if (!row.task_id) return block("QC didn't complete (no task linked to this request)", kept)
     // Image and font binaries have no text to review: the pipeline checks each one itself (type and size), and the reviewer
@@ -1291,11 +1329,18 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     binaries = listBinaries(diff, paths)
     const tooLong = binaryListTooLong(binaries)
     if (tooLong) return block(tooLong, kept)
-    // The reads end by the admission point (an OutOfTime here defers; the proof is checkpointed, so the next run comes
-    // straight back), and the admission is re-checked after them, right before the reviewer is paid for, so a verdict is
-    // never bought and then lost for lack of time to save it. Defer (never an outcome).
-    const looked = await checkBinaries(paths, binaries, sha => gh.blob(repo, sha, budget(deps, verifyBy)))
-    if (!looked.ok) return block(looked.reason, kept)
+    // The reads end by the admission point. What they find is saved in the checkpoint (a full pass or a partial one before a
+    // transient failure), so the next run reads only what is still unchecked; the admission is re-checked after the save,
+    // right before the reviewer is paid for, so a verdict is never bought and then lost for lack of time to save it, and a
+    // slow-but-successful read is never redone. Defer (never an outcome).
+    const looked = await checkBinaries(paths, binaries, sha => gh.blob(repo, sha, budget(deps, verifyBy)), cpNow?.binaries)
+    if (!looked.ok && 'reason' in looked) return block(looked.reason, kept)
+    const saved = looked.results
+    if (cpNow && saved.length && JSON.stringify(saved) !== JSON.stringify(cpNow.binaries ?? [])) {
+      cpNow = { ...cpNow, binaries: saved }
+      await mustWrite(sb, row.id, lease, { cloud_review_input: cpNow })
+    }
+    if (!looked.ok) throw looked.deferred
     binaries = looked.binaries
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     const reviewerDiff = binaries.length

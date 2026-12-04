@@ -149,7 +149,8 @@ export async function readBlob(repo: string, sha: string, opts: GhOpts = {}): Pr
   return bytes
 }
 
-export type GitTreeEntry = { path: string; mode: string; type: string; sha: string }
+// size: bytes of a blob entry, from GitHub's recursive tree (absent on trees and on entries saved before this field).
+export type GitTreeEntry = { path: string; mode: string; type: string; sha: string; size?: number }
 
 export async function readTree(repo: string, sha: string, opts: GhOpts = {}): Promise<{ entries: GitTreeEntry[]; truncated: boolean }> {
   assertRepo(repo)
