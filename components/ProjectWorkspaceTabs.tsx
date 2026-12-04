@@ -807,7 +807,7 @@ function DraftPlanButton({ request, projectId, label }: { request: LinkedRequest
 
 function PlanApproval({ request, projectId }: { request: LinkedRequest; projectId: string }) {
   const cloudReady = useContext(CloudReadyContext)
-  const [builder, setBuilder] = useState('codex')
+  const [builder, setBuilder] = useState('')
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -842,16 +842,23 @@ function PlanApproval({ request, projectId }: { request: LinkedRequest; projectI
           aria-label="Builder"
           className="rounded border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-gray-200 disabled:opacity-50"
         >
-          <option value="codex">Codex builds</option>
-          <option value="claude">Claude builds</option>
-          <option value="claude_cloud" disabled={!cloudReady}>Claude (cloud){cloudReady ? '' : ' - not set up'}</option>
+          <option value="" disabled>Choose a builder…</option>
+          <option value="codex">Codex: you start it in the Codex app</option>
+          <option value="claude">Claude (rig): waits until the rig is on</option>
+          <option value="claude_cloud" disabled={!cloudReady}>Claude (cloud): starts on approve{cloudReady ? '' : ' - not set up'}</option>
         </select>
         {builder === 'claude_cloud' && (
           <span className="text-[10px] text-amber-400">The request and plan may end up in a public branch.</span>
         )}
+        {builder === 'codex' && (
+          <span className="text-[10px] text-amber-400">After approving, open Codex in this project&apos;s repo and give it request <span className="select-all font-mono">{request.id}</span>.</span>
+        )}
+        {builder === 'claude' && (
+          <span className="text-[10px] text-amber-400">The dispatcher is off, so this will sit queued until the rig runs.</span>
+        )}
         <button
           onClick={handleApprove}
-          disabled={isPending}
+          disabled={isPending || builder === ''}
           className="rounded bg-green-700/60 px-3 py-1 text-[11px] text-green-100 hover:bg-green-700/80 disabled:opacity-40"
         >
           {isPending ? 'Approving…' : 'Approve plan'}
