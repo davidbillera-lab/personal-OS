@@ -15,7 +15,7 @@ vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
 import {
   BINARY_LIST_MAX, boundedDb, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
 } from '@/lib/cloud-build'
-import { gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
+import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { BASE, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
 const ID = uid(1)
@@ -85,7 +85,12 @@ describe('item 2: NOTES with a closing fence, an @name, a link and Telegram form
 // ---- item 5: review-input cases ------------------------------------------------------------------------------------------
 
 describe('item 5: binaries and text the reviewer cannot check', () => {
-  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+  // A real PNG header (built from bytes: global git excludes drop fixture files): 180x180, then `tail` as the rest of the file.
+  const pngOf = (w = 180, h = 180, tail = Buffer.alloc(9)) => {
+    const dim = Buffer.alloc(8); dim.writeUInt32BE(w, 0); dim.writeUInt32BE(h, 4)
+    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]), Buffer.from('IHDR'), dim, tail])
+  }
+  const PNG = pngOf()
   const addBinary = (r: Rig, path: string, bytes: Buffer) => {
     const sha = gitBlobSha(bytes)
     r.g.blobs.set(sha, bytes)
@@ -99,19 +104,92 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.seedBuild()
     const sha = addBinary(r, 'public/logo.png', PNG)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    const line = `binary, not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha}`
+    const line = `binary, checked by the pipeline (PNG, 180x180, ${PNG.length} bytes), not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha}`
     expect(r.qc.calls).toHaveLength(1)
     expect(r.qc.calls[0].diff).toContain(line)
     expect(r.qc.calls[0].diff).toContain('NOT reviewed')
+    expect(r.qc.calls[0].diff).toContain('checked by the pipeline')
     expect(r.qc.calls[0].diff.startsWith(r.g.diff as string)).toBe(true) // the real diff is untouched; the list is appended
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (1)')
     expect(body).toContain(line)
-    expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha }])
+    expect(body).toContain('also checked by the pipeline (file type, image size)')
+    expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
     // the card and the ping carry the count and a pointer (never a clipped list); the full list is in the PR and cloud_qc
     expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
     expect(r.sent[0]).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
-    expect(r.g.calls.blobs).not.toContain(sha) // proven by blob id and mode, no content read
+    expect(r.g.calls.blobs).toContain(sha) // read once for the pipeline's own type and size check
+  })
+
+  it('an image whose bytes are not what its name says is blocked with the file named, and the reviewer is not paid for', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'public/logo.png', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/logo.png has a .png name but its contents are not a PNG image')
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+  })
+
+  it('an empty file named .png is not a binary block in the diff but is still checked, and blocks', async () => {
+    const r = rig()
+    r.seedBuild()
+    setHead(r, [...headTree(), ent('public/empty.png', EMPTY_BLOB_SHA)])
+    r.g.blobs.set(EMPTY_BLOB_SHA, Buffer.alloc(0))
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/empty.png b/public/empty.png\nnew file mode 100644\nindex 0000000..e69de29\n`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/empty.png has a .png name but its contents are not a PNG image')
+    expect(r.qc.calls).toEqual([])
+  })
+
+  it('more than 20 images blocks before any is read; an image over 5 MB blocks after its read', async () => {
+    const r = rig()
+    r.seedBuild()
+    const ents = addMany(r, Array.from({ length: 21 }, (_, i) => `public/i${i}.png`))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe('This change adds or changes 21 binary files; the pipeline checks at most 20. Split it into smaller requests.')
+    expect(ents.some(e => r.g.calls.blobs.includes(e.sha))).toBe(false) // none of the images was read
+    expect(r.qc.calls).toEqual([])
+
+    const r2 = rig()
+    r2.seedBuild()
+    addBinary(r2, 'public/big.png', pngOf(10, 10, Buffer.alloc(5 * 1024 * 1024)))
+    expect(await fin(r2)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r2.row(ID).cloud_outcome.reason).toBe('File public/big.png is over 5 MB; keep large files out of the repo or split the request.')
+    expect(r2.qc.calls).toEqual([])
+  })
+
+  it('a failed image read defers the run; it never blocks, and the reviewer is not paid for', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'public/logo.png', PNG)
+    const blob = r.github.blob
+    r.github.blob = async (repo: string, sha: string, t: number) => { throw new Error('github down') }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    expect(r.row(ID).cloud_outcome).toBeNull()
+    expect(r.qc.calls).toEqual([])
+    r.github.blob = blob
+    r.tick(60_000)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+  })
+
+  it('an old saved review whose binary notes have no type or size still lists them and opens the PR the old way', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'public/logo.png', PNG)
+    const write = r.github.write
+    r.github.write = async (op: any, ctx: any, t: number) => { if (op.kind === 'open_draft_pr') throw new Error('github down'); return write(op, ctx, t) }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    r.github.write = write
+    // strip the new fields from the saved note, as a review saved before this check would have
+    const qc = r.row(ID).cloud_qc
+    qc.binaries = qc.binaries.map((b: any) => ({ path: b.path, mode: b.mode, old_blob: b.old_blob, new_blob: b.new_blob }))
+    r.tick(60_000)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const body = r.g.prs[0].body!
+    expect(body).toContain('checked by blob id and mode only')
+    expect(body).toContain('binary, not reviewed: public/logo.png')
+    expect(body).not.toContain('checked by the pipeline')
   })
 
   it('a replay after the verdict (PR written later) still lists the binary, from the saved review', async () => {
@@ -125,7 +203,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r.qc.calls).toHaveLength(1) // the reviewer ran once
-    expect(r.g.prs[0].body).toContain('binary, not reviewed: public/logo.png')
+    expect(r.g.prs[0].body).toContain('binary, checked by the pipeline (PNG, 180x180, 33 bytes), not reviewed: public/logo.png')
   })
 
   // B1 (CodexQC round 1 on #57): the disclosure is complete, never clipped, or the build blocks.
@@ -133,7 +211,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     const ents: any[] = []
     let diff = diffOf(['lib/a.ts'])
     paths.forEach((path, i) => {
-      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, i & 255, i >> 8])
+      const bytes = pngOf(10 + i, 10, Buffer.from([i & 255, i >> 8, 0, 0, 0, 0, 0, 0, 0]))
       const sha = gitBlobSha(bytes)
       r.g.blobs.set(sha, bytes)
       ents.push(ent(path, sha))
@@ -147,17 +225,17 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
   it('B1: enough binaries to pass 2,000 characters: the PR body, the reviewer and cloud_qc carry every entry, the last one in full', async () => {
     const r = rig()
     r.seedBuild()
-    const paths = Array.from({ length: 30 }, (_, i) => `public/images/generated/banner-large-${String(i).padStart(3, '0')}.png`)
+    const paths = Array.from({ length: 20 }, (_, i) => `public/images/generated/banner-large-${String(i).padStart(3, '0')}.png`)
     const ents = addMany(r, paths)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    const lastLine = `binary, not reviewed: ${paths[29]}, mode 100644, base blob none -> head blob ${ents[29].sha}`
+    const lastLine = `binary, checked by the pipeline (PNG, 29x10, 33 bytes), not reviewed: ${paths[19]}, mode 100644, base blob none -> head blob ${ents[19].sha}`
     const body = r.g.prs[0].body!
-    expect(body).toContain('Binary files NOT reviewed (30)')
+    expect(body).toContain('Binary files NOT reviewed (20)')
     expect(body).toContain(lastLine)
     expect(body.length).toBeLessThan(65_536)
     expect(r.qc.calls[0].diff).toContain(lastLine)
-    expect(r.row(ID).cloud_qc.binaries).toHaveLength(30)
-    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (30); the complete list is in the PR description.') // a count and a pointer, no clipped list
+    expect(r.row(ID).cloud_qc.binaries).toHaveLength(20)
+    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (20); the complete list is in the PR description.') // a count and a pointer, no clipped list
   })
 
   it('B1: a list too long to show in full blocks with a plain reason, before the reviewer is paid and before any PR', async () => {

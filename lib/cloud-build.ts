@@ -9,7 +9,7 @@ import {
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
 import {
-  EMPTY_BLOB_SHA, binaryLine, binaryModeReason, binaryNotAllowedReason, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  EMPTY_BLOB_SHA, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
 import { cleanEnv } from '@/lib/env-clean'
@@ -1084,6 +1084,47 @@ export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
   return n <= BINARY_LIST_MAX ? null : `This change adds or changes ${binaries.length} binary files and the list of them is too long to show in full in the pull request (${n.toLocaleString('en-US')} characters, limit ${BINARY_LIST_MAX.toLocaleString('en-US')}), so the merge owner could not see every one; split it into smaller requests`
 }
 
+// The pipeline's own look at every image and font with contents at the head (lib/review-diff.ts inspectBinary), before the
+// reviewer is paid for. Caps: 20 files (checked before any read) and 5 MB each. A refusal is a block with a reason naming
+// the file. A failed or timed-out read is infrastructure, never an answer: it throws, so the run defers.
+// Covers every allowlisted-extension path with a head blob, not only the ones git printed as binary: an empty or text file
+// named .png is not a binary block in the diff, but its bytes must match its extension all the same.
+export const MAX_CHECKED_BINARIES = 20
+export const MAX_BINARY_BYTES = 5 * 1024 * 1024
+export const BINARY_READ_CONCURRENCY = 4
+export async function checkBinaries(
+  paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>,
+): Promise<{ ok: true; binaries: BinaryNote[]; checked: number } | { ok: false; reason: string }> {
+  const todo = paths.filter(c => c.new_sha && isReviewBinaryAllowed(c.path)).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
+  if (todo.length > MAX_CHECKED_BINARIES) return { ok: false, reason: `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.` }
+  // minimal: a blob is read whole (readBlob verifies length and sha), so one oversized file is downloaded before the size
+  // block. Upgrade path: read sizes from the tree first.
+  const bytes: Buffer[] = new Array(todo.length)
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(BINARY_READ_CONCURRENCY, todo.length) }, async () => {
+    while (next < todo.length) { const i = next++; bytes[i] = await read(todo[i].new_sha!) }
+  }))
+  const found = new Map<string, ReturnType<typeof inspectBinary> & { ok: true }>()
+  for (let i = 0; i < todo.length; i++) {
+    const shown = todo[i].path.replace(/[^ -~]/g, '?').slice(0, 120)
+    if (bytes[i].length > MAX_BINARY_BYTES) return { ok: false, reason: `File ${shown} is over 5 MB; keep large files out of the repo or split the request.` }
+    const r = inspectBinary(todo[i].path, bytes[i])
+    if (!r.ok) return { ok: false, reason: r.reason }
+    found.set(todo[i].path, r)
+  }
+  return {
+    ok: true, checked: todo.length,
+    binaries: binaries.map(b => {
+      const r = found.get(b.path)
+      return r ? { ...b, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes } : b
+    }),
+  }
+}
+
+const binaryHeading = (binaries: BinaryNote[]): string => binaries.some(binaryChecked)
+  ? `Binary files NOT reviewed (${binaries.length}); CodexQC was told so. They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (file type, image size):`
+  : `Binary files NOT reviewed (${binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`
+
 const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[]; replaces?: string | null; contains?: boolean }) => [
   `Opened by a Mission Control cloud build. Request: \`${a.id}\``,
   `Reviewed commit: \`${a.headSha}\``,
@@ -1092,7 +1133,7 @@ const prBody = (a: { id: string; title: string | null; verdict: string; headSha:
   ...(a.replaces ? [a.contains
     ? `Replaces the first attempt's draft PR: ${a.replaces}. Close that one; this PR contains its commits.`
     : `Follows up on the first attempt's draft PR: ${a.replaces}. This PR is NOT confirmed to contain its reviewed commit; check before closing that one.`] : []),
-  ...(a.binaries.length ? ['', `Binary files NOT reviewed (${a.binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`, fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
+  ...(a.binaries.length ? ['', binaryHeading(a.binaries), fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
   fenceForGitHub(`Title: ${oneLine(a.title ?? '', 200)}\n${agentText({ testsCommand: a.summary.testsCommand, changed: a.summary.changed, notes: a.summary.notes })}`),
@@ -1244,15 +1285,20 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       await mustWrite(sb, row.id, lease, { cloud_review_input: checkpoint })
     }
     if (!row.task_id) return block("QC didn't complete (no task linked to this request)", kept)
-    // Re-check admission right before the reviewer is paid for, so a verdict is never bought and then lost for lack of
-    // time to save it. Defer (never an outcome); the next run reads the diff again and, with the checkpoint, goes straight here.
-    if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
-    // Image and font binaries have no text to review: the reviewer is told exactly which files it did not see.
+    // Image and font binaries have no text to review: the pipeline checks each one itself (type and size), and the reviewer
+    // is told exactly which files it did not see.
     binaries = listBinaries(diff, paths)
     const tooLong = binaryListTooLong(binaries)
     if (tooLong) return block(tooLong, kept)
+    // The reads end by the admission point (an OutOfTime here defers; the proof is checkpointed, so the next run comes
+    // straight back), and the admission is re-checked after them, right before the reviewer is paid for, so a verdict is
+    // never bought and then lost for lack of time to save it. Defer (never an outcome).
+    const looked = await checkBinaries(paths, binaries, sha => gh.blob(repo, sha, budget(deps, verifyBy)))
+    if (!looked.ok) return block(looked.reason, kept)
+    binaries = looked.binaries
+    if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     const reviewerDiff = binaries.length
-      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\nBinary files in this change, NOT reviewed (checked by blob id and mode only):\n${binaries.map(binaryLine).join('\n')}\n`
+      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? 'Binary files in this change, checked by the pipeline (blob id, mode, file type, image size) and NOT reviewed:' : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`
       : diff
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
