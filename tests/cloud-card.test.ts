@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { cloudCardView, CONSOLE_SESSIONS_URL } from '@/lib/cloud-card'
+import { cloudCardView, fixRoundNote, CONSOLE_SESSIONS_URL } from '@/lib/cloud-card'
 
 const base = { cloud_start_claimed_at: '2026-11-29T10:00:00Z' }
 
@@ -56,5 +56,26 @@ describe('cloudCardView', () => {
     const v = cloudCardView({ ...base, status: 'failed', cloud_outcome: { status: 'failed', reason: 'The agent session ended with an error.' }, cloud_cost_cents: 88 })!
     expect(v.reason).toBe('The agent session ended with an error.')
     expect(v.cost).toBe('$0.88')
+  })
+})
+
+describe('fixRoundNote (outcome of Send fixes back, from the child alone)', () => {
+  const fix = { fix_of_request_id: 'p1' }
+  it('is null for a request that is not a fix round', () => {
+    expect(fixRoundNote({ status: 'submitted' })).toBeNull()
+  })
+  it('created but not started: tells the owner to approve it', () => {
+    expect(fixRoundNote({ ...fix, status: 'submitted' })).toMatch(/not started.*Approve/)
+  })
+  it('started: session saved', () => {
+    expect(fixRoundNote({ ...fix, ...base, status: 'in_progress', cloud_session_id: 's1' })).toBe('Fix round started.')
+  })
+  it('start pending: claim saved, no session, no outcome', () => {
+    expect(fixRoundNote({ ...fix, ...base, status: 'in_progress' })).toMatch(/pending confirmation/)
+  })
+  it('start failed: shows the reason and that a new request is needed', () => {
+    const n = fixRoundNote({ ...fix, ...base, status: 'blocked', cloud_outcome: { reason: 'no approved repo' } })
+    expect(n).toMatch(/did not start: no approved repo/)
+    expect(n).toMatch(/new request/)
   })
 })

@@ -60,3 +60,15 @@ export function cloudCardView(r: CloudCardInput): CloudCardView | null {
     reason: text(outcome?.reason),
   }
 }
+
+// Where "Send fixes back" ended up, read from the child request alone so it survives the parent card leaving
+// awaiting_approval. null = nothing to add (not a fix round, or the build is past its start).
+export function fixRoundNote(r: Pick<CloudCardInput, 'status' | 'cloud_start_claimed_at' | 'cloud_session_id' | 'cloud_outcome'> & { fix_of_request_id?: string | null }): string | null {
+  if (!r.fix_of_request_id) return null
+  if (r.status === 'submitted' && !r.cloud_start_claimed_at) return 'Fix round created but not started. Approve it with Claude (cloud) below to start it.'
+  if (!r.cloud_start_claimed_at || r.cloud_session_id) return r.cloud_session_id && r.status === 'in_progress' ? 'Fix round started.' : null
+  const reason = typeof r.cloud_outcome?.reason === 'string' && r.cloud_outcome.reason.trim() ? `: ${r.cloud_outcome.reason}` : ''
+  if (r.cloud_outcome || r.status === 'blocked' || r.status === 'failed') return `Fix round created, but the cloud build did not start${reason}. Its one attempt is closed; start a new request from the task.`
+  if (r.status === 'in_progress') return 'Fix round created; the cloud start is pending confirmation (recovery will settle it).'
+  return null
+}

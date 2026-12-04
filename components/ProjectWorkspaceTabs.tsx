@@ -30,7 +30,7 @@ import {
   type LinkedRequest,
   type TaskRoute,
 } from '@/lib/task-request'
-import { cloudCardView } from '@/lib/cloud-card'
+import { cloudCardView, fixRoundNote } from '@/lib/cloud-card'
 import { qcReportMeta, type QcVerdict } from '@/lib/qc-verdict'
 import { ProjectChat } from '@/components/ProjectChat'
 import { ProjectGraph } from '@/components/ProjectGraph'
@@ -924,14 +924,12 @@ function SendFixesBack({ request, projectId }: { request: LinkedRequest; project
   const [note, setNote] = useState('')
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  // Only a refusal is local state (the parent stays here). Anything that created the child shows on the CHILD's card, from its saved state.
   function handleSend() {
     setError(null)
-    setNotice(null)
     startTransition(async () => {
       const res = await sendFixesBack({ id: request.id, projectId, expectedUpdatedAt: request.updated_at, note })
       if (!res.ok) setError(res.error)
-      else if (res.pending) setNotice(res.pending)
       else setOpen(false)
     })
   }
@@ -944,7 +942,7 @@ function SendFixesBack({ request, projectId }: { request: LinkedRequest; project
       ) : (
         <>
           <p className="text-[11px] text-amber-300">
-            Starts a second cloud build (up to $5) from the reviewed commit, with the review&apos;s findings. The current draft PR stays open; close it once the new one is up.
+            Starts a second cloud build (up to $5) from the reviewed commit, with the review&apos;s findings. Keep the current draft PR open; close it only after the new PR says it contains the first attempt's commits.
           </p>
           <textarea
             value={note}
@@ -965,7 +963,6 @@ function SendFixesBack({ request, projectId }: { request: LinkedRequest; project
         </>
       )}
       {error && <p role="alert" className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">{error}</p>}
-      {notice && <p role="status" className="text-[11px] text-amber-300 bg-amber-900/20 rounded px-2 py-1">{notice}</p>}
     </div>
   )
 }
@@ -996,6 +993,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
         </a>
       )}
       {request.fix_of_request_id && <p className="text-[11px] text-gray-400">Fix round of request <span className="font-mono">{request.fix_of_request_id.slice(0, 8)}</span></p>}
+      {fixRoundNote(request) && <p role="status" className="text-[11px] text-amber-300">{fixRoundNote(request)}</p>}
       <CloudBuildInfo request={request} />
       {request.status === 'submitted' && request.assigned_to === 'hermes' && !request.plan && (
         <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1.5">
