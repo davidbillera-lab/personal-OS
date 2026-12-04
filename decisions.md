@@ -1074,3 +1074,20 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Stop-loss:** one PR, at most two build sessions. If the first two real fix rounds both need a manual push or come back FIX-FIRST again, reassess.
 
 **Made by:** David ("go"), on Claude's recommendation.
+
+## 2026-12-04 — The cloud pipeline checks images and fonts itself; the reviewer is told they are out of its scope
+
+**Decision:** Before CodexQC runs on a cloud build, the finisher reads each image or font the change adds or edits and checks that its bytes match its extension (and, for images, reads the dimensions). A mismatch blocks the build. The reviewer's system prompt (cloud mode only) says how many such files the pipeline checked and that it must not return FIX-FIRST or RECONSIDER because of them. The PR body shows the type, dimensions and size. Spec: `specs/2026-12-04-mc-image-check.md`.
+
+**Reasoning:**
+- Every image PR came back FIX-FIRST only because a text reviewer can't see images (friction 6; PR #65 needed a hand-decoded PNG). That verdict carried no information.
+- A prompt-only fix would let a misnamed file (say, a script named `.png`) through as "out of scope". The byte check closes that, at no model cost.
+- The rule goes in the trusted system prompt as a count, not in the diff appendix, because file paths are agent-controlled.
+
+**Trade-off:**
+- A valid header doesn't make a file safe; the extension allowlist, mode 100644 and "nothing loads a file by its name" stay the safety boundary.
+- Misnamed or corrupt images now block the build. Caps of 20 binaries and 5 MB each mean big asset sets must be split.
+
+**Stop-loss:** one PR, one build session. If the first two image builds still come back FIX-FIRST because of the image, reassess.
+
+**Made by:** David ("B go"), on Claude's recommendation.
