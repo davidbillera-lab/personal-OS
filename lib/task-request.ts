@@ -31,6 +31,7 @@ export type LinkedRequest = {
   plan_by: string | null
   updated_at: string
   cloud_start_claimed_at?: string | null
+  fix_of_request_id?: string | null // set on a fix round (migration 037)
   // Cloud-build fields (lib/cloud-card.ts shapes them for the card); absent on non-cloud rows.
   cloud_session_id?: string | null
   cloud_pr_url?: string | null

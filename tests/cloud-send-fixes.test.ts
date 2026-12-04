@@ -1,0 +1,150 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- loose fakes in tests */
+// "Send fixes back" piece 3 (spec 2026-12-03): the sendFixesBack action. The RPC itself is covered by cloud-fix-round-pg.test.ts.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const PARENT = '0b7c2b1e-4c1a-4f7e-9d2a-1f3e5a7c9b11'
+const CHILD = '2b7c2b1e-4c1a-4f7e-9d2a-1f3e5a7c9b22'
+const SHA = 'c'.repeat(40)
+
+const h = vi.hoisted(() => ({
+  ops: [] as Array<{ table: string; op: string; payload?: Record<string, any>; filters: Array<[string, unknown]> }>,
+  rows: {} as Record<string, Record<string, any>>,
+  rpc: vi.fn(),
+  create: vi.fn(),
+  owner: { ok: true },
+}))
+
+vi.mock('@anthropic-ai/sdk', () => ({ default: class { beta = { sessions: { create: h.create } } } }))
+vi.mock('@/lib/owner', () => ({ requireOwner: async () => { if (!h.owner.ok) throw new Error('no') } }))
+vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
+vi.mock('@/lib/models/router', () => ({ routeTask: vi.fn() }))
+vi.mock('@/lib/classify', () => ({ classifyBrainDump: vi.fn() }))
+vi.mock('@/lib/vault', () => ({ captureToVault: vi.fn() }))
+vi.mock('@/lib/codex-qc', () => ({ runCodexQCCore: vi.fn(), rerunCodexQCCore: vi.fn() }))
+vi.mock('@/lib/github', () => ({ fetchGitHubPrDiff: vi.fn(), parsePrUrl: vi.fn() }))
+vi.mock('@/lib/supabase', () => ({
+  createAdminSupabaseClient: () => ({
+    rpc: (...a: unknown[]) => h.rpc(...a),
+    from: (table: string) => {
+      const op = { table, op: 'select', payload: undefined as Record<string, any> | undefined, filters: [] as Array<[string, unknown]> }
+      const run = () => {
+        h.ops.push(op)
+        const id = op.filters.find(f => f[0] === 'id')?.[1] as string | undefined
+        if (table === 'mc_requests' && op.op === 'select') return Promise.resolve({ data: id && h.rows[id] ? { ...h.rows[id] } : null, error: null })
+        if (table === 'projects') return Promise.resolve({ data: { repo_url: 'https://github.com/davidbillera-lab/personal-OS' }, error: null })
+        if (table === 'mc_requests' && op.op === 'update' && id && h.rows[id]) { Object.assign(h.rows[id], op.payload); return Promise.resolve({ data: { id }, error: null }) }
+        return Promise.resolve({ data: null, error: null })
+      }
+      const b: Record<string, unknown> = {
+        select: () => b,
+        insert: (p: Record<string, any>) => { op.op = 'insert'; op.payload = p; return b },
+        update: (p: Record<string, any>) => { op.op = 'update'; op.payload = p; return b },
+        eq: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
+        is: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
+        not: (c: string, _o: string, v: unknown) => { op.filters.push([c, v]); return b },
+        or: (v: string) => { op.filters.push(['or', v]); return b },
+        abortSignal: () => b,
+        maybeSingle: run,
+        then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),
+      }
+      return b
+    },
+  }),
+}))
+
+import { sendFixesBack } from '../app/(app)/projects/[id]/actions'
+
+const READY_ENV: Record<string, string> = {
+  CLOUD_BUILD_ENABLED: 'true',
+  CLOUD_BUILD_ANTHROPIC_API_KEY: 'k1',
+  CLOUD_BUILD_GITHUB_TOKEN: 'k2',
+  CLOUD_BUILD_REVIEW_TOKEN: 'k3',
+  CLOUD_BUILD_AGENT_ID: 'agent_1',
+  CLOUD_BUILD_ENVIRONMENT_ID: 'env_1',
+  CLOUD_BUILD_WEBHOOK_SECRET: 'k4',
+  CLOUD_BUILD_REPOS: 'davidbillera-lab/personal-OS',
+}
+const stubReady = () => { for (const [k, v] of Object.entries(READY_ENV)) vi.stubEnv(k, v) }
+const input = (over: Record<string, unknown> = {}) => ({ id: PARENT, projectId: 'proj-1', expectedUpdatedAt: 'u1', note: 'tighten it', ...over })
+
+beforeEach(() => {
+  h.ops.length = 0
+  h.owner.ok = true
+  h.rpc.mockReset()
+  h.create.mockReset()
+  h.rpc.mockImplementation(async () => ({ data: CHILD, error: null }))
+  h.rows = {
+    [PARENT]: {
+      id: PARENT, status: 'awaiting_approval', updated_at: 'u1', cloud_repo: 'davidbillera-lab/personal-OS', fix_of_request_id: null,
+      cloud_head_sha: SHA, cloud_qc: { head_sha: SHA, verdict: 'FIX-FIRST', notes: 'Fix the null check' },
+    },
+    [CHILD]: {
+      id: CHILD, task_id: 'task-1', project_id: 'proj-1', status: 'submitted', updated_at: 'c1', assigned_to: 'hermes', phase: 'planned',
+      plan: '1. do it', plan_by: 'mc-fix-round', plan_submitted_at: 'x', title: 'T (fix round)', request_text: 'R', fix_of_request_id: PARENT,
+      cloud_start_claimed_at: null, cloud_session_id: null, cloud_outcome: null,
+    },
+  }
+  for (const k of Object.keys(READY_ENV)) vi.stubEnv(k, '')
+  vi.stubEnv('TELEGRAM_BOT_TOKEN', '')
+  vi.stubEnv('TELEGRAM_CHAT_ID', '')
+})
+afterEach(() => vi.unstubAllEnvs())
+
+describe('sendFixesBack', () => {
+  const refusals: Array<[string, () => void, string | RegExp]> = [
+    ['a non-owner', () => { h.owner.ok = false }, 'Not authorized'],
+    ['a request that is not awaiting approval', () => { h.rows[PARENT].status = 'completed' }, /FIX-FIRST/],
+    ['a build that did not come back FIX-FIRST', () => { h.rows[PARENT].cloud_qc.verdict = 'SHIP' }, /FIX-FIRST/],
+    ['a fix round itself', () => { h.rows[PARENT].fix_of_request_id = '1'.repeat(8) }, /no further round/],
+    ['a stale page', () => { h.rows[PARENT].updated_at = 'u2' }, /changed|refresh/i],
+    ['a build whose repo is off the allowlist', () => { h.rows[PARENT].cloud_repo = 'someone/else' }, /allowlist/],
+    ['cloud builds not set up', () => { for (const k of Object.keys(READY_ENV)) vi.stubEnv(k, '') }, "Cloud builds aren't set up yet"],
+    ['a note over 2,000 characters', () => { /* via input */ }, /too long/],
+  ]
+  it.each(refusals)('refuses %s and calls no RPC', async (name, arrange, msg) => {
+    stubReady()
+    arrange()
+    const res = await sendFixesBack(input(name.startsWith('a note') ? { note: 'x'.repeat(2001) } : {}))
+    expect(res).toMatchObject({ ok: false })
+    expect((res as { error: string }).error).toMatch(msg instanceof RegExp ? msg : new RegExp(msg))
+    expect(h.rpc).not.toHaveBeenCalled()
+    expect(h.create).not.toHaveBeenCalled()
+  })
+
+  it('on success calls the RPC, then approves the child with claude_cloud and starts it', async () => {
+    stubReady()
+    h.create.mockResolvedValue({ id: 'sesn_1' })
+    expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
+    expect(h.rpc).toHaveBeenCalledWith('mc_start_fix_round', { p_parent: PARENT, p_expected_updated_at: 'u1', p_owner_note: 'tighten it' })
+    const claim = h.ops.find(o => o.table === 'mc_requests' && o.op === 'update')!
+    expect(claim.payload).toMatchObject({ status: 'in_progress', assigned_to: 'claude', cloud_repo: 'davidbillera-lab/personal-OS' })
+    expect(claim.filters).toEqual(expect.arrayContaining([['id', CHILD], ['status', 'submitted'], ['updated_at', 'c1']]))
+    expect(h.create).toHaveBeenCalledTimes(1)
+    const body = h.create.mock.calls[0][0]
+    expect(body.resources[0].checkout).toEqual({ type: 'commit', sha: SHA })
+    expect(h.rows[CHILD].cloud_session_id).toBe('sesn_1')
+  })
+
+  it('an unclear start is reported as pending, not as a failure', async () => {
+    stubReady()
+    h.create.mockRejectedValue(Object.assign(new Error('boom'), { status: 503 }))
+    expect(await sendFixesBack(input())).toMatchObject({ ok: true, requestId: CHILD, pending: expect.stringContaining('pending') })
+  })
+
+  it('a refused or blocked start says the fix round was created but did not start', async () => {
+    stubReady()
+    h.create.mockRejectedValue(Object.assign(new Error('bad request'), { status: 400 }))
+    const res = await sendFixesBack(input())
+    expect(res).toMatchObject({ ok: false })
+    expect((res as { error: string }).error).toMatch(/^Fix round created but did not start: .*approve it with Claude \(cloud\) to retry\.$/)
+  })
+
+  it('a refusal from the RPC is shown, and a unique violation says the build already has a fix round', async () => {
+    stubReady()
+    h.rpc.mockResolvedValueOnce({ data: null, error: { message: 'Only a FIX-FIRST build can be sent back for fixes.' } })
+    expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'Only a FIX-FIRST build can be sent back for fixes.' })
+    h.rpc.mockResolvedValueOnce({ data: null, error: { code: '23505', message: 'duplicate key value' } })
+    expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'This build already has a fix round.' })
+    expect(h.create).not.toHaveBeenCalled()
+  })
+})

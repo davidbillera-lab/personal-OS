@@ -16,6 +16,7 @@ import {
   archiveProject,
   sendTaskToAgent,
   approvePlan,
+  sendFixesBack,
   draftPlan,
   retryCloudFinish,
   type RepoEntry,
@@ -917,7 +918,60 @@ function CloudBuildInfo({ request }: { request: LinkedRequest }) {
   )
 }
 
+// Cloud build came back FIX-FIRST: one more build from the reviewed commit, with the review's findings (spec 2026-12-03).
+function SendFixesBack({ request, projectId }: { request: LinkedRequest; projectId: string }) {
+  const [open, setOpen] = useState(false)
+  const [note, setNote] = useState('')
+  const [isPending, startTransition] = useTransition()
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  function handleSend() {
+    setError(null)
+    setNotice(null)
+    startTransition(async () => {
+      const res = await sendFixesBack({ id: request.id, projectId, expectedUpdatedAt: request.updated_at, note })
+      if (!res.ok) setError(res.error)
+      else if (res.pending) setNotice(res.pending)
+      else setOpen(false)
+    })
+  }
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1.5">
+      {!open ? (
+        <button onClick={() => setOpen(true)} className="self-start rounded bg-amber-700/50 px-3 py-1 text-[11px] text-amber-100 hover:bg-amber-700/70">
+          Send fixes back
+        </button>
+      ) : (
+        <>
+          <p className="text-[11px] text-amber-300">
+            Starts a second cloud build (up to $5) from the reviewed commit, with the review&apos;s findings. The current draft PR stays open; close it once the new one is up.
+          </p>
+          <textarea
+            value={note}
+            onChange={e => setNote(e.target.value)}
+            disabled={isPending}
+            maxLength={2000}
+            rows={3}
+            aria-label="Note for the fix round (optional)"
+            placeholder="Optional note for the fix round"
+            className="rounded border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-gray-200 disabled:opacity-50"
+          />
+          <div className="flex items-center gap-2">
+            <button onClick={handleSend} disabled={isPending} className="rounded bg-green-700/60 px-3 py-1 text-[11px] text-green-100 hover:bg-green-700/80 disabled:opacity-40">
+              {isPending ? 'Starting…' : 'Start fix round'}
+            </button>
+            <button onClick={() => setOpen(false)} disabled={isPending} className="text-[11px] text-gray-400 hover:text-gray-200">Cancel</button>
+          </div>
+        </>
+      )}
+      {error && <p role="alert" className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">{error}</p>}
+      {notice && <p role="status" className="text-[11px] text-amber-300 bg-amber-900/20 rounded px-2 py-1">{notice}</p>}
+    </div>
+  )
+}
+
 function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; projectId: string }) {
+  const cloudReady = useContext(CloudReadyContext)
   const prUrl = request.status === 'completed' ? firstPrUrl(request.artifact_refs) : null
   const planReady = request.status === 'submitted' && request.phase === 'planned' && !!request.plan
   return (
@@ -941,6 +995,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
           View PR →
         </a>
       )}
+      {request.fix_of_request_id && <p className="text-[11px] text-gray-400">Fix round of request <span className="font-mono">{request.fix_of_request_id.slice(0, 8)}</span></p>}
       <CloudBuildInfo request={request} />
       {request.status === 'submitted' && request.assigned_to === 'hermes' && !request.plan && (
         <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1.5">
@@ -948,6 +1003,9 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
         </div>
       )}
       {planReady && <PlanApproval request={request} projectId={projectId} />}
+      {request.status === 'awaiting_approval' && request.cloud_qc?.verdict === 'FIX-FIRST' && !request.fix_of_request_id && cloudReady && (
+        <SendFixesBack request={request} projectId={projectId} />
+      )}
       {request.status === 'in_progress' && !!request.cloud_start_claimed_at && <RetryFinish request={request} projectId={projectId} />}
     </div>
   )

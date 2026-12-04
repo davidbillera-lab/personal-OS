@@ -8,9 +8,9 @@ export const DONE_CARD_LIMIT = 50
 export const REQUEST_ROW_LIMIT = 500
 export const LEDGER_ROW_LIMIT = 2000
 
-export const OPEN_REQUEST_COLUMNS = 'id, task_id, status, phase, assigned_to, latest_progress, blocker, result_summary, artifact_refs, plan_submitted_at, plan, plan_by, updated_at, cloud_start_claimed_at, cloud_session_id, cloud_pr_url, cloud_qc, cloud_outcome'
+export const OPEN_REQUEST_COLUMNS = 'id, task_id, status, phase, assigned_to, latest_progress, blocker, result_summary, artifact_refs, plan_submitted_at, plan, plan_by, updated_at, cloud_start_claimed_at, cloud_session_id, cloud_pr_url, cloud_qc, cloud_outcome, fix_of_request_id'
 // Done cards render only lib/cloud-card.ts fields, so they get only those (no plans, no artifact refs).
-export const DONE_REQUEST_COLUMNS = 'id, task_id, status, updated_at, cloud_start_claimed_at, cloud_session_id, cloud_pr_url, cloud_qc, cloud_outcome'
+export const DONE_REQUEST_COLUMNS = 'id, task_id, status, updated_at, cloud_start_claimed_at, cloud_session_id, cloud_pr_url, cloud_qc, cloud_outcome, fix_of_request_id'
 
 export const LOAD_NOTE = "Some build history didn't load. Cloud build details below may be missing; refresh to retry."
 
