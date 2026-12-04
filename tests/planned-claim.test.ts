@@ -22,6 +22,10 @@ describe('isClaimablePlanned', () => {
     expect(isClaimablePlanned({ ...PLANNED_ROW, phase: 'building' }, true)).toBe(false)
   })
 
+  it('flag on -> never eligible for a fix-round child', () => {
+    expect(isClaimablePlanned({ ...PLANNED_ROW, fix_of_request_id: 'p1' }, true)).toBe(false)
+  })
+
   it('flag on -> not eligible when plan is null', () => {
     expect(isClaimablePlanned({ ...PLANNED_ROW, plan: null }, true)).toBe(false)
   })

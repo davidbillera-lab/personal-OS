@@ -241,7 +241,7 @@ describe('planOwnerApprovePlan', () => {
     it('refuses any builder once a cloud start was claimed (one attempt per request)', () => {
       for (const b of ['codex', 'claude', 'claude_cloud']) {
         const p = planOwnerApprovePlan({ ...cloudRow, cloud_start_claimed_at: NOW.toISOString() }, b)
-        expect(p).toEqual({ ok: false, reason: 'Cloud builds are one attempt per request; submit a new request to retry' })
+        expect(p).toEqual({ ok: false, reason: 'Cloud builds are one attempt per request; to retry, close this request on the Queue page, then start a new request from the task' })
       }
     })
     it('refuses a cloud approval with no approved repo', () => {

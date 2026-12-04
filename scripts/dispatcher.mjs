@@ -213,7 +213,7 @@ async function claimPlannedOne(sb) {
   if (!CLAIM_PLANNED) return null // defense-in-depth; tick() already guards this before calling
   const { data: candidates, error: selErr } = await sb
     .from('mc_requests').select('*')
-    .eq('status', 'submitted').eq('phase', 'planned').not('plan', 'is', null)
+    .eq('status', 'submitted').eq('phase', 'planned').not('plan', 'is', null).is('fix_of_request_id', null)
     .or(DISPATCHER_ROW_FILTER)
     .order('created_at', { ascending: true }).limit(1)
   if (selErr) throw new Error(`claim(planned) select failed: ${selErr.message}`)
@@ -230,6 +230,7 @@ async function claimPlannedOne(sb) {
     .update({ status: 'claimed', assigned_to: 'claude', phase: 'building', attempt_id: attemptId, updated_at: nowISO() })
     .eq('id', candidate.id).eq('status', 'submitted').eq('phase', 'planned') // conditional: 0 rows ⇒ already claimed
     .eq('updated_at', candidate.updated_at) // version token (migration 029)
+    .is('fix_of_request_id', null)
     .or(DISPATCHER_ROW_FILTER)
     .select('*').maybeSingle()
   if (updErr) throw new Error(`claim(planned) update failed: ${updErr.message}`)
