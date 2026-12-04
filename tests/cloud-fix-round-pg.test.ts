@@ -96,7 +96,8 @@ describe('migration 037 against a real Postgres', { timeout: 90_000 }, () => {
     expect(() => psql(call(child))).toThrow(/no further round/)
   })
 
-  it.each([
+  // A plain loop, not it.each: it.each passes no TestContext, so the no-Docker skip would call skip on undefined.
+  for (const [label, mutate, msg, at] of [
     ['wrong status', `UPDATE mc_requests SET status = 'completed' WHERE id = '${P}'`, /not waiting for review/, undefined],
     ['stale updated_at', '', /changed since the page loaded/, `'2001-01-01'`],
     ['verdict not FIX-FIRST', `UPDATE mc_requests SET cloud_qc = '{"verdict":"SHIP"}' WHERE id = '${P}'`, /Only a FIX-FIRST/, undefined],
@@ -104,14 +105,16 @@ describe('migration 037 against a real Postgres', { timeout: 90_000 }, () => {
     ['no repo', `UPDATE mc_requests SET cloud_repo = NULL WHERE id = '${P}'`, /missing its reviewed commit/, undefined],
     ['no task', `UPDATE mc_requests SET task_id = NULL WHERE id = '${P}'`, /missing its reviewed commit/, undefined],
     ['unknown id', '', /Request not found/, undefined],
-  ])('refusal (%s) leaves every row unchanged', (label, mutate, msg, at, ...rest) => {
-    needPg(rest[0] as unknown as TestContext) // vitest passes the test context after the row's values
-    seed(mutate)
-    const before = snapshot()
-    const id = label === 'unknown id' ? '00000000-0000-4000-8000-0000000000ff' : P
-    expect(() => psql(call(id, at ?? parentStamp()))).toThrow(msg)
-    expect(snapshot()).toBe(before)
-  })
+  ] as Array<[string, string, RegExp, string | undefined]>) {
+    it(`refusal (${label}) leaves every row unchanged`, (ctx) => {
+      needPg(ctx)
+      seed(mutate)
+      const before = snapshot()
+      const id = label === 'unknown id' ? '00000000-0000-4000-8000-0000000000ff' : P
+      expect(() => psql(call(id, at ?? parentStamp()))).toThrow(msg)
+      expect(snapshot()).toBe(before)
+    })
+  }
 
   it('two concurrent calls on one parent create exactly one child; the other fails', async (ctx) => {
     needPg(ctx)
