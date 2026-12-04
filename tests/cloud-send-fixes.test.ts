@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   rpc: vi.fn(),
   create: vi.fn(),
   owner: { ok: true },
+  projectRepo: 'https://github.com/davidbillera-lab/personal-OS',
 }))
 
 vi.mock('@anthropic-ai/sdk', () => ({ default: class { beta = { sessions: { create: h.create } } } }))
@@ -31,7 +32,7 @@ vi.mock('@/lib/supabase', () => ({
         h.ops.push(op)
         const id = op.filters.find(f => f[0] === 'id')?.[1] as string | undefined
         if (table === 'mc_requests' && op.op === 'select') return Promise.resolve({ data: id && h.rows[id] ? { ...h.rows[id] } : null, error: null })
-        if (table === 'projects') return Promise.resolve({ data: { repo_url: 'https://github.com/davidbillera-lab/personal-OS' }, error: null })
+        if (table === 'projects') return Promise.resolve({ data: { repo_url: h.projectRepo }, error: null })
         if (table === 'mc_requests' && op.op === 'update' && id && h.rows[id]) { Object.assign(h.rows[id], op.payload); return Promise.resolve({ data: { id }, error: null }) }
         return Promise.resolve({ data: null, error: null })
       }
@@ -70,6 +71,7 @@ const input = (over: Record<string, unknown> = {}) => ({ id: PARENT, projectId: 
 beforeEach(() => {
   h.ops.length = 0
   h.owner.ok = true
+  h.projectRepo = 'https://github.com/davidbillera-lab/personal-OS'
   h.rpc.mockReset()
   h.create.mockReset()
   h.rpc.mockImplementation(async () => ({ data: CHILD, error: null }))
@@ -123,6 +125,16 @@ describe('sendFixesBack', () => {
     const body = h.create.mock.calls[0][0]
     expect(body.resources[0].checkout).toEqual({ type: 'commit', sha: SHA })
     expect(h.rows[CHILD].cloud_session_id).toBe('sesn_1')
+  })
+
+  it("approves against the parent's repo, not projects.repo_url", async () => {
+    stubReady()
+    vi.stubEnv('CLOUD_BUILD_REPOS', 'davidbillera-lab/personal-OS,other/allowed')
+    h.projectRepo = 'https://github.com/other/allowed' // the project was re-pointed after the parent built
+    h.create.mockResolvedValue({ id: 'sesn_1' })
+    expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
+    expect(h.rows[CHILD].cloud_repo).toBe('davidbillera-lab/personal-OS')
+    expect(h.ops.some(o => o.table === 'projects')).toBe(false)
   })
 
   it('an unclear start is reported as pending, not as a failure', async () => {

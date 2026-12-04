@@ -264,7 +264,7 @@ type ApprovableRow = OwnerRequestRow & { task_id: string | null; project_id: str
 // start. `wrote`: the approval landed, so the caller should revalidate. Never throws past its caller's try/catch.
 async function approveAndStart(
   supabase: ReturnType<typeof createAdminSupabaseClient>, row: ApprovableRow, builder: string,
-  expectedStatus: string, expectedUpdatedAt: string, tool: string,
+  expectedStatus: string, expectedUpdatedAt: string, tool: string, repoOverride?: string | null,
 ): Promise<{ result: ApprovePlanResult; wrote: boolean }> {
   const id = row.id
   const refuseWith = async (error: string, detail?: Record<string, unknown>): Promise<{ result: ApprovePlanResult; wrote: boolean }> => {
@@ -277,10 +277,15 @@ async function approveAndStart(
     // Before any write, so a refusal never spends the request's one attempt.
     const why = { task_id: row.task_id, builder, cloud }
     if (!cloudBuildReadyNow()) return refuseWith("Cloud builds aren't set up yet", why)
-    const { data: project, error: projectError } = await supabase.from('projects').select('repo_url').eq('id', row.project_id).maybeSingle()
-    if (projectError) return refuseWith(`Lookup failed: ${projectError.message}`)
+    // A fix round passes the parent's repo (repoOverride) and skips the projects lookup: it must build on the repo the reviewed commit lives in.
+    let repoUrl: string | null | undefined = repoOverride
+    if (repoOverride === undefined) {
+      const { data: project, error: projectError } = await supabase.from('projects').select('repo_url').eq('id', row.project_id).maybeSingle()
+      if (projectError) return refuseWith(`Lookup failed: ${projectError.message}`)
+      repoUrl = project?.repo_url as string | null | undefined
+    }
     // The canonical repo is fixed on the row in the claim below; start and finishing use that, never projects.repo_url again.
-    cloudRepo = approvedRepoNow(project?.repo_url as string | null | undefined)
+    cloudRepo = approvedRepoNow(repoUrl)
     if (!cloudRepo) return refuseWith("This project's repo isn't on the cloud build allowlist", why)
   }
 
@@ -407,7 +412,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
 
     const row = child as unknown as ApprovableRow
-    const { result } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool)
+    const { result } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool, parent.cloud_repo as string)
     if (!result.ok) return notStarted(result.error)
     return result.pending ? { ok: true, requestId: childId, pending: result.pending } : { ok: true, requestId: childId }
   } catch (err) {
