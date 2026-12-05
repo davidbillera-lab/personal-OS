@@ -1111,13 +1111,25 @@ export type BinaryCheck =
   | { ok: true; binaries: BinaryNote[]; checked: number; results: CheckedBinary[]; read: number }
   | { ok: false; reason: string }
   | { ok: false; deferred: unknown; results: CheckedBinary[] }
+const checkable = (paths: PathChange[]): PathChange[] => paths.filter(c => c.new_sha && isReviewBinaryAllowed(c.path)).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
+const overReason = (p: string) => `File ${shownPath(p)} is over 5 MB; keep large files out of the repo or split the request.`
+// The limits that need no download: the number of files and each file's size from the tree. decide() applies them BEFORE any
+// blob is read (the text proof reads allowlisted paths too); checkBinaries applies them again as a backstop.
+// minimal: a path saved before the tree size was recorded (new_size absent) has no size to test here, so its 5 MB limit is
+// enforced after its read in checkBinaries; upgrade path: re-read the tree for a checkpoint that predates the field.
+export function binaryLimitReason(paths: PathChange[]): string | null {
+  const todo = checkable(paths)
+  if (todo.length > MAX_CHECKED_BINARIES) return `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.`
+  const big = todo.find(c => typeof c.new_size === 'number' && c.new_size > MAX_BINARY_BYTES)
+  return big ? overReason(big.path) : null
+}
 export async function checkBinaries(
   paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>, prior: unknown = undefined,
 ): Promise<BinaryCheck> {
-  const todo = paths.filter(c => c.new_sha && isReviewBinaryAllowed(c.path)).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
-  if (todo.length > MAX_CHECKED_BINARIES) return { ok: false, reason: `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.` }
-  const over = (p: string) => ({ ok: false as const, reason: `File ${shownPath(p)} is over 5 MB; keep large files out of the repo or split the request.` })
-  for (const c of todo) if (typeof c.new_size === 'number' && c.new_size > MAX_BINARY_BYTES) return over(c.path)
+  const todo = checkable(paths)
+  const limit = binaryLimitReason(paths)
+  if (limit) return { ok: false, reason: limit }
+  const over = (p: string) => ({ ok: false as const, reason: overReason(p) })
   const have = new Map<string, CheckedBinary>()
   if (Array.isArray(prior)) for (const c of prior) if (validChecked(c)) have.set(c.path, c)
   const done: Array<CheckedBinary | undefined> = todo.map(c => { const h = have.get(c.path); return h && h.sha === c.new_sha ? h : undefined })
@@ -1290,6 +1302,9 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     // Deliberate caps: 300 changed paths (step 4) and 100 for the proof below, one blob read per changed file; a bigger
     // change blocks with its reason rather than being reviewed in part.
     if (paths.length > MAX_VERIFY_PATHS) return block(`This change has ${paths.length} files and the reviewer checks at most ${MAX_VERIFY_PATHS}, so it is too many to verify; split it into smaller requests`, kept)
+    // The binary count and size limits come before any download, including the text proof's reads below.
+    const overLimit = binaryLimitReason(paths)
+    if (overLimit) return block(overLimit, kept)
     // The diff is read every run (it is what the reviewer gets). It must END by the reviewer's admission point, so on a
     // checkpointed run the review can still start after it.
     const verifyBy: Deadline = { ...deadline, at: deadline.at - QC_ADMISSION_MS + SAFETY_MS }
@@ -1344,6 +1359,9 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     }
     if (!looked.ok) throw looked.deferred
     binaries = looked.binaries
+    // The list as the PR and the reviewer will show it, with each file's type and size added: it must still fit.
+    const tooLongNow = binaryListTooLong(binaries)
+    if (tooLongNow) return block(tooLongNow, kept)
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     const reviewerDiff = binaries.length
       ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? `Binary files in this change, NOT reviewed (${binaries.length}). They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}); a deleted file has no contents to check:` : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`

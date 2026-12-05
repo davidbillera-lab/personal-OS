@@ -13,7 +13,7 @@ vi.mock('@/lib/models/router', () => ({ routeTask: (...a: unknown[]) => h.route(
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
 
 import {
-  BINARY_LIST_MAX, BINARY_READ_CONCURRENCY, boundedDb, checkBinaries, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
+  BINARY_LIST_MAX, BINARY_READ_CONCURRENCY, binaryListTooLong, boundedDb, checkBinaries, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
 } from '@/lib/cloud-build'
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { GitHubHttpError } from '@/lib/github'
@@ -151,6 +151,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
     expect(r.row(ID).cloud_outcome.reason).toBe('This change adds or changes 21 binary files; the pipeline checks at most 20. Split it into smaller requests.')
     expect(ents.some(e => r.g.calls.blobs.includes(e.sha))).toBe(false) // none of the images was read
+    expect(r.g.calls.blobs).toEqual([]) // and no blob at all: the limit is applied before the text proof's reads too
     expect(r.qc.calls).toEqual([])
 
     const r2 = rig()
@@ -251,7 +252,7 @@ Binary files /dev/null and b/public/big.png differ
 `
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
     expect(r.row(ID).cloud_outcome.reason).toBe('File public/big.png is over 5 MB; keep large files out of the repo or split the request.')
-    expect(r.g.calls.blobs).not.toContain(sha)
+    expect(r.g.calls.blobs).toEqual([]) // no download of any kind: the tree size is checked before the text proof
     expect(r.qc.calls).toEqual([])
   })
 
@@ -370,14 +371,33 @@ Binary files /dev/null and b/public/big.png differ
   it('B1: a list too long to show in full blocks with a plain reason, before the reviewer is paid and before any PR', async () => {
     const r = rig()
     r.seedBuild()
-    const long = 'x'.repeat(300)
-    addMany(r, Array.from({ length: 99 }, (_, i) => `public/${long}-${i}.png`))
+    const long = 'x'.repeat(2100)
+    addMany(r, Array.from({ length: 20 }, (_, i) => `public/${long}-${i}.png`))
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
     const reason = r.row(ID).cloud_outcome.reason
-    expect(reason).toMatch(/^This change adds or changes 99 binary files and the list of them is too long to show in full in the pull request \(.*, limit 40,000\), so the merge owner could not see every one; split it into smaller requests$/)
+    expect(reason).toMatch(/^This change adds or changes 20 binary files and the list of them is too long to show in full in the pull request \(.*, limit 40,000\), so the merge owner could not see every one; split it into smaller requests$/)
     expect(BINARY_LIST_MAX).toBe(40_000)
     expect(r.qc.calls).toEqual([])
     expect(r.g.prs).toEqual([])
+  })
+
+  it('B1: a list that fits before the type and size of each file are added but not after blocks, before the reviewer is paid and before any PR', async () => {
+    const r = rig()
+    r.seedBuild()
+    const name = 'y'.repeat(1880 - 7 - 7)
+    addMany(r, Array.from({ length: 20 }, (_, i) => `public/${name}-${String(i).padStart(2, '0')}.png`))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toMatch(/^This change adds or changes 20 binary files and the list of them is too long to show in full in the pull request \(.*, limit 40,000\)/)
+    expect(r.g.calls.blobs.length).toBeGreaterThan(0) // the files WERE read: the raw list passed the first check
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+  })
+
+  it('B1: binaryListTooLong is applied to the enriched list: the same 20 notes pass bare and fail once kind and size are added', () => {
+    const name = 'y'.repeat(1880 - 7 - 7)
+    const bare = Array.from({ length: 20 }, (_, i) => ({ path: `public/${name}-${String(i).padStart(2, '0')}.png`, mode: '100644', old_blob: null, new_blob: 'a'.repeat(40) }))
+    expect(binaryListTooLong(bare)).toBeNull()
+    expect(binaryListTooLong(bare.map(b => ({ ...b, kind: 'PNG', width: 10, height: 10, bytes: 66 })))).toMatch(/too long to show in full/)
   })
 
   it('B2: an allowlisted binary with a matching executable mode (diff and tree both 100755) blocks with a plain reason', async () => {
