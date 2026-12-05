@@ -9,7 +9,7 @@ import {
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
 import {
-  EMPTY_BLOB_SHA, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
 import { cleanEnv } from '@/lib/env-clean'
@@ -1160,7 +1160,7 @@ export async function checkBinaries(
 }
 
 const binaryHeading = (binaries: BinaryNote[]): string => binaries.some(binaryChecked)
-  ? `Binary files NOT reviewed (${binaries.length}); CodexQC was told so. They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (file type, image size):`
+  ? `Binary files NOT reviewed (${binaries.length}); CodexQC was told so. They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}):`
   : `Binary files NOT reviewed (${binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`
 
 const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[]; replaces?: string | null; contains?: boolean }) => [
@@ -1324,7 +1324,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       await mustWrite(sb, row.id, lease, { cloud_review_input: cpNow })
     }
     if (!row.task_id) return block("QC didn't complete (no task linked to this request)", kept)
-    // Image and font binaries have no text to review: the pipeline checks each one itself (type and size), and the reviewer
+    // Image and font binaries have no text to review: the pipeline checks each one itself (file type, header and container structure, image size), and the reviewer
     // is told exactly which files it did not see.
     binaries = listBinaries(diff, paths)
     const tooLong = binaryListTooLong(binaries)
@@ -1344,7 +1344,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     binaries = looked.binaries
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     const reviewerDiff = binaries.length
-      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? 'Binary files in this change, checked by the pipeline (blob id, mode, file type, image size) and NOT reviewed:' : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`
+      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? 'Binary files in this change, checked by the pipeline (blob id, mode; ' + BINARY_CHECK_SCOPE + ') and NOT reviewed:' : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`
       : diff
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,

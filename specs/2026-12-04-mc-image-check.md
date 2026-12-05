@@ -8,12 +8,12 @@ A cloud build that adds or changes an image always comes back FIX-FIRST. The rev
 
 ## Goal
 
-The pipeline checks each image and font itself before the review: the bytes really are the type the extension says, and for images, the dimensions. The reviewer is told, in its trusted instructions, that these files were checked by the pipeline and are not its job. The PR body shows what was found ("PNG, 180x180, 3.2 KB") so the merge owner doesn't decode anything by hand.
+The pipeline checks each image and font itself before the review: the bytes really are the type the extension says, the header is valid, every length the file declares fits inside the file, the format's required end or structure is present, and for images, the dimensions. Pixel data is never decoded. The reviewer is told, in its trusted instructions, that these files were checked by the pipeline and are not its job. The PR body shows what was found ("PNG, 180x180, 3.2 KB") so the merge owner doesn't decode anything by hand.
 
 ## Out of scope
 
 - No new migration, table or model call. No change to which binaries are let through (`REVIEW_BINARY_EXT`, mode 100644, blob-id proof in `lib/review-diff.ts` stay as they are).
-- No image rendering or visual judgement. The check proves type and size, not that the picture is right. The owner still looks at it in the PR.
+- No image rendering or visual judgement. The check proves file type, header and container structure, and image size (pixel data not decoded), not that the picture is right. The owner still looks at it in the PR.
 - Non-cloud QC paths (dashboard PR review, `mc_complete_task`) don't change.
 
 ## What already exists (reuse)
@@ -31,25 +31,28 @@ The pipeline checks each image and font itself before the review: the bytes real
 
 `inspectBinary(path, bytes): { ok: true; kind: string; width?: number; height?: number; bytes: number } | { ok: false; reason: string }`
 
-Reads only headers; never decodes pixel data. By extension:
+Reads headers and container structure only; never decodes pixel data. Returns ok only when the required header fields are valid, every length the file declares fits inside the file, and the format's required end or structure is present. By extension:
 
-| Extension | Magic bytes | Dimensions from |
-|---|---|---|
-| png | `89 50 4E 47 0D 0A 1A 0A`, then an `IHDR` chunk | IHDR width/height (big-endian u32) |
-| jpg, jpeg | `FF D8 FF` | first SOF0-SOF15 marker (excluding C4, C8, CC), height then width (u16 BE) |
-| gif | `GIF87a` or `GIF89a` | bytes 6-9 (u16 LE) |
-| webp | `RIFF....WEBP` | `VP8 `, `VP8L` or `VP8X` chunk |
-| ico | `00 00 01 00`, image count ≥ 1 | first directory entry (0 means 256) |
-| bmp | `BM` | DIB header width/height (i32 LE, height may be negative: use abs) |
-| woff / woff2 | `wOFF` / `wOF2` | none |
-| ttf | `00 01 00 00` or `true` | none |
-| otf | `OTTO` | none |
+| Extension | Magic bytes | Structure required (all else refused) | Dimensions from |
+|---|---|---|---|
+| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; valid bit depth / colour type pair; chunks walked by length (each inside the file, at most 10,000) to an IEND, with an IDAT before it | IHDR width/height (big-endian u32) |
+| jpg, jpeg | `FF D8 FF` | marker segments walked by length (each >= 2 and inside the file) to the first SOF (C0-CF except C4, C8, CC); SOF length >= 8 + 3 x components, precision 2-16, width and height nonzero (height 0 / DNL is refused: fail closed); an EOI (`FF D9`) after the SOF | SOF height then width (u16 BE) |
+| gif | `GIF87a` or `GIF89a` | file ends with the trailer byte `3B` | bytes 6-9 (u16 LE) |
+| webp | `RIFF....WEBP` | RIFF size + 8 must fit in the file and the file may carry at most one byte beyond it (a pad byte); first chunk `VP8 `, `VP8L` or `VP8X` with its declared size inside the RIFF and large enough for its fields | the first chunk |
+| ico | `00 00 01 00`, image count >= 1 | the whole 16-byte-per-entry directory is in the file; every entry has size > 0 and its data starts after the directory and ends inside the file | first directory entry (0 means 256) |
+| bmp | `BM` | DIB header size is one of 12, 40, 52, 56, 108, 124; file-size field <= file length; pixel-data offset after the headers and inside the file | DIB header width/height (i32 LE, height may be negative: use abs) |
+| woff | `wOFF` | length field == file length; numTables >= 1; table directory and every table inside the file | none |
+| woff2 | `wOF2` | length field == file length; numTables >= 1 | none |
+| ttf, otf | `00 01 00 00`, `true` or `OTTO` | numTables 1-512; table directory and every table record (offset + length) inside the file | none |
+
+Font compatibility policy: either extension accepts any of the three sfnt magics (real .ttf and .otf files carry either outline kind), and the reported `kind` comes from the DETECTED magic: `OTTO` is "OpenType (CFF)", `00 01 00 00` or `true` is "TrueType".
 
 Refusals (fail-closed, plain English, same `cant()`/`show()` style as the file):
 - Bytes don't match the extension: "File X has a .png name but its contents are not a PNG image".
-- Header too short or malformed, or dimensions zero or over 16,384 on a side: "File X: could not read its image header".
+- Header or structure malformed, or a dimension zero: "File X: could not read its image header or structure (it is damaged or incomplete)".
+- A side over 16,384: "File X is 20000x300 pixels; the pipeline accepts at most 16,384 on a side. Resize it."
 
-Tests (`tests/review-diff-binary.test.ts` or the existing review-diff test file): one valid tiny sample per format, built from bytes in the test (no fixture files: global git excludes drop them), a wrong-type file per family (PNG bytes named `.jpg`, text named `.png`), a truncated header, oversized dimensions.
+Tests (`tests/review-diff-binary.test.ts` or the existing review-diff test file): one valid tiny sample per format, built from bytes in the test (no fixture files: global git excludes drop them), a wrong-type file per family (PNG bytes named `.jpg`, text named `.png`), a malformed-header or container regression per family (PNG IHDR length 12 / bad CRC / no IEND, JPEG SOF past EOF / no EOI, WebP RIFF size past EOF, ICO entry past EOF, GIF without trailer, font table past EOF, WOFF length mismatch), oversized dimensions.
 
 ## Piece 2: run the check in the cloud finisher, before the reviewer
 
@@ -72,7 +75,7 @@ Tests (finish-flow): image that passes → reviewer called, note includes kind a
 The binary appendix in the diff is built from agent-controlled paths, so instructions there carry no weight. Put the rule in the system prompt instead, cloud mode only:
 
 - `deps.qc` / `runCodexQCCore(..., cloud)` gets `cloud.checkedBinaries?: number` (a count only; no paths in the system prompt).
-- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were checked by the pipeline (their contents match their file type; image dimensions were read). You cannot see binary files and they are out of your scope. Judge the text diff only. Do not return FIX-FIRST or RECONSIDER because of these files; flag only how the text uses them (wrong path, wrong size in markup, missing alt text)."
+- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were checked by the pipeline (file type, header and container structure, and image size; pixel data was not decoded). You cannot see binary files and they are out of your scope. Judge the text diff only. Do not return FIX-FIRST or RECONSIDER because of these files; flag only how the text uses them (wrong path, wrong size in markup, missing alt text)."
 - The appendix line in the diff changes to say "checked by the pipeline, not reviewed" to match.
 
 Test: with `checkedBinaries: 1` the `system` passed to `routeTask` contains the rule; with 0 or undefined it is `REVIEWER_PROMPT` unchanged.
@@ -83,7 +86,7 @@ Full vitest (`--maxWorkers=3`, PowerShell, after `Set-Location C:\Users\david\Do
 
 ## Risks and trade-offs
 
-- **A valid header isn't a safe file.** A file can be a real PNG and still carry extra bytes. This check proves type and size only; the extension allowlist, mode 100644 and "nothing loads a file because of its name" remain the safety boundary (decisions.md, review-diff header). The owner still sees the full binary list in the PR.
+- **A valid header isn't a safe file.** A file can be a real PNG and still carry extra bytes. This check proves file type, header and container structure, and image size only (pixel data is not decoded); the extension allowlist, mode 100644 and "nothing loads a file because of its name" remain the safety boundary (decisions.md, review-diff header). The owner still sees the full binary list in the PR.
 - **More blocks.** A misnamed or corrupt image now blocks the build instead of reaching review. That is fail-closed on purpose; the reason says which file.
 - **Caps.** 20 files and 5 MB each. A bigger icon set must be split. Chosen to keep the finisher inside its time budget.
 - **Prompt rule might be ignored.** The reviewer is a model; the stop-loss above catches it.

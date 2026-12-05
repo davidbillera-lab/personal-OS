@@ -1,64 +1,102 @@
 import { describe, expect, it } from 'vitest'
 import { binaryLine, inspectBinary } from '@/lib/review-diff'
+import {
+  PNG_SIG, bmpBytes, crc32, gifBytes, icoBytes, jpegBytes, pngBytes, pngChunk, pngIhdrData, sfntBytes, webpVp8, webpVp8l, webpVp8x, woff2Bytes, woffBytes,
+} from './helpers/binary-bytes'
 
-// Sample files are built from bytes here (global git excludes drop fixture files).
-const u32be = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b }
-const u16le = (n: number) => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b }
-const png = (w: number, h: number) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), u32be(13), Buffer.from('IHDR'), u32be(w), u32be(h), Buffer.alloc(9)])
-const jpeg = (w: number, h: number) => Buffer.concat([
-  Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46]), // SOI + an APP0 segment (length 4) to skip
-  Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08]), Buffer.from([h >> 8, h & 255, w >> 8, w & 255]), Buffer.alloc(4),
-])
-const gif = (w: number, h: number) => Buffer.concat([Buffer.from('GIF89a'), u16le(w), u16le(h), Buffer.alloc(3)])
-const webpVp8x = (w: number, h: number) => Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8X'), Buffer.alloc(8), Buffer.from([(w - 1) & 255, ((w - 1) >> 8) & 255, 0, (h - 1) & 255, ((h - 1) >> 8) & 255, 0])])
-const webpVp8l = (w: number, h: number) => { const v = Buffer.alloc(4); v.writeUInt32LE((w - 1) | ((h - 1) << 14)); return Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8L'), Buffer.alloc(4), Buffer.from([0x2f]), v, Buffer.alloc(8)]) }
-const webpVp8 = (w: number, h: number) => Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 '), Buffer.alloc(4), Buffer.alloc(3), Buffer.from([0x9d, 0x01, 0x2a]), u16le(w), u16le(h), Buffer.alloc(2)])
-const ico = (w: number, h: number) => Buffer.concat([Buffer.from([0, 0, 1, 0, 1, 0, w & 255, h & 255]), Buffer.alloc(14)])
-const bmp = (w: number, h: number) => { const b = Buffer.alloc(40); b.write('BM'); b.writeUInt32LE(40, 14); b.writeInt32LE(w, 18); b.writeInt32LE(h, 22); return b }
-const font = (magic: Buffer, len = 60) => Buffer.concat([magic, Buffer.alloc(len)])
+const TT = Buffer.from([0, 1, 0, 0])
+const damaged = (noun: 'image' | 'font', name: string) => ({ ok: false, reason: `File ${name}: could not read its ${noun} header or structure (it is damaged or incomplete)` })
 
 describe('inspectBinary', () => {
-  it('reads type and size from one valid sample per format', () => {
-    expect(inspectBinary('a.png', png(180, 180))).toEqual({ ok: true, kind: 'PNG', width: 180, height: 180, bytes: png(180, 180).length })
-    expect(inspectBinary('a.JPG', jpeg(640, 480))).toMatchObject({ ok: true, kind: 'JPEG', width: 640, height: 480 })
-    expect(inspectBinary('a.jpeg', jpeg(7, 9))).toMatchObject({ ok: true, width: 7, height: 9 })
-    expect(inspectBinary('a.gif', gif(32, 16))).toMatchObject({ ok: true, kind: 'GIF', width: 32, height: 16 })
+  it('reads type and size from one genuinely valid file per format', () => {
+    expect(inspectBinary('a.png', pngBytes(180, 180))).toEqual({ ok: true, kind: 'PNG', width: 180, height: 180, bytes: pngBytes(180, 180).length })
+    expect(inspectBinary('a.JPG', jpegBytes(640, 480))).toMatchObject({ ok: true, kind: 'JPEG', width: 640, height: 480 })
+    expect(inspectBinary('a.jpeg', jpegBytes(7, 9))).toMatchObject({ ok: true, width: 7, height: 9 })
+    expect(inspectBinary('a.gif', gifBytes(32, 16))).toMatchObject({ ok: true, kind: 'GIF', width: 32, height: 16 })
     expect(inspectBinary('a.webp', webpVp8x(300, 200))).toMatchObject({ ok: true, kind: 'WebP', width: 300, height: 200 })
     expect(inspectBinary('a.webp', webpVp8l(50, 60))).toMatchObject({ ok: true, width: 50, height: 60 })
     expect(inspectBinary('a.webp', webpVp8(70, 80))).toMatchObject({ ok: true, width: 70, height: 80 })
-    expect(inspectBinary('a.ico', ico(32, 32))).toMatchObject({ ok: true, kind: 'ICO', width: 32, height: 32 })
-    expect(inspectBinary('a.ico', ico(0, 0))).toMatchObject({ ok: true, width: 256, height: 256 })
-    expect(inspectBinary('a.bmp', bmp(10, -20))).toMatchObject({ ok: true, kind: 'BMP', width: 10, height: 20 })
-    expect(inspectBinary('a.woff', font(Buffer.from('wOFF')))).toMatchObject({ ok: true, kind: 'WOFF' })
-    expect(inspectBinary('a.woff2', font(Buffer.from('wOF2')))).toMatchObject({ ok: true, kind: 'WOFF2' })
-    expect(inspectBinary('a.ttf', font(Buffer.from([0, 1, 0, 0])))).toMatchObject({ ok: true, kind: 'TrueType' })
-    expect(inspectBinary('a.ttf', font(Buffer.from('true')))).toMatchObject({ ok: true })
-    expect(inspectBinary('a.otf', font(Buffer.from('OTTO')))).toMatchObject({ ok: true, kind: 'OpenType' })
-    expect(inspectBinary('a.otf', font(Buffer.from('OTTO')))).not.toHaveProperty('width')
-    // either outline kind is valid under either extension; an uppercase extension is the same file type
-    expect(inspectBinary('a.otf', font(Buffer.from([0, 1, 0, 0])))).toMatchObject({ ok: true, kind: 'OpenType' })
-    expect(inspectBinary('a.ttf', font(Buffer.from('OTTO')))).toMatchObject({ ok: true, kind: 'TrueType' })
-    expect(inspectBinary('a.otf', font(Buffer.from('wOFF')))).toMatchObject({ ok: false })
-    expect(inspectBinary('A.PNG', png(3, 4))).toMatchObject({ ok: true, kind: 'PNG', width: 3, height: 4 })
-    expect(inspectBinary('x.constructor', png(1, 1))).toEqual({ ok: false, reason: 'File x.constructor is not an image or font type the pipeline can check' })
+    expect(inspectBinary('a.ico', icoBytes(32, 32))).toMatchObject({ ok: true, kind: 'ICO', width: 32, height: 32 })
+    expect(inspectBinary('a.ico', icoBytes(0, 0))).toMatchObject({ ok: true, width: 256, height: 256 })
+    expect(inspectBinary('a.bmp', bmpBytes(10, -20))).toMatchObject({ ok: true, kind: 'BMP', width: 10, height: 20 })
+    expect(inspectBinary('a.woff', woffBytes())).toMatchObject({ ok: true, kind: 'WOFF' })
+    expect(inspectBinary('a.woff2', woff2Bytes())).toMatchObject({ ok: true, kind: 'WOFF2' })
+    expect(inspectBinary('a.woff', woffBytes())).not.toHaveProperty('width')
+    expect(inspectBinary('A.PNG', pngBytes(3, 4))).toMatchObject({ ok: true, kind: 'PNG', width: 3, height: 4 })
+    expect(inspectBinary('x.constructor', pngBytes(1, 1))).toEqual({ ok: false, reason: 'File x.constructor is not an image or font type the pipeline can check' })
+  })
+
+  it('fonts: either sfnt magic is accepted under .ttf or .otf, and the kind reported is the detected one', () => {
+    expect(inspectBinary('a.ttf', sfntBytes(TT))).toMatchObject({ ok: true, kind: 'TrueType' })
+    expect(inspectBinary('a.ttf', sfntBytes(Buffer.from('true')))).toMatchObject({ ok: true, kind: 'TrueType' })
+    expect(inspectBinary('a.otf', sfntBytes(Buffer.from('OTTO')))).toMatchObject({ ok: true, kind: 'OpenType (CFF)' })
+    expect(inspectBinary('a.otf', sfntBytes(Buffer.from('OTTO')))).not.toHaveProperty('width')
+    expect(inspectBinary('a.otf', sfntBytes(TT))).toMatchObject({ ok: true, kind: 'TrueType' }) // .otf name, TrueType outlines
+    expect(inspectBinary('a.ttf', sfntBytes(Buffer.from('OTTO')))).toMatchObject({ ok: true, kind: 'OpenType (CFF)' }) // .ttf name, CFF outlines
+    expect(inspectBinary('a.otf', woffBytes())).toMatchObject({ ok: false })
   })
 
   it('refuses bytes that do not match the extension, in plain English', () => {
-    expect(inspectBinary('x/a.jpg', png(1, 1))).toEqual({ ok: false, reason: 'File x/a.jpg has a .jpg name but its contents are not a JPEG image' })
+    expect(inspectBinary('x/a.jpg', pngBytes(1, 1))).toEqual({ ok: false, reason: 'File x/a.jpg has a .jpg name but its contents are not a JPEG image' })
     expect(inspectBinary('a.png', Buffer.from('<svg></svg>'))).toEqual({ ok: false, reason: 'File a.png has a .png name but its contents are not a PNG image' })
     expect(inspectBinary('a.png', Buffer.alloc(0))).toMatchObject({ ok: false, reason: expect.stringContaining('not a PNG image') })
-    expect(inspectBinary('a.woff', png(1, 1))).toEqual({ ok: false, reason: 'File a.woff has a .woff name but its contents are not a WOFF font' })
-    expect(inspectBinary('a.ico', gif(1, 1))).toMatchObject({ ok: false, reason: expect.stringContaining('not an ICO image') })
+    expect(inspectBinary('a.woff', pngBytes(1, 1))).toEqual({ ok: false, reason: 'File a.woff has a .woff name but its contents are not a WOFF font' })
+    expect(inspectBinary('a.ico', gifBytes(1, 1))).toMatchObject({ ok: false, reason: expect.stringContaining('not an ICO image') })
   })
 
-  it('refuses a truncated or malformed header, and zero or oversized dimensions', () => {
-    expect(inspectBinary('a.png', png(1, 1).subarray(0, 14))).toEqual({ ok: false, reason: 'File a.png: could not read its image header' })
-    expect(inspectBinary('a.png', Buffer.concat([png(1, 1).subarray(0, 12), Buffer.from('XXXX'), Buffer.alloc(12)]))).toMatchObject({ ok: false, reason: expect.stringContaining('could not read') })
-    expect(inspectBinary('a.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0, 0]))).toMatchObject({ ok: false, reason: expect.stringContaining('could not read') })
-    expect(inspectBinary('a.png', png(0, 10))).toMatchObject({ ok: false, reason: expect.stringContaining('could not read') })
-    expect(inspectBinary('a.png', png(16_385, 10))).toMatchObject({ ok: false, reason: expect.stringContaining('could not read') })
-    expect(inspectBinary('a.png', png(16_384, 16_384))).toMatchObject({ ok: true })
-    expect(inspectBinary('a.woff', Buffer.from('wOFF'))).toEqual({ ok: false, reason: 'File a.woff: could not read its font header' })
+  it('PNG: a header or container that is malformed is refused (IHDR length, CRC, IEND, truncated chunk, depth, zero size)', () => {
+    const good = pngBytes(1, 1)
+    const ihdrLen12 = Buffer.from(good); ihdrLen12.writeUInt32BE(12, 8)
+    const badCrc = Buffer.from(good); badCrc[29] ^= 0xff
+    const noIend = Buffer.concat([PNG_SIG, pngChunk('IHDR', pngIhdrData(1, 1)), pngChunk('IDAT', Buffer.from([1, 2, 3]))])
+    const pastEof = good.subarray(0, good.length - 20) // the IDAT chunk now runs past the end
+    const noIdat = Buffer.concat([PNG_SIG, pngChunk('IHDR', pngIhdrData(1, 1)), pngChunk('IEND')])
+    const badDepth = Buffer.concat([PNG_SIG, pngChunk('IHDR', Buffer.concat([pngIhdrData(1, 1).subarray(0, 8), Buffer.from([5, 2, 0, 0, 0])])), pngChunk('IDAT', Buffer.from([1])), pngChunk('IEND')])
+    for (const bytes of [ihdrLen12, badCrc, noIend, pastEof, noIdat, badDepth, good.subarray(0, 14), pngBytes(0, 10)]) expect(inspectBinary('a.png', bytes)).toEqual(damaged('image', 'a.png'))
+    expect(crc32(Buffer.from('IEND'))).toBe(0xae426082) // the table implementation matches the well-known IEND CRC
+  })
+
+  it('JPEG: a frame header or end marker that is missing or cut off is refused', () => {
+    const good = jpegBytes(8, 8)
+    const sofPastEof = good.subarray(0, 16) // SOF0 declares 11 bytes but only a few remain
+    for (const bytes of [sofPastEof, jpegBytes(8, 8, false), jpegBytes(0, 8), jpegBytes(8, 0), Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0, 0])]) expect(inspectBinary('a.jpg', bytes)).toEqual(damaged('image', 'a.jpg'))
+  })
+
+  it('GIF, WebP, ICO and BMP: a declared length past the end, or a missing trailer, is refused', () => {
+    expect(inspectBinary('a.gif', gifBytes(4, 4, false))).toEqual(damaged('image', 'a.gif'))
+    const riffPast = Buffer.from(webpVp8x(4, 4)); riffPast.writeUInt32LE(riffPast.readUInt32LE(4) + 100, 4)
+    const riffShort = Buffer.from(webpVp8x(4, 4)); riffShort.writeUInt32LE(riffShort.readUInt32LE(4) - 6, 4) // file carries 6 bytes past what the RIFF declares
+    const chunkPast = Buffer.from(webpVp8x(4, 4)); chunkPast.writeUInt32LE(500, 16)
+    for (const bytes of [riffPast, riffShort, chunkPast]) expect(inspectBinary('a.webp', bytes)).toEqual(damaged('image', 'a.webp'))
+    // rule: the RIFF size must fit in the file, and the file may carry at most one byte beyond it (a pad byte)
+    expect(inspectBinary('a.webp', Buffer.concat([webpVp8x(4, 4), Buffer.alloc(1)]))).toMatchObject({ ok: true })
+    expect(inspectBinary('a.webp', Buffer.concat([webpVp8x(4, 4), Buffer.alloc(2)]))).toEqual(damaged('image', 'a.webp'))
+    for (const bytes of [icoBytes(8, 8, 500), icoBytes(8, 8, 22, 500), icoBytes(8, 8, 4), icoBytes(8, 8, 22, 0)]) expect(inspectBinary('a.ico', bytes)).toEqual(damaged('image', 'a.ico'))
+    const noEntries = Buffer.from(icoBytes(8, 8)); noEntries.writeUInt16LE(0, 4)
+    expect(inspectBinary('a.ico', noEntries)).toEqual(damaged('image', 'a.ico'))
+    for (const bytes of [bmpBytes(4, 4, 5000), (() => { const b = bmpBytes(4, 4); b.writeUInt32LE(99, 14); return b })(), (() => { const b = bmpBytes(4, 4); b.writeUInt32LE(5000, 10); return b })()]) expect(inspectBinary('a.bmp', bytes)).toEqual(damaged('image', 'a.bmp'))
+  })
+
+  it('fonts: a table that runs past the end, a WOFF whose length field is wrong, or no tables is refused', () => {
+    expect(inspectBinary('a.ttf', sfntBytes(TT, 5000))).toEqual(damaged('font', 'a.ttf'))
+    const none = Buffer.from(sfntBytes(TT)); none.writeUInt16BE(0, 4)
+    const many = Buffer.from(sfntBytes(TT)); many.writeUInt16BE(513, 4)
+    expect(inspectBinary('a.otf', none)).toEqual(damaged('font', 'a.otf'))
+    expect(inspectBinary('a.otf', many)).toEqual(damaged('font', 'a.otf'))
+    expect(inspectBinary('a.woff', woffBytes(69))).toEqual(damaged('font', 'a.woff'))
+    const woffNoTables = Buffer.from(woffBytes()); woffNoTables.writeUInt16BE(0, 12)
+    const woffTablePast = Buffer.from(woffBytes()); woffTablePast.writeUInt32BE(5000, 52)
+    expect(inspectBinary('a.woff', woffNoTables)).toEqual(damaged('font', 'a.woff'))
+    expect(inspectBinary('a.woff', woffTablePast)).toEqual(damaged('font', 'a.woff'))
+    expect(inspectBinary('a.woff2', woff2Bytes(61))).toEqual(damaged('font', 'a.woff2'))
+    expect(inspectBinary('a.woff', Buffer.from('wOFF'))).toEqual(damaged('font', 'a.woff'))
+  })
+
+  it('an image over 16,384 on a side says its size and what to do; a zero side is a damaged header', () => {
+    expect(inspectBinary('a.png', pngBytes(16_385, 10))).toEqual({ ok: false, reason: 'File a.png is 16385x10 pixels; the pipeline accepts at most 16,384 on a side. Resize it.' })
+    expect(inspectBinary('a.png', pngBytes(20_000, 300))).toMatchObject({ ok: false, reason: expect.stringContaining('20000x300 pixels') })
+    expect(inspectBinary('a.png', pngBytes(16_384, 16_384))).toMatchObject({ ok: true })
+    expect(inspectBinary('a.png', pngBytes(0, 10))).toEqual(damaged('image', 'a.png'))
   })
 
   it('binaryLine reads correctly for a checked note and for an old saved note without the fields', () => {

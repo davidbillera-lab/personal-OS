@@ -183,6 +183,8 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
   }).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
 }
 // Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
+// What the pipeline's check does and does not prove. Every place that describes the check uses this text.
+export const BINARY_CHECK_SCOPE = 'file type, header and container structure, image size; pixel data not decoded'
 export const binaryChecked = (b: BinaryNote): boolean => typeof b.kind === 'string' && b.kind !== ''
 const checkedDetail = (b: BinaryNote): string => [b.kind, b.width && b.height ? `${b.width}x${b.height}` : null, typeof b.bytes === 'number' ? `${b.bytes.toLocaleString('en-US')} bytes` : null].filter(Boolean).join(', ')
 export const binaryLine = (b: BinaryNote): string => `binary, ${binaryChecked(b) ? `checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: ${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
@@ -195,76 +197,148 @@ export const binaryModeReason = (path: string, oldMode: string | null, newMode: 
   return bad === undefined ? null : cant(`File ${show(path)} is a binary file with file mode ${bad}, and only regular non-executable files (mode ${BINARY_OK_MODE}) are let through`)
 }
 
-// The pipeline's own look at an allowlisted binary: the bytes really are the type the extension says, and for images the
-// size. Reads headers only, never decodes pixels. Proves type and size, not that the picture is right, and not that the file
-// carries nothing else (the extension allowlist, mode 100644 and "nothing loads a file by its name" stay the safety boundary).
+// The pipeline's own look at an allowlisted binary: the bytes really are the type the extension says, the header is valid,
+// every length the file declares fits inside the file and the format's required end or structure is present, and for images
+// the size. Reads headers and container structure only; pixel data is never decoded. Proves type, header, structure and
+// size, not that the picture is right, and not that the file carries nothing else (the extension allowlist, mode 100644 and
+// "nothing loads a file by its name" stay the safety boundary). Fails closed: anything unreadable is a refusal.
 export const MAX_IMAGE_SIDE = 16_384
 export type BinaryInspection = { ok: true; kind: string; width?: number; height?: number; bytes: number } | Fail
+// What a structure check returns: the image's [width, height], 'none' for a font (no size), or null when malformed.
+type Dims = [number, number] | 'none' | null
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0 } return t })()
+const crc32 = (b: Buffer): number => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0 }
+const latin = (b: Buffer, from: number, to: number): string => b.toString('latin1', from, to)
+
 // Any sfnt font starts with one of three tags whatever its extension: 00 01 00 00 (TrueType outlines), 'true' (Apple) or 'OTTO' (CFF outlines);
-// .ttf and .otf files in the wild carry either kind of outline, so both extensions take all three.
-const isSfnt = (b: Buffer): boolean => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || b.toString('latin1', 0, 4) === 'true' || b.toString('latin1', 0, 4) === 'OTTO')
-const FAMILY: Record<string, { kind: string; noun: 'image' | 'font'; min: number; magic: (b: Buffer) => boolean }> = {
-  png: { kind: 'PNG', noun: 'image', min: 24, magic: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
-  jpg: { kind: 'JPEG', noun: 'image', min: 4, magic: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  gif: { kind: 'GIF', noun: 'image', min: 10, magic: b => b.length >= 6 && /^GIF8[79]a$/.test(b.toString('latin1', 0, 6)) },
-  webp: { kind: 'WebP', noun: 'image', min: 30, magic: b => b.length >= 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' },
-  ico: { kind: 'ICO', noun: 'image', min: 22, magic: b => b.length >= 4 && b.readUInt32BE(0) === 0x00000100 },
-  bmp: { kind: 'BMP', noun: 'image', min: 26, magic: b => b.length >= 2 && b.toString('latin1', 0, 2) === 'BM' },
-  woff: { kind: 'WOFF', noun: 'font', min: 44, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'wOFF' },
-  woff2: { kind: 'WOFF2', noun: 'font', min: 48, magic: b => b.length >= 4 && b.toString('latin1', 0, 4) === 'wOF2' },
-  ttf: { kind: 'TrueType', noun: 'font', min: 12, magic: isSfnt },
-  otf: { kind: 'OpenType', noun: 'font', min: 12, magic: isSfnt },
+// .ttf and .otf files in the wild carry either kind of outline, so both extensions take all three and the kind reported is the DETECTED one.
+const isSfnt = (b: Buffer): boolean => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || latin(b, 0, 4) === 'true' || latin(b, 0, 4) === 'OTTO')
+const sfntKind = (b: Buffer): string => (latin(b, 0, 4) === 'OTTO' ? 'OpenType (CFF)' : 'TrueType')
+
+// PNG: IHDR first (length 13, CRC right, valid depth and colour type), then chunks by their length to an IEND, with an IDAT before it.
+const PNG_DEPTHS: Record<number, number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] }
+function pngCheck(b: Buffer): Dims {
+  if (b.length < 33 || b.readUInt32BE(8) !== 13 || latin(b, 12, 16) !== 'IHDR') return null
+  if (crc32(b.subarray(12, 29)) !== b.readUInt32BE(29)) return null
+  if (!PNG_DEPTHS[b[25]]?.includes(b[24]) || b[26] !== 0 || b[27] !== 0 || b[28] > 1) return null // depth/colour pair, compression, filter, interlace
+  let pos = 33
+  let idat = false
+  for (let n = 0; n < 10_000 && pos + 12 <= b.length; n++) {
+    const len = b.readUInt32BE(pos)
+    const type = latin(b, pos + 4, pos + 8)
+    if (pos + 12 + len > b.length) return null
+    if (type === 'IDAT') idat = true
+    if (type === 'IEND') return len === 0 && idat ? [b.readUInt32BE(16), b.readUInt32BE(20)] : null
+    pos += 12 + len
+  }
+  return null
 }
-FAMILY.jpeg = FAMILY.jpg
-function jpegSize(b: Buffer): [number, number] | null {
+
+// JPEG: marker segments by their length up to the first frame header (SOF), which must be complete; an EOI must follow it.
+function jpegCheck(b: Buffer): Dims {
   let i = 2
   while (i + 4 <= b.length) {
     if (b[i] !== 0xff) return null
     const m = b[i + 1]
     if (m === 0xff) { i++; continue } // fill byte
     if (m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue } // standalone markers
-    if (m === 0xd9 || m === 0xda) return null // end of image / start of scan before any frame header
+    if (m === 0x00 || m === 0xd8 || m === 0xd9 || m === 0xda) return null // not valid before a frame header
     const len = b.readUInt16BE(i + 2)
+    if (len < 2 || i + 2 + len > b.length) return null
     if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
-      return i + 9 <= b.length ? [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)] : null // [width, height]
+      if (len < 8) return null
+      const [precision, h, w, nf] = [b[i + 4], b.readUInt16BE(i + 5), b.readUInt16BE(i + 7), b[i + 9]]
+      if (precision < 2 || precision > 16 || h === 0 || w === 0 || nf < 1 || len < 8 + 3 * nf) return null // height 0 (DNL) is refused: fail closed
+      return b.indexOf(Buffer.from([0xff, 0xd9]), i + 2 + len) === -1 ? null : [w, h]
     }
-    if (len < 2) return null
     i += 2 + len
   }
   return null
 }
-function sizeOf(ext: string, b: Buffer): [number, number] | null | 'none' {
-  switch (ext) {
-    case 'png': return b.toString('latin1', 12, 16) === 'IHDR' ? [b.readUInt32BE(16), b.readUInt32BE(20)] : null
-    case 'jpg': case 'jpeg': return jpegSize(b)
-    case 'gif': return [b.readUInt16LE(6), b.readUInt16LE(8)]
-    case 'webp': {
-      const c = b.toString('latin1', 12, 16)
-      if (c === 'VP8 ') return b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a ? [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff] : null
-      if (c === 'VP8L') { if (b[20] !== 0x2f) return null; const v = b.readUInt32LE(21); return [(v & 0x3fff) + 1, ((v >>> 14) & 0x3fff) + 1] }
-      if (c === 'VP8X') return [b.readUIntLE(24, 3) + 1, b.readUIntLE(27, 3) + 1]
-      return null
-    }
-    case 'ico': return b.readUInt16LE(4) >= 1 ? [b[6] || 256, b[7] || 256] : null
-    case 'bmp': {
-      const dib = b.readUInt32LE(14)
-      if (dib === 12) return [b.readUInt16LE(18), b.readUInt16LE(20)]
-      return dib >= 40 ? [Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22))] : null
-    }
-    default: return 'none'
-  }
+
+// WebP: the RIFF size must fit in the file (the file may carry at most one byte beyond it, a pad byte); the first chunk must fit in the RIFF.
+function webpCheck(b: Buffer): Dims {
+  if (b.length < 30) return null
+  const total = b.readUInt32LE(4) + 8
+  if (total < 20 || total > b.length || b.length - total > 1) return null
+  const c = latin(b, 12, 16)
+  const size = b.readUInt32LE(16)
+  if (20 + size > total) return null
+  if (c === 'VP8 ') return size >= 10 && b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a ? [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff] : null
+  if (c === 'VP8L') { if (size < 5 || b[20] !== 0x2f) return null; const v = b.readUInt32LE(21); return [(v & 0x3fff) + 1, ((v >>> 14) & 0x3fff) + 1] }
+  if (c === 'VP8X') return size >= 10 ? [b.readUIntLE(24, 3) + 1, b.readUIntLE(27, 3) + 1] : null
+  return null
 }
+
+// ICO: at least one entry; the whole directory is in the file and every entry has data that starts after it and ends inside the file.
+function icoCheck(b: Buffer): Dims {
+  const n = b.readUInt16LE(4)
+  const dir = 6 + 16 * n
+  if (n < 1 || dir > b.length) return null
+  for (let i = 0; i < n; i++) {
+    const size = b.readUInt32LE(6 + 16 * i + 8)
+    const off = b.readUInt32LE(6 + 16 * i + 12)
+    if (size < 1 || off < dir || off + size > b.length) return null
+  }
+  return [b[6] || 256, b[7] || 256]
+}
+
+// BMP: a known DIB header size, the file-size field no bigger than the file, pixel data starting after the headers and inside the file.
+const BMP_DIB = [12, 40, 52, 56, 108, 124]
+function bmpCheck(b: Buffer): Dims {
+  if (b.length < 26) return null
+  const dib = b.readUInt32LE(14)
+  if (!BMP_DIB.includes(dib) || 14 + dib > b.length || b.readUInt32LE(2) > b.length) return null
+  const off = b.readUInt32LE(10)
+  if (off < 14 + dib || off >= b.length) return null
+  return dib === 12 ? [b.readUInt16LE(18), b.readUInt16LE(20)] : [Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22))]
+}
+
+// sfnt (TrueType/OpenType): a sane table count, the whole table directory in the file and every table inside the file.
+function sfntCheck(b: Buffer): Dims {
+  const n = b.readUInt16BE(4)
+  if (n < 1 || n > 512 || 12 + 16 * n > b.length) return null
+  for (let i = 0; i < n; i++) if (b.readUInt32BE(12 + 16 * i + 8) + b.readUInt32BE(12 + 16 * i + 12) > b.length) return null
+  return 'none'
+}
+// WOFF: the length field is the file length, and the whole table directory and every table are in the file. WOFF2: length field and table count.
+function woffCheck(b: Buffer): Dims {
+  if (b.length < 44 || b.readUInt32BE(8) !== b.length) return null
+  const n = b.readUInt16BE(12)
+  if (n < 1 || 44 + 20 * n > b.length) return null
+  for (let i = 0; i < n; i++) if (b.readUInt32BE(44 + 20 * i + 4) + b.readUInt32BE(44 + 20 * i + 8) > b.length) return null
+  return 'none'
+}
+const woff2Check = (b: Buffer): Dims => (b.length >= 48 && b.readUInt32BE(8) === b.length && b.readUInt16BE(12) >= 1 ? 'none' : null)
+
+type Family = { kind: string; noun: 'image' | 'font'; magic: (b: Buffer) => boolean; check: (b: Buffer) => Dims; kindOf?: (b: Buffer) => string }
+const FAMILY: Record<string, Family> = {
+  png: { kind: 'PNG', noun: 'image', magic: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), check: pngCheck },
+  jpg: { kind: 'JPEG', noun: 'image', magic: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff, check: jpegCheck },
+  gif: { kind: 'GIF', noun: 'image', magic: b => b.length >= 6 && /^GIF8[79]a$/.test(latin(b, 0, 6)), check: b => (b.length >= 14 && b[b.length - 1] === 0x3b ? [b.readUInt16LE(6), b.readUInt16LE(8)] : null) },
+  webp: { kind: 'WebP', noun: 'image', magic: b => b.length >= 12 && latin(b, 0, 4) === 'RIFF' && latin(b, 8, 12) === 'WEBP', check: webpCheck },
+  ico: { kind: 'ICO', noun: 'image', magic: b => b.length >= 4 && b.readUInt32BE(0) === 0x00000100, check: icoCheck },
+  bmp: { kind: 'BMP', noun: 'image', magic: b => b.length >= 2 && latin(b, 0, 2) === 'BM', check: bmpCheck },
+  woff: { kind: 'WOFF', noun: 'font', magic: b => b.length >= 4 && latin(b, 0, 4) === 'wOFF', check: woffCheck },
+  woff2: { kind: 'WOFF2', noun: 'font', magic: b => b.length >= 4 && latin(b, 0, 4) === 'wOF2', check: woff2Check },
+  ttf: { kind: 'TrueType', noun: 'font', magic: isSfnt, check: sfntCheck, kindOf: sfntKind },
+  otf: { kind: 'OpenType', noun: 'font', magic: isSfnt, check: sfntCheck, kindOf: sfntKind },
+}
+FAMILY.jpeg = FAMILY.jpg
 export function inspectBinary(path: string, bytes: Buffer): BinaryInspection {
   const ext = extOf(path)
   const f = Object.hasOwn(FAMILY, ext) ? FAMILY[ext] : undefined // hasOwn: a name ending .constructor must not find Object's own members
   if (!f) return { ok: false, reason: `File ${show(path)} is not an image or font type the pipeline can check` }
   if (!f.magic(bytes)) return { ok: false, reason: `File ${show(path)} has a .${ext} name but its contents are not ${f.noun === 'font' ? `a ${f.kind} font` : `a${/^[AEIOU]/.test(f.kind) ? 'n' : ''} ${f.kind} image`}` }
-  const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header` }
-  if (bytes.length < f.min) return bad
-  const s = sizeOf(ext, bytes)
-  if (s === 'none') return { ok: true, kind: f.kind, bytes: bytes.length }
-  if (!s || s.some(n => n < 1 || n > MAX_IMAGE_SIDE)) return bad
-  return { ok: true, kind: f.kind, width: s[0], height: s[1], bytes: bytes.length }
+  let s: Dims
+  try { s = f.check(bytes) } catch { s = null } // a read past the end of a short file is a malformed file
+  const kind = f.kindOf ? f.kindOf(bytes) : f.kind
+  const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header or structure (it is damaged or incomplete)` }
+  if (s === null) return bad
+  if (s === 'none') return { ok: true, kind, bytes: bytes.length }
+  if (s[0] < 1 || s[1] < 1) return bad
+  if (s[0] > MAX_IMAGE_SIDE || s[1] > MAX_IMAGE_SIDE) return { ok: false, reason: `File ${show(path)} is ${s[0]}x${s[1]} pixels; the pipeline accepts at most ${MAX_IMAGE_SIDE.toLocaleString('en-US')} on a side. Resize it.` }
+  return { ok: true, kind, width: s[0], height: s[1], bytes: bytes.length }
 }
 
 // readBlob returns the exact bytes of a git blob by sha. A rejection propagates (the caller decides defer vs block).

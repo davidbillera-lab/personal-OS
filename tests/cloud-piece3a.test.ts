@@ -17,6 +17,7 @@ import {
 } from '@/lib/cloud-build'
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { GitHubHttpError } from '@/lib/github'
+import { pngBytes } from './helpers/binary-bytes'
 import { BASE, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
 const ID = uid(1)
@@ -86,11 +87,8 @@ describe('item 2: NOTES with a closing fence, an @name, a link and Telegram form
 // ---- item 5: review-input cases ------------------------------------------------------------------------------------------
 
 describe('item 5: binaries and text the reviewer cannot check', () => {
-  // A real PNG header (built from bytes: global git excludes drop fixture files): 180x180, then `tail` as the rest of the file.
-  const pngOf = (w = 180, h = 180, tail = Buffer.alloc(9)) => {
-    const dim = Buffer.alloc(8); dim.writeUInt32BE(w, 0); dim.writeUInt32BE(h, 4)
-    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]), Buffer.from('IHDR'), dim, tail])
-  }
+  // A genuinely valid PNG (IHDR with its CRC, an IDAT carrying `tail`, an IEND), built from bytes: global git excludes drop fixture files.
+  const pngOf = (w = 180, h = 180, tail = Buffer.alloc(9)) => pngBytes(w, h, tail)
   const PNG = pngOf()
   const addBinary = (r: Rig, path: string, bytes: Buffer) => {
     const sha = gitBlobSha(bytes)
@@ -115,7 +113,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (1)')
     expect(body).toContain(line)
-    expect(body).toContain('also checked by the pipeline (file type, image size)')
+    expect(body).toContain('also checked by the pipeline (file type, header and container structure, image size; pixel data not decoded)')
     expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
     // the card and the ping carry the count and a pointer (never a clipped list); the full list is in the PR and cloud_qc
     expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
@@ -280,7 +278,7 @@ Binary files /dev/null and b/public/big.png differ
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r.qc.calls).toHaveLength(1) // the reviewer ran once
-    expect(r.g.prs[0].body).toContain('binary, checked by the pipeline (PNG, 180x180, 33 bytes), not reviewed: public/logo.png')
+    expect(r.g.prs[0].body).toContain(`binary, checked by the pipeline (PNG, 180x180, ${PNG.length} bytes), not reviewed: public/logo.png`)
   })
 
   // B1 (CodexQC round 1 on #57): the disclosure is complete, never clipped, or the build blocks.
@@ -305,7 +303,7 @@ Binary files /dev/null and b/public/big.png differ
     const paths = Array.from({ length: 20 }, (_, i) => `public/images/generated/banner-large-${String(i).padStart(3, '0')}.png`)
     const ents = addMany(r, paths)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    const lastLine = `binary, checked by the pipeline (PNG, 29x10, 33 bytes), not reviewed: ${paths[19]}, mode 100644, base blob none -> head blob ${ents[19].sha}`
+    const lastLine = `binary, checked by the pipeline (PNG, 29x10, ${pngOf(29, 10, Buffer.from([19, 0, 0, 0, 0, 0, 0, 0, 0])).length} bytes), not reviewed: ${paths[19]}, mode 100644, base blob none -> head blob ${ents[19].sha}`
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (20)')
     expect(body).toContain(lastLine)
