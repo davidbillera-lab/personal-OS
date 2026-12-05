@@ -244,7 +244,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     const blob = r.github.blob
     r.github.blob = async (repo: string, s: string, t: number) => { if (s === sha) throw new GitHubHttpError(404, 'Not Found'); return blob(repo, s, t) }
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r.row(ID).cloud_outcome.reason).toBe("File public/logo.png could not be read from GitHub, so the pipeline can't check it. Check the file is committed at the head of the branch, then start a new request.")
+    expect(r.row(ID).cloud_outcome.reason).toBe("File public/logo.png could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request.")
     expect(r.qc.calls).toEqual([])
   })
 

@@ -1151,7 +1151,7 @@ export async function checkBinaries(
         done[i] = { path: c.path, sha: c.new_sha!, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes }
       } catch (err) {
         halted = true
-        if (definite(err, [403, 404, 422])) blocks.set(i, `File ${shownPath(c.path)} could not be read from GitHub, so the pipeline can't check it. Check the file is committed at the head of the branch, then start a new request.`)
+        if (definite(err, [403, 404, 422])) blocks.set(i, `File ${shownPath(c.path)} could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request.`)
         else errors.set(i, err)
       }
     }

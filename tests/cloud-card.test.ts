@@ -59,6 +59,11 @@ describe('cloudCardView', () => {
     }
   })
 
+  it('blocked: the asset read failure text reaches the card unchanged', () => {
+    const reason = "File public/logo.png could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request."
+    expect(cloudCardView({ ...base, status: 'blocked', cloud_outcome: { status: 'blocked', reason } })!.reason).toBe(reason)
+  })
+
   it('failed: the reason and the cost are both shown', () => {
     const v = cloudCardView({ ...base, status: 'failed', cloud_outcome: { status: 'failed', reason: 'The agent session ended with an error.' }, cloud_cost_cents: 88 })!
     expect(v.reason).toBe('The agent session ended with an error.')

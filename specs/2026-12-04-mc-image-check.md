@@ -51,7 +51,7 @@ Font compatibility policy: either extension accepts any of the three sfnt magics
 Refusals (fail-closed, plain English, same `cant()`/`show()` style as the file):
 - Bytes don't match the extension: "File X has a .png name but its contents are not a PNG image. Rename it to match its real type or re-export it as PNG."
 - Header or structure malformed, or a dimension zero: "File X: could not read its image header or structure (it is damaged or incomplete). Re-export or replace it."
-- A definite GitHub read failure: "... could not be read from GitHub, so the pipeline can't check it. Check the file is committed at the head of the branch, then start a new request."
+- A definite GitHub read failure (403, 404 or 422 that is not a rate limit): "File X could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request."
 - A checked file git showed as text (its text hunks reach the reviewer) is disclosed as "shown as text in the diff, also checked by the pipeline", never as binary and unreviewed.
 - A side over 16,384: "File X is 20000x300 pixels; the pipeline accepts at most 16,384 on a side. Resize it."
 
@@ -63,13 +63,13 @@ In `decide()` (`lib/cloud-build.ts` ~1250), after `listBinaries` and `binaryList
 
 1. Caps, checked before any download, each a `block` with a reason that tells the owner what to do:
    - more than 20 binaries with a head blob: "This change adds or changes N binary files; the pipeline checks at most 20. Split it into smaller requests."
-   - a blob over 5 MB (checked after the read, see below): "File X is over 5 MB; keep large files out of the repo or split the request."
+   - a file over 5 MB by its size in the head tree (checked before any download; a path saved before the tree size was recorded is checked after its read): "File X is N MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo."
 2. For each binary with a head blob (`new_blob` not null; a deleted file needs no check): read it with `gh.blob(repo, new_blob, budget(...))` (at most 4 at a time), run `inspectBinary`. Any refusal → `block(reason, kept)`. The reviewer is never paid for.
-3. A read failure or timeout is infrastructure, not an answer: throw, so the run defers like other GitHub failures (same pattern as the review-input proof). Never block on it.
+3. A definite GitHub answer about the file (403, 404 or 422 that is not a rate limit) blocks with the text above. A timeout, a 5xx or a throttled answer (429, or a 403 with the rate limit exhausted or a retry-after) is infrastructure, not an answer: throw, so the run defers like other GitHub failures (same pattern as the review-input proof).
 4. Add the result to each `BinaryNote`: optional `kind`, `width`, `height`, `bytes`. `binaryLine` prints them when present, e.g. `binary, checked by the pipeline (PNG, 180x180, 3,214 bytes), not reviewed: app/apple-icon.png, mode 100644, base blob none -> head blob 1a2b...`. Old saved notes without these fields still print as today. Saved into `cloud_qc.binaries` as now (write-once).
 5. The check runs before the QC admission re-check, so its time is counted: re-check `QC_ADMISSION_MS` after it, as the code already does before paying for the reviewer.
 
-Blob size: `readBlob` (`lib/github.ts:140`) downloads the whole base64 body and verifies length and sha, so the 5 MB cap is checked on `bytes.length` after the read. One oversized read can happen before the block; mark it with a `minimal:` comment (upgrade path: read sizes from the tree first). `new_blob` must be a full 40-character sha for `readBlob`; if `BinaryNote` holds an abbreviated id, take the full one from the compare `changes` already in `decide()`.
+Blob size: the 5 MB limit and the 20-file count are checked from the head tree's entry sizes before any blob is read (`binaryLimitReason`, applied in `decide()` before the text proof's reads). `readBlob` (`lib/github.ts:140`) downloads the whole base64 body and verifies length and sha, so `bytes.length` is also checked after the read as a backstop for a path with no recorded tree size. `new_blob` must be a full 40-character sha for `readBlob`; if `BinaryNote` holds an abbreviated id, take the full one from the compare `changes` already in `decide()`.
 
 Tests (finish-flow): image that passes → reviewer called, note includes kind and size, PR body line shows them; wrong-type image → blocked, reviewer not called; 21 binaries → blocked before any read; blob read throws → deferred, not blocked.
 
