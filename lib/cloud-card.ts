@@ -45,7 +45,8 @@ export function cloudCardView(r: CloudCardInput): CloudCardView | null {
   const outcome = r.cloud_outcome ?? null
   const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : null)
   const verdict = text(r.cloud_qc?.verdict) ?? text(outcome?.verdict)
-  const binaries = Array.isArray(r.cloud_qc?.binaries) ? (r.cloud_qc!.binaries as unknown[]).length : 0
+  // only the notes the reviewer did not see: a checked file shown as text (as_text) is not "not reviewed"
+  const binaries = Array.isArray(r.cloud_qc?.binaries) ? (r.cloud_qc!.binaries as unknown[]).filter(b => !(b as { as_text?: unknown } | null)?.as_text).length : 0
   return {
     headline: building ? 'Building in the cloud' : null,
     sessionId: text(r.cloud_session_id),

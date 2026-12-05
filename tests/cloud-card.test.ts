@@ -33,6 +33,13 @@ describe('cloudCardView', () => {
     expect(v.reason).toBeNull()
   })
 
+  it('a checked file shown as text is not counted as not reviewed', () => {
+    const v = cloudCardView({ ...base, status: 'awaiting_approval', cloud_session_id: 'sesn_abc', cloud_qc: { verdict: 'SHIP', binaries: [{ path: 'a.png' }, { path: 'b.png', as_text: true }] } })!
+    expect(v.binaryLine).toBe('1 binary file not reviewed; the complete list is in the PR description')
+    const only = cloudCardView({ ...base, status: 'awaiting_approval', cloud_session_id: 'sesn_abc', cloud_qc: { verdict: 'SHIP', binaries: [{ path: 'b.png', as_text: true }] } })!
+    expect(only.binaryLine).toBeNull()
+  })
+
   it('cost still being recorded says pending, not a partial number', () => {
     const v = cloudCardView({ ...base, status: 'failed', cloud_cost_cents: 50, cloud_cost_open: true })!
     expect(v.cost).toMatch(/^pending/)
@@ -50,6 +57,11 @@ describe('cloudCardView', () => {
     for (const bad of ['javascript:alert(1)', 'http://github.com/o/r/pull/1', 'https://evil.example/o/r/pull/1', 'https://github.com/o/r/pull/1/../x', 'https://github.com/o/r/pull/1?x=<script>']) {
       expect(cloudCardView({ ...base, status: 'awaiting_approval', cloud_pr_url: bad })!.prUrl).toBeNull()
     }
+  })
+
+  it('blocked: the asset read failure text reaches the card unchanged', () => {
+    const reason = "File public/logo.png could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request."
+    expect(cloudCardView({ ...base, status: 'blocked', cloud_outcome: { status: 'blocked', reason } })!.reason).toBe(reason)
   })
 
   it('failed: the reason and the cost are both shown', () => {
