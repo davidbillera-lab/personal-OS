@@ -563,7 +563,7 @@ export type CloudRow = {
 // binaries: the image and font files this change adds or edits, which the reviewer was told it did not review (saved so a
 // later run's PR body can list them without re-reading the diff).
 export type CloudQc = { repo: string; base_sha: string; head_sha: string; verdict: string; notes: string; qc_run_id?: string | null; binaries?: BinaryNote[] }
-// binaries: the image and font files already checked at this head (path, blob id, type, size), so a re-entry never reads them again.
+// binaries: the image and font files already header-checked at this head (path, blob id, type, size), so a re-entry never reads them again.
 export type ReviewInputCheckpoint = { repo: string; base_sha: string; head_sha: string; diff_sha256: string; verified_at: string; binaries?: CheckedBinary[] }
 
 const ROW_COLS = 'id,title,project_id,task_id,status,cloud_start_claimed_at,cloud_repo,cloud_session_id,cloud_branch,cloud_head_sha,cloud_base_sha,'
@@ -1088,7 +1088,7 @@ export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
   return n <= BINARY_LIST_MAX ? null : `This change adds or changes ${binaries.length} binary files and the list of them is too long to show in full in the pull request (${n.toLocaleString('en-US')} characters, limit ${BINARY_LIST_MAX.toLocaleString('en-US')}), so the merge owner could not see every one; split it into smaller requests`
 }
 
-// The pipeline's own look at every image and font with contents at the head (lib/review-diff.ts inspectBinary), before the
+// The pipeline's header check of every image and font with contents at the head (lib/review-diff.ts inspectBinary), before the
 // reviewer is paid for. Caps: 20 files and 5 MB each, both checked from the tree BEFORE any read (the tree entry's size).
 // A refusal, and a definite GitHub answer about a file (403/404/422: a submodule, a missing object), is a block with a reason
 // naming the file. A transient failure (timeout, 5xx, rate limit) is infrastructure, never an answer: it defers. Bounded:
@@ -1176,7 +1176,7 @@ export async function checkBinaries(
 }
 
 const binaryHeading = (binaries: BinaryNote[]): string => binaries.some(binaryChecked)
-  ? `Binary files NOT reviewed (${binaries.length}); CodexQC was told so. They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}):`
+  ? `Binary files NOT reviewed (${binaries.length}); CodexQC was told so. They are checked by blob id and mode, and each one with contents at the head was also header-checked by the pipeline (${BINARY_CHECK_SCOPE}):`
   : `Binary files NOT reviewed (${binaries.length}); CodexQC was told so and they are checked by blob id and mode only:`
 
 const prBody = (a: { id: string; title: string | null; verdict: string; headSha: string; summary: Extract<CloudSummary, { ok: true }>; binaries: BinaryNote[]; replaces?: string | null; contains?: boolean }) => [
@@ -1188,7 +1188,7 @@ const prBody = (a: { id: string; title: string | null; verdict: string; headSha:
     ? `Replaces the first attempt's draft PR: ${a.replaces}. Close that one; this PR contains its commits.`
     : `Follows up on the first attempt's draft PR: ${a.replaces}. This PR is NOT confirmed to contain its reviewed commit; check before closing that one.`] : []),
   ...(notReviewedNotes(a.binaries).length ? ['', binaryHeading(notReviewedNotes(a.binaries)), fenceForGitHub(notReviewedNotes(a.binaries).map(binaryLine).join('\n'), Infinity)] : []),
-  ...(asTextNotes(a.binaries).length ? ['', `Shown as text in the diff and also checked by the pipeline (${asTextNotes(a.binaries).length}):`, fenceForGitHub(asTextNotes(a.binaries).map(binaryLine).join('\n'), Infinity)] : []),
+  ...(asTextNotes(a.binaries).length ? ['', `Shown as text in the diff and also header-checked by the pipeline (${asTextNotes(a.binaries).length}):`, fenceForGitHub(asTextNotes(a.binaries).map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
   fenceForGitHub(`Title: ${oneLine(a.title ?? '', 200)}\n${agentText({ testsCommand: a.summary.testsCommand, changed: a.summary.changed, notes: a.summary.notes })}`),
@@ -1369,7 +1369,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const unseen = notReviewedNotes(binaries)
     const seenAsText = asTextNotes(binaries)
     const sep = diff.endsWith('\n') ? '' : '\n'
-    const reviewerDiff = `${diff}${unseen.length ? `${sep}\n${unseen.some(binaryChecked) ? `Binary files in this change, NOT reviewed (${unseen.length}). They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}); a deleted file has no contents to check:` : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${unseen.map(binaryLine).join('\n')}\n` : ''}${seenAsText.length ? `${unseen.length ? '' : sep}\nShown as text in the diff above and also checked by the pipeline (${seenAsText.length}):\n${seenAsText.map(binaryLine).join('\n')}\n` : ''}`
+    const reviewerDiff = `${diff}${unseen.length ? `${sep}\n${unseen.some(binaryChecked) ? `Binary files in this change, NOT reviewed (${unseen.length}). They are checked by blob id and mode, and each one with contents at the head was also header-checked by the pipeline (${BINARY_CHECK_SCOPE}); a deleted file has no contents to check:` : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${unseen.map(binaryLine).join('\n')}\n` : ''}${seenAsText.length ? `${unseen.length ? '' : sep}\nShown as text in the diff above and also header-checked by the pipeline (${seenAsText.length}):\n${seenAsText.map(binaryLine).join('\n')}\n` : ''}`
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
       commitUrl: `https://github.com/${repo}/commit/${headSha}`, timeoutMs: budget(deps, deadline, CAP_QC_MS),

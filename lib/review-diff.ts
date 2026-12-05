@@ -190,7 +190,7 @@ export const notReviewedNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b 
 export const asTextNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => b.as_text)
 export const binaryChecked = (b: BinaryNote): boolean => typeof b.kind === 'string' && b.kind !== ''
 const checkedDetail = (b: BinaryNote): string => [b.kind, b.width && b.height ? `${b.width}x${b.height}` : null, typeof b.bytes === 'number' ? `${b.bytes.toLocaleString('en-US')} bytes` : null].filter(Boolean).join(', ')
-export const binaryLine = (b: BinaryNote): string => `${b.as_text ? `shown as text in the diff, also checked by the pipeline (${checkedDetail(b)}): ` : `binary, ${binaryChecked(b) ? `checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: `}${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
+export const binaryLine = (b: BinaryNote): string => `${b.as_text ? `shown as text in the diff, also header-checked by the pipeline (${checkedDetail(b)}): ` : `binary, ${binaryChecked(b) ? `header-checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: `}${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
 
 // The binary exception is for regular, non-executable files only: mode 100644 on every side that exists. Executable
 // (100755), symlink (120000), submodule (160000) or any other mode fails closed, even when the diff and the trees agree.
@@ -207,7 +207,7 @@ export const binaryModeReason = (path: string, oldMode: string | null, newMode: 
 // mode 100644 and "nothing loads a file by its name" stay the safety boundary. Fails closed: anything unreadable is a refusal.
 export const MAX_IMAGE_SIDE = 16_384
 export type BinaryInspection = { ok: true; kind: string; width?: number; height?: number; bytes: number } | Fail
-// What a structure check returns: the image's [width, height], 'none' for a font (no size), or null when malformed.
+// What a header check returns: the image's [width, height], 'none' for a font (no size), or null when a header field or declared length fails.
 type Dims = [number, number] | 'none' | null
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0 } return t })()
 const crc32 = (b: Buffer): number => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0 }
@@ -218,7 +218,7 @@ const latin = (b: Buffer, from: number, to: number): string => b.toString('latin
 const isSfnt = (b: Buffer): boolean => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || latin(b, 0, 4) === 'true' || latin(b, 0, 4) === 'OTTO')
 const sfntKind = (b: Buffer): string => (latin(b, 0, 4) === 'OTTO' ? 'OpenType (CFF)' : 'TrueType')
 
-// PNG: IHDR first (length 13, CRC right, valid depth and colour type), then chunks by their length to an IEND, with an IDAT before it (a long APNG is fine).
+// PNG: IHDR first (length 13, CRC matches, depth and colour type are a permitted pair), then chunks by their length to an IEND, with an IDAT before it (a long APNG is fine).
 const PNG_DEPTHS: Record<number, number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] }
 function pngCheck(b: Buffer): Dims {
   if (b.length < 33 || b.readUInt32BE(8) !== 13 || latin(b, 12, 16) !== 'IHDR') return null
@@ -406,7 +406,7 @@ export function inspectBinary(path: string, bytes: Buffer): BinaryInspection {
   let s: Dims
   try { s = f.check(bytes) } catch { s = null } // a read past the end of a short file is a malformed file
   const kind = f.kindOf ? f.kindOf(bytes) : f.kind
-  const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header or structure (it is damaged or incomplete). Re-export or replace it.` }
+  const bad: Fail = { ok: false, reason: `File ${show(path)} failed the pipeline's header check (it may be damaged, incomplete or an unusual variant). Re-export or replace it.` }
   if (s === null) return bad
   if (s === 'none') return { ok: true, kind, bytes: bytes.length }
   if (s[0] < 1 || s[1] < 1) return bad

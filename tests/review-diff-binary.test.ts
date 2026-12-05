@@ -5,10 +5,10 @@ import {
 } from './helpers/binary-bytes'
 
 const TT = Buffer.from([0, 1, 0, 0])
-const damaged = (noun: 'image' | 'font', name: string) => ({ ok: false, reason: `File ${name}: could not read its ${noun} header or structure (it is damaged or incomplete). Re-export or replace it.` })
+const damaged = (noun: 'image' | 'font', name: string) => ({ ok: false, reason: `File ${name} failed the pipeline's header check (it may be damaged, incomplete or an unusual variant). Re-export or replace it.` })
 
 describe('inspectBinary', () => {
-  it('reads type and size from one genuinely valid file per format', () => {
+  it('reads type and size from one header-valid sample per format', () => {
     expect(inspectBinary('a.png', pngBytes(180, 180))).toEqual({ ok: true, kind: 'PNG', width: 180, height: 180, bytes: pngBytes(180, 180).length })
     expect(inspectBinary('a.JPG', jpegBytes(640, 480))).toMatchObject({ ok: true, kind: 'JPEG', width: 640, height: 480 })
     expect(inspectBinary('a.jpeg', jpegBytes(7, 9))).toMatchObject({ ok: true, width: 7, height: 9 })
@@ -44,7 +44,7 @@ describe('inspectBinary', () => {
     expect(inspectBinary('a.ico', gifBytes(1, 1))).toMatchObject({ ok: false, reason: expect.stringContaining('not an ICO image') })
   })
 
-  it('PNG: a header or container that is malformed is refused (IHDR length, CRC, IEND, truncated chunk, depth, zero size)', () => {
+  it('PNG: a file that fails the header/length checks is refused (IHDR length, CRC, IEND, truncated chunk, depth, zero size)', () => {
     const good = pngBytes(1, 1)
     const ihdrLen12 = Buffer.from(good); ihdrLen12.writeUInt32BE(12, 8)
     const badCrc = Buffer.from(good); badCrc[29] ^= 0xff
@@ -56,7 +56,7 @@ describe('inspectBinary', () => {
     expect(crc32(Buffer.from('IEND'))).toBe(0xae426082) // the table implementation matches the well-known IEND CRC
   })
 
-  it('JPEG: a frame header or end marker that is missing or cut off is refused', () => {
+  it('JPEG: a frame header or end marker that fails the header/length checks is refused', () => {
     const good = jpegBytes(8, 8)
     const sofPastEof = good.subarray(0, 16) // SOF0 declares 11 bytes but only a few remain
     for (const bytes of [sofPastEof, jpegBytes(8, 8, false), jpegBytes(0, 8), jpegBytes(8, 0), Buffer.from([0xff, 0xd8, 0xff, 0xd9, 0, 0])]) expect(inspectBinary('a.jpg', bytes)).toEqual(damaged('image', 'a.jpg'))
@@ -133,10 +133,10 @@ describe('inspectBinary', () => {
 
   it('binaryLine reads correctly for a checked note and for an old saved note without the fields', () => {
     const base = { path: 'app/i.png', mode: '100644', old_blob: null, new_blob: 'abc' }
-    expect(binaryLine({ ...base, kind: 'PNG', width: 180, height: 180, bytes: 3214 })).toBe('binary, checked by the pipeline (PNG, 180x180, 3,214 bytes), not reviewed: app/i.png, mode 100644, base blob none -> head blob abc')
+    expect(binaryLine({ ...base, kind: 'PNG', width: 180, height: 180, bytes: 3214 })).toBe('binary, header-checked by the pipeline (PNG, 180x180, 3,214 bytes), not reviewed: app/i.png, mode 100644, base blob none -> head blob abc')
     expect(binaryLine({ ...base, kind: 'WOFF2', bytes: 9 })).toContain('(WOFF2, 9 bytes)')
     // a file git showed as text is not called binary or unreviewed
-    expect(binaryLine({ ...base, kind: 'PNG', width: 1, height: 1, bytes: 70, as_text: true })).toBe('shown as text in the diff, also checked by the pipeline (PNG, 1x1, 70 bytes): app/i.png, mode 100644, base blob none -> head blob abc')
+    expect(binaryLine({ ...base, kind: 'PNG', width: 1, height: 1, bytes: 70, as_text: true })).toBe('shown as text in the diff, also header-checked by the pipeline (PNG, 1x1, 70 bytes): app/i.png, mode 100644, base blob none -> head blob abc')
     expect(binaryLine(base)).toBe('binary, not reviewed: app/i.png, mode 100644, base blob none -> head blob abc')
   })
 })

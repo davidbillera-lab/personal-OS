@@ -87,7 +87,7 @@ describe('item 2: NOTES with a closing fence, an @name, a link and Telegram form
 // ---- item 5: review-input cases ------------------------------------------------------------------------------------------
 
 describe('item 5: binaries and text the reviewer cannot check', () => {
-  // A genuinely valid PNG (IHDR with its CRC, an IDAT carrying `tail`, an IEND), built from bytes: global git excludes drop fixture files.
+  // A header-valid PNG (IHDR with its CRC, an IDAT carrying `tail`, an IEND), built from bytes: global git excludes drop fixture files.
   const pngOf = (w = 180, h = 180, tail = Buffer.alloc(9)) => pngBytes(w, h, tail)
   const PNG = pngOf()
   const addBinary = (r: Rig, path: string, bytes: Buffer) => {
@@ -103,19 +103,19 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.seedBuild()
     const sha = addBinary(r, 'public/logo.png', PNG)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    const line = `binary, checked by the pipeline (PNG, 180x180, ${PNG.length} bytes), not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha}`
+    const line = `binary, header-checked by the pipeline (PNG, 180x180, ${PNG.length} bytes), not reviewed: public/logo.png, mode 100644, base blob none -> head blob ${sha}`
     expect(r.qc.calls).toHaveLength(1)
     expect(r.qc.calls[0].diff).toContain(line)
     expect(r.qc.calls[0].diff).toContain('NOT reviewed')
-    expect(r.qc.calls[0].diff).toContain('checked by the pipeline')
+    expect(r.qc.calls[0].diff).toContain('header-checked by the pipeline')
     // the appendix heading says what the PR heading says: blob id and mode for all, the pipeline's check only for files with contents
-    expect(r.qc.calls[0].diff).toContain('They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (file signature matches its extension, header fields and image size read, declared lengths fit inside the file; not a full validation (image and font data are not decoded), so look at the file in the PR); a deleted file has no contents to check:')
+    expect(r.qc.calls[0].diff).toContain('They are checked by blob id and mode, and each one with contents at the head was also header-checked by the pipeline (file signature matches its extension, header fields and image size read, declared lengths fit inside the file; not a full validation (image and font data are not decoded), so look at the file in the PR); a deleted file has no contents to check:')
     expect(r.qc.calls[0].checkedBinaries).toBe(1) // a count only, for the reviewer's trusted prompt
     expect(r.qc.calls[0].diff.startsWith(r.g.diff as string)).toBe(true) // the real diff is untouched; the list is appended
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (1)')
     expect(body).toContain(line)
-    expect(body).toContain('also checked by the pipeline (file signature matches its extension, header fields and image size read, declared lengths fit inside the file; not a full validation (image and font data are not decoded), so look at the file in the PR)')
+    expect(body).toContain('also header-checked by the pipeline (file signature matches its extension, header fields and image size read, declared lengths fit inside the file; not a full validation (image and font data are not decoded), so look at the file in the PR)')
     expect(r.row(ID).cloud_qc.binaries).toEqual([{ path: 'public/logo.png', mode: '100644', old_blob: null, new_blob: sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
     // the card and the ping carry the count and a pointer (never a clipped list); the full list is in the PR and cloud_qc
     expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1); the complete list is in the PR description.')
@@ -204,7 +204,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(r.qc.calls[0].checkedBinaries).toBe(1) // 2 disclosed, 1 checked
     expect(r.qc.calls[0].checkedBinaries).toBe(notes.filter((n: any) => n.kind).length)
     expect(r.qc.calls[0].diff).toContain('binary, not reviewed: public/old.png, mode 100644')
-    expect(r.qc.calls[0].diff).not.toContain('checked by the pipeline (PNG, 5x5')
+    expect(r.qc.calls[0].diff).not.toContain('header-checked by the pipeline (PNG, 5x5')
     expect(r.g.calls.blobs).not.toContain(goneSha) // nothing was read for the deleted side
     expect(r.g.prs[0].body).toContain('Binary files NOT reviewed (2)')
   })
@@ -345,7 +345,7 @@ Binary files /dev/null and b/public/big.png differ
     const body = r.g.prs[0].body!
     expect(body).toContain('checked by blob id and mode only')
     expect(body).toContain('binary, not reviewed: public/logo.png')
-    expect(body).not.toContain('checked by the pipeline')
+    expect(body).not.toContain('header-checked by the pipeline')
   })
 
   it('a checked allowlisted file whose text the reviewer DOES see is listed as shown as text and is not in the count of files it cannot see', async () => {
@@ -369,10 +369,10 @@ ${String.fromCharCode(92)} No newline at end of file
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r.row(ID).cloud_qc.binaries).toEqual([expect.objectContaining({ path: 'public/t.gif', kind: 'GIF', as_text: true })])
     expect(r.qc.calls[0].checkedBinaries).toBe(0) // nothing the reviewer could not see
-    expect(r.qc.calls[0].diff).toContain('Shown as text in the diff above and also checked by the pipeline (1):')
+    expect(r.qc.calls[0].diff).toContain('Shown as text in the diff above and also header-checked by the pipeline (1):')
     expect(r.qc.calls[0].diff).not.toContain('NOT reviewed')
     expect(r.g.prs[0].body).not.toContain('Binary files NOT reviewed')
-    expect(r.g.prs[0].body).toContain('Shown as text in the diff and also checked by the pipeline (1):')
+    expect(r.g.prs[0].body).toContain('Shown as text in the diff and also header-checked by the pipeline (1):')
   })
 
   it('a checked image shown as text is listed under its own heading and left out of the not-reviewed count, the card and the ping', async () => {
@@ -388,9 +388,9 @@ ${String.fromCharCode(92)} No newline at end of file
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (1)')
-    expect(body).toContain('Shown as text in the diff and also checked by the pipeline (1):')
-    expect(body).toContain('shown as text in the diff, also checked by the pipeline (PNG, 1x1, 70 bytes): public/shown.png')
-    expect(body).not.toContain('binary, checked by the pipeline (PNG, 1x1')
+    expect(body).toContain('Shown as text in the diff and also header-checked by the pipeline (1):')
+    expect(body).toContain('shown as text in the diff, also header-checked by the pipeline (PNG, 1x1, 70 bytes): public/shown.png')
+    expect(body).not.toContain('binary, header-checked by the pipeline (PNG, 1x1')
     expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1);')
     expect(r.sent[r.sent.length - 1]).toContain('Binary files not reviewed (1);')
   })
@@ -406,7 +406,7 @@ ${String.fromCharCode(92)} No newline at end of file
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r.qc.calls).toHaveLength(1) // the reviewer ran once
-    expect(r.g.prs[0].body).toContain(`binary, checked by the pipeline (PNG, 180x180, ${PNG.length} bytes), not reviewed: public/logo.png`)
+    expect(r.g.prs[0].body).toContain(`binary, header-checked by the pipeline (PNG, 180x180, ${PNG.length} bytes), not reviewed: public/logo.png`)
   })
 
   // B1 (CodexQC round 1 on #57): the disclosure is complete, never clipped, or the build blocks.
@@ -431,7 +431,7 @@ ${String.fromCharCode(92)} No newline at end of file
     const paths = Array.from({ length: 20 }, (_, i) => `public/images/generated/banner-large-${String(i).padStart(3, '0')}.png`)
     const ents = addMany(r, paths)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
-    const lastLine = `binary, checked by the pipeline (PNG, 29x10, ${pngOf(29, 10, Buffer.from([19, 0, 0, 0, 0, 0, 0, 0, 0])).length} bytes), not reviewed: ${paths[19]}, mode 100644, base blob none -> head blob ${ents[19].sha}`
+    const lastLine = `binary, header-checked by the pipeline (PNG, 29x10, ${pngOf(29, 10, Buffer.from([19, 0, 0, 0, 0, 0, 0, 0, 0])).length} bytes), not reviewed: ${paths[19]}, mode 100644, base blob none -> head blob ${ents[19].sha}`
     const body = r.g.prs[0].body!
     expect(body).toContain('Binary files NOT reviewed (20)')
     expect(body).toContain(lastLine)

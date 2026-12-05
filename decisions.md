@@ -1086,6 +1086,7 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 
 **Trade-off:**
 - A valid header doesn't make a file safe; the extension allowlist, mode 100644 and "nothing loads a file by its name" stay the safety boundary.
+- The `cloud_review_input.binaries` checkpoint and `INSPECT_VERSION` ship with this PR, so no pre-feature checkpoints exist in production; the post-read 5 MB backstop covers any path without a recorded tree size.
 - Misnamed or corrupt images now block the build. Caps of 20 binaries and 5 MB each mean big asset sets must be split.
 
 **Stop-loss:** one PR, one build session. If the first two image builds still come back FIX-FIRST because of the image, reassess.

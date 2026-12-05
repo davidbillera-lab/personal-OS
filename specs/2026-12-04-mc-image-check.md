@@ -32,11 +32,11 @@ The pipeline screens each image and font itself before the review: the file sign
 
 `inspectBinary(path, bytes): { ok: true; kind: string; width?: number; height?: number; bytes: number } | { ok: false; reason: string }`
 
-Screens headers and the outer container structure only; never decodes or parses image or font data. Returns ok only when the signature and required header fields are readable, every length the file declares (as listed below) fits inside the file, and the outer end or structure listed below is present. By extension:
+Checks header fields and declared lengths only; never decodes or parses image or font data. Returns ok only when the signature and required header fields are readable, every length the file declares (as listed below) fits inside the file, and the outer end marker listed below is present. By extension:
 
-| Extension | Magic bytes | Structure required (all else refused) | Dimensions from |
+| Extension | Magic bytes | Header fields and declared lengths checked (all else refused) | Dimensions from |
 |---|---|---|---|
-| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; valid bit depth / colour type pair; chunks walked by length (each inside the file, bounded by the file length: every chunk is at least 12 bytes, so a long APNG passes) to an IEND, with an IDAT before it | IHDR width/height (big-endian u32) |
+| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; permitted bit depth / colour type pair; chunks walked by length (each inside the file, bounded by the file length: every chunk is at least 12 bytes, so a long APNG passes) to an IEND, with an IDAT before it | IHDR width/height (big-endian u32) |
 | jpg, jpeg | `FF D8 FF` | marker segments walked by length (each >= 2 and inside the file) to the first SOF (C0-CF except C4, C8, CC); SOF length >= 8 + 3 x components, precision 2-16, width and height nonzero (height 0 / DNL is refused: fail closed); an EOI (`FF D9`) after the SOF | SOF height then width (u16 BE) |
 | gif | `GIF87a` or `GIF89a` | logical screen descriptor, global colour table if flagged, then blocks walked to the trailer `3B`: extensions (`21`, sub-blocks to a `00`), image descriptors (`2C`, local colour table if flagged, LZW size byte, sub-blocks to a `00`); every length inside the file; at least one image; bytes after the trailer are allowed | bytes 6-9 (u16 LE) |
 | webp | `RIFF....WEBP` | RIFF size + 8 must fit in the file (bytes after it are allowed: real files carry them); first chunk `VP8 `, `VP8L` or `VP8X` with its declared size inside the RIFF and large enough for its fields | the first chunk |
@@ -50,12 +50,12 @@ Font compatibility policy: either extension accepts any of the three sfnt magics
 
 Refusals (fail-closed, plain English, same `cant()`/`show()` style as the file):
 - Bytes don't match the extension: "File X has a .png name but its contents are not a PNG image. Rename it to match its real type or re-export it as PNG."
-- Header or structure malformed, or a dimension zero: "File X: could not read its image header or structure (it is damaged or incomplete). Re-export or replace it."
+- Header field or declared length fails, or a dimension is zero: "File X failed the pipeline's header check (it may be damaged, incomplete or an unusual variant). Re-export or replace it."
 - A definite GitHub read failure (403, 404 or 422 that is not a rate limit): "File X could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request."
-- A checked file git showed as text (its text hunks reach the reviewer) is disclosed as "shown as text in the diff, also checked by the pipeline", never as binary and unreviewed.
+- A checked file git showed as text (its text hunks reach the reviewer) is disclosed as "shown as text in the diff, also header-checked by the pipeline", never as binary and unreviewed.
 - A side over 16,384: "File X is 20000x300 pixels; the pipeline accepts at most 16,384 on a side. Resize it."
 
-Tests (`tests/review-diff-binary.test.ts` or the existing review-diff test file): one valid tiny sample per format, built from bytes in the test (no fixture files: global git excludes drop them), a wrong-type file per family (PNG bytes named `.jpg`, text named `.png`), a malformed-header or container regression per family (PNG IHDR length 12 / bad CRC / no IEND, JPEG SOF past EOF / no EOI, WebP RIFF size past EOF, ICO entry past EOF, GIF without trailer, font table past EOF, WOFF length mismatch), oversized dimensions.
+Tests (`tests/review-diff-binary.test.ts` or the existing review-diff test file): one header-valid tiny sample per format, built from bytes in the test (no fixture files: global git excludes drop them), a wrong-type file per family (PNG bytes named `.jpg`, text named `.png`), a malformed-header or container regression per family (PNG IHDR length 12 / bad CRC / no IEND, JPEG SOF past EOF / no EOI, WebP RIFF size past EOF, ICO entry past EOF, GIF without trailer, font table past EOF, WOFF length mismatch), oversized dimensions.
 
 ## Piece 2: run the check in the cloud finisher, before the reviewer
 
@@ -66,7 +66,7 @@ In `decide()` (`lib/cloud-build.ts` ~1250), after `listBinaries` and `binaryList
    - a file over 5 MB by its size in the head tree (checked before any download; a path saved before the tree size was recorded is checked after its read): "File X is N MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo."
 2. For each binary with a head blob (`new_blob` not null; a deleted file needs no check): read it with `gh.blob(repo, new_blob, budget(...))` (at most 4 at a time), run `inspectBinary`. Any refusal → `block(reason, kept)`. The reviewer is never paid for.
 3. A definite GitHub answer about the file (403, 404 or 422 that is not a rate limit) blocks with the text above. A timeout, a 5xx or a throttled answer (429, or a 403 with the rate limit exhausted or a retry-after) is infrastructure, not an answer: throw, so the run defers like other GitHub failures (same pattern as the review-input proof).
-4. Add the result to each `BinaryNote`: optional `kind`, `width`, `height`, `bytes`. `binaryLine` prints them when present, e.g. `binary, checked by the pipeline (PNG, 180x180, 3,214 bytes), not reviewed: app/apple-icon.png, mode 100644, base blob none -> head blob 1a2b...`. Old saved notes without these fields still print as today. Saved into `cloud_qc.binaries` as now (write-once).
+4. Add the result to each `BinaryNote`: optional `kind`, `width`, `height`, `bytes`. `binaryLine` prints them when present, e.g. `binary, header-checked by the pipeline (PNG, 180x180, 3,214 bytes), not reviewed: app/apple-icon.png, mode 100644, base blob none -> head blob 1a2b...`. Old saved notes without these fields still print as today. Saved into `cloud_qc.binaries` as now (write-once).
 5. The check runs before the QC admission re-check, so its time is counted: re-check `QC_ADMISSION_MS` after it, as the code already does before paying for the reviewer.
 
 Blob size: the 5 MB limit and the 20-file count are checked from the head tree's entry sizes before any blob is read (`binaryLimitReason`, applied in `decide()` before the text proof's reads). `readBlob` (`lib/github.ts:140`) downloads the whole base64 body and verifies length and sha, so `bytes.length` is also checked after the read as a backstop for a path with no recorded tree size. `new_blob` must be a full 40-character sha for `readBlob`; if `BinaryNote` holds an abbreviated id, take the full one from the compare `changes` already in `decide()`.
@@ -80,7 +80,7 @@ The binary appendix in the diff is built from agent-controlled paths, so instruc
 - `deps.qc` / `runCodexQCCore(..., cloud)` gets `cloud.checkedBinaries?: number` (a count only; no paths in the system prompt).
 - When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were screened by the pipeline for type and size (the file signature matches the extension, header fields and image size were read, declared lengths fit inside the file; this is not a full validation and does not mean the files are valid or correct). You cannot see the bytes of these files. Do not return FIX-FIRST or RECONSIDER solely because you cannot see their bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text."
 - N is the number of disclosed binary notes that were actually checked AND that the reviewer could not see (a deleted file has no head blob and is never counted; a checked file shown as text in the diff is not counted, and with N = 0 the prompt is unchanged); a checked path git did not print as binary still gets a note, so the count, the PR list and the card agree.
-- The appendix heading in the diff says what the PR heading says: all files are checked by blob id and mode; each one with contents at the head was also checked by the pipeline; a deleted file has no contents to check.
+- The appendix heading in the diff says what the PR heading says: all files are checked by blob id and mode; each one with contents at the head was also header-checked by the pipeline; a deleted file has no contents to check.
 
 Test: with `checkedBinaries: 1` the `system` passed to `routeTask` contains the rule; with 0 or undefined it is `REVIEWER_PROMPT` unchanged.
 
