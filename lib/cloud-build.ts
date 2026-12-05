@@ -1371,7 +1371,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
       commitUrl: `https://github.com/${repo}/commit/${headSha}`, timeoutMs: budget(deps, deadline, CAP_QC_MS),
-      db: sb, cleanupDb: plainDb, checkedBinaries: looked.checked,
+      db: sb, cleanupDb: plainDb, checkedBinaries: unseen.filter(binaryChecked).length, // only checked files the reviewer could NOT see (a file shown as text is not one)
     })
     if ('error' in qc) {
       if (/already running/i.test(qc.error)) return { stop: 'defer', why: 'qc_lease' }

@@ -17,7 +17,7 @@ import {
 } from '@/lib/cloud-build'
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { GitHubHttpError } from '@/lib/github'
-import { pngBytes } from './helpers/binary-bytes'
+import { gifBytes, pngBytes } from './helpers/binary-bytes'
 import { BASE, baseTree, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
 const ID = uid(1)
@@ -329,6 +329,33 @@ Binary files /dev/null and b/public/big.png differ
     expect(body).toContain('checked by blob id and mode only')
     expect(body).toContain('binary, not reviewed: public/logo.png')
     expect(body).not.toContain('checked by the pipeline')
+  })
+
+  it('a checked allowlisted file whose text the reviewer DOES see is listed as shown as text and is not in the count of files it cannot see', async () => {
+    // A real text-rendered asset reaches decide(): an ASCII-only GIF with a text hunk in GitHub's diff passes the text proof, the
+    // pipeline's own check, and then the reviewer sees its text. (Git itself would print a NUL-bearing file as binary; the rig's diff is hand-made.)
+    const r = rig()
+    r.seedBuild()
+    const gif = Buffer.from(gifBytes(4, 4)) // 'GIF89a', small ASCII/NUL bytes, one line, no newline
+    const sha = gitBlobSha(gif)
+    r.g.blobs.set(sha, gif)
+    setHead(r, [...headTree(), ent('public/t.gif', sha)])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/t.gif b/public/t.gif
+new file mode 100644
+index 0000000..${sha.slice(0, 7)}
+--- /dev/null
++++ b/public/t.gif
+@@ -0,0 +1 @@
++${gif.toString('latin1')}
+${String.fromCharCode(92)} No newline at end of file
+`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.row(ID).cloud_qc.binaries).toEqual([expect.objectContaining({ path: 'public/t.gif', kind: 'GIF', as_text: true })])
+    expect(r.qc.calls[0].checkedBinaries).toBe(0) // nothing the reviewer could not see
+    expect(r.qc.calls[0].diff).toContain('Shown as text in the diff above and also checked by the pipeline (1):')
+    expect(r.qc.calls[0].diff).not.toContain('NOT reviewed')
+    expect(r.g.prs[0].body).not.toContain('Binary files NOT reviewed')
+    expect(r.g.prs[0].body).toContain('Shown as text in the diff and also checked by the pipeline (1):')
   })
 
   it('a checked image shown as text is listed under its own heading and left out of the not-reviewed count, the card and the ping', async () => {
