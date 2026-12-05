@@ -1100,11 +1100,13 @@ export const binaryListTooLong = (binaries: BinaryNote[]): string | null => {
 export const MAX_CHECKED_BINARIES = 20
 export const MAX_BINARY_BYTES = 5 * 1024 * 1024
 export const BINARY_READ_CONCURRENCY = 4
-export type CheckedBinary = { path: string; sha: string; kind: string; width?: number; height?: number; bytes: number }
+// Bump INSPECT_VERSION on any change to inspectBinary's policy: a saved result made by an older inspector is read again, never trusted.
+export const INSPECT_VERSION = 2
+export type CheckedBinary = { path: string; sha: string; kind: string; width?: number; height?: number; bytes: number; v: number }
 const shownPath = (p: string): string => p.replace(/[^ -~]/g, '?').slice(0, 120)
 const validChecked = (c: unknown): c is CheckedBinary => {
   const o = c as Record<string, unknown> | null
-  return !!o && typeof o.path === 'string' && typeof o.sha === 'string' && typeof o.kind === 'string' && typeof o.bytes === 'number'
+  return !!o && typeof o.path === 'string' && typeof o.sha === 'string' && typeof o.kind === 'string' && typeof o.bytes === 'number' && typeof o.v === 'number'
     && (o.width === undefined || typeof o.width === 'number') && (o.height === undefined || typeof o.height === 'number')
 }
 export type BinaryCheck =
@@ -1131,7 +1133,7 @@ export async function checkBinaries(
   const limit = binaryLimitReason(paths)
   if (limit) return { ok: false, reason: limit }
   const have = new Map<string, CheckedBinary>()
-  if (Array.isArray(prior)) for (const c of prior) if (validChecked(c)) have.set(c.path, c)
+  if (Array.isArray(prior)) for (const c of prior) if (validChecked(c) && c.v === INSPECT_VERSION) have.set(c.path, c)
   const done: Array<CheckedBinary | undefined> = todo.map(c => { const h = have.get(c.path); return h && h.sha === c.new_sha ? h : undefined })
   const pending = todo.map((_, i) => i).filter(i => !done[i])
   let next = 0, read_ = 0
@@ -1148,7 +1150,7 @@ export async function checkBinaries(
         if (bytes.length > MAX_BINARY_BYTES) { blocks.set(i, overReason(c.path, bytes.length)); halted = true; return } // backstop: the tree size was missing or wrong
         const r = inspectBinary(c.path, bytes)
         if (!r.ok) { blocks.set(i, r.reason); halted = true; return }
-        done[i] = { path: c.path, sha: c.new_sha!, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes }
+        done[i] = { v: INSPECT_VERSION, path: c.path, sha: c.new_sha!, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes }
       } catch (err) {
         halted = true
         if (definite(err, [403, 404, 422])) blocks.set(i, `File ${shownPath(c.path)} could not be read from GitHub (the file may be missing at the head of the branch, or the pipeline's GitHub access may not cover it). Check both, then start a new request.`)

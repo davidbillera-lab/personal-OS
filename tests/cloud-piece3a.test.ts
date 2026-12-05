@@ -13,7 +13,7 @@ vi.mock('@/lib/models/router', () => ({ routeTask: (...a: unknown[]) => h.route(
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
 
 import {
-  BINARY_LIST_MAX, BINARY_READ_CONCURRENCY, binaryListTooLong, boundedDb, checkBinaries, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
+  BINARY_LIST_MAX, BINARY_READ_CONCURRENCY, INSPECT_VERSION, binaryListTooLong, boundedDb, checkBinaries, checkDiffCoversPaths, defaultFinishDeps, fenceForGitHub, finishCloudBuild, makeDeadline, plainForTelegram, reconcileCloudBuilds,
 } from '@/lib/cloud-build'
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { GitHubHttpError } from '@/lib/github'
@@ -272,7 +272,7 @@ Binary files /dev/null and b/public/big.png differ
     r.qc.impl = async () => ({ error: 'provider 503', transient: true })
     expect(await fin(r)).toMatchObject({ state: 'deferred' })
     expect(r.g.calls.blobs.filter((b: string) => b === sha)).toHaveLength(1)
-    expect(r.row(ID).cloud_review_input.binaries).toEqual([{ path: 'public/logo.png', sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
+    expect(r.row(ID).cloud_review_input.binaries).toEqual([{ v: INSPECT_VERSION, path: 'public/logo.png', sha, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
     r.qc.impl = async () => ({ verdict: 'SHIP', notes: 'looks fine' })
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
@@ -289,6 +289,23 @@ Binary files /dev/null and b/public/big.png differ
     r2.tick(60_000)
     expect(await fin(r2)).toEqual({ state: 'finished', status: 'awaiting_approval' })
     expect(r2.g.calls.blobs.filter((b: string) => b === sha2)).toHaveLength(2)
+  })
+
+  it('a saved check made by an older inspector (no version, or another one) is not reused: the file is read again', async () => {
+    for (const stale of [undefined, INSPECT_VERSION - 1]) {
+      const r = rig()
+      r.seedBuild()
+      const sha = addBinary(r, 'public/logo.png', PNG)
+      r.qc.impl = async () => ({ error: 'provider 503', transient: true })
+      expect(await fin(r)).toMatchObject({ state: 'deferred' })
+      expect(r.g.calls.blobs.filter((b: string) => b === sha)).toHaveLength(1)
+      const saved = r.row(ID).cloud_review_input.binaries[0]
+      if (stale === undefined) delete saved.v; else saved.v = stale
+      r.qc.impl = async () => ({ verdict: 'SHIP', notes: 'looks fine' })
+      r.tick(60_000)
+      expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+      expect(r.g.calls.blobs.filter((b: string) => b === sha)).toHaveLength(2)
+    }
   })
 
   describe('checkBinaries', () => {
