@@ -162,15 +162,39 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
   it('a failed image read defers the run; it never blocks, and the reviewer is not paid for', async () => {
     const r = rig()
     r.seedBuild()
-    addBinary(r, 'public/logo.png', PNG)
+    const sha = addBinary(r, 'public/logo.png', PNG)
     const blob = r.github.blob
-    r.github.blob = async (repo: string, sha: string, t: number) => { throw new Error('github down') }
+    // only the ASSET read fails: the text proof's reads succeed, so the run reaches the binary check
+    let tried = 0
+    r.github.blob = async (repo: string, s: string, t: number) => { if (s === sha) { tried++; throw new Error('github down') } return blob(repo, s, t) }
     expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    expect(tried).toBeGreaterThan(0) // it got as far as the asset read
     expect(r.row(ID).cloud_outcome).toBeNull()
     expect(r.qc.calls).toEqual([])
     r.github.blob = blob
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+  })
+
+  it('a throttled GitHub answer (403, rate limit exhausted) on the asset read defers; it never blocks, and the next run goes on to the reviewer', async () => {
+    const r = rig()
+    r.seedBuild()
+    const sha = addBinary(r, 'public/logo.png', PNG)
+    const blob = r.github.blob
+    let throttled = 0
+    r.github.blob = async (repo: string, s: string, t: number) => {
+      if (s === sha) { throttled++; throw new GitHubHttpError(403, 'API rate limit exceeded', { remaining: '0', retryAfter: null, secondary: false }) }
+      return blob(repo, s, t)
+    }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    expect(throttled).toBeGreaterThan(0)
+    expect(r.row(ID).cloud_outcome).toBeNull()
+    expect(r.qc.calls).toEqual([])
+    expect(r.g.prs).toEqual([])
+    r.github.blob = blob // the read now succeeds
+    r.tick(60_000)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(r.qc.calls).toHaveLength(1)
   })
 
   it('a definite GitHub answer about a binary (a blob that is permanently 404) blocks with the file named; the reviewer is not paid for', async () => {
