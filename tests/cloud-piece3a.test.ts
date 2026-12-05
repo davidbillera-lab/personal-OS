@@ -331,6 +331,26 @@ Binary files /dev/null and b/public/big.png differ
     expect(body).not.toContain('checked by the pipeline')
   })
 
+  it('a checked image shown as text is listed under its own heading and left out of the not-reviewed count, the card and the ping', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'public/logo.png', PNG)
+    const write = r.github.write
+    r.github.write = async (op: any, ctx: any, t: number) => { if (op.kind === 'open_draft_pr') throw new Error('github down'); return write(op, ctx, t) }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    r.github.write = write
+    r.row(ID).cloud_qc.binaries.push({ path: 'public/shown.png', mode: '100644', old_blob: null, new_blob: 'b'.repeat(40), as_text: true, kind: 'PNG', width: 1, height: 1, bytes: 70 })
+    r.tick(60_000)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const body = r.g.prs[0].body!
+    expect(body).toContain('Binary files NOT reviewed (1)')
+    expect(body).toContain('Shown as text in the diff and also checked by the pipeline (1):')
+    expect(body).toContain('shown as text in the diff, also checked by the pipeline (PNG, 1x1, 70 bytes): public/shown.png')
+    expect(body).not.toContain('binary, checked by the pipeline (PNG, 1x1')
+    expect(r.row(ID).result_summary).toContain('Binary files not reviewed (1);')
+    expect(r.sent[r.sent.length - 1]).toContain('Binary files not reviewed (1);')
+  })
+
   it('a replay after the verdict (PR written later) still lists the binary, from the saved review', async () => {
     const r = rig()
     r.seedBuild()

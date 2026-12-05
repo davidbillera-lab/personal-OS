@@ -86,6 +86,8 @@ describe('inspectBinary', () => {
     expect(inspectBinary('a.bmp', shortPixels)).toEqual(damaged('image', 'a.bmp'))
     const rle = Buffer.from(bmpBytes(4, 4).subarray(0, 60)); rle.writeUInt32LE(60, 2); rle.writeUInt32LE(1, 30) // RLE: only the offset is proven
     expect(inspectBinary('a.bmp', rle)).toMatchObject({ ok: true })
+    const masks = Buffer.from(bmpBytes(4, 4)); masks.writeUInt32LE(3, 30); masks.writeUInt16LE(32, 28) // bit fields need 12 mask bytes before the pixels (offset 54 is too early)
+    expect(inspectBinary('a.bmp', masks)).toEqual(damaged('image', 'a.bmp'))
     const badBpp = Buffer.from(bmpBytes(4, 4)); badBpp.writeUInt16LE(7, 28)
     expect(inspectBinary('a.bmp', badBpp)).toEqual(damaged('image', 'a.bmp'))
     for (const bytes of [bmpBytes(4, 4, 5000), (() => { const b = bmpBytes(4, 4); b.writeUInt32LE(99, 14); return b })(), (() => { const b = bmpBytes(4, 4); b.writeUInt32LE(5000, 10); return b })()]) expect(inspectBinary('a.bmp', bytes)).toEqual(damaged('image', 'a.bmp'))
@@ -109,6 +111,8 @@ describe('inspectBinary', () => {
     expect(w2(b => b.writeUInt32BE(5000, 20))).toEqual(damaged('font', 'a.woff2')) // compressed size does not fit
     expect(w2(b => b.writeUInt32BE(0, 20))).toEqual(damaged('font', 'a.woff2'))
     expect(w2(b => { b[48] = 63 })).toEqual(damaged('font', 'a.woff2')) // custom tag: 4 more bytes, then the rest no longer fits
+    const longLen = woff2Bytes(); longLen[49] = 0xff; longLen[50] = 0xff; longLen[51] = 0xff; longLen[52] = 0xff; longLen[53] = 0x7f // a length over 2^32: overflow
+    expect(inspectBinary('a.woff2', longLen)).toEqual(damaged('font', 'a.woff2'))
     expect(w2(b => { b[48] = 0x40 })).toEqual(damaged('font', 'a.woff2')) // transform version 1 needs a transformLength the file lacks
     expect(inspectBinary('a.woff', Buffer.from('wOFF'))).toEqual(damaged('font', 'a.woff'))
   })

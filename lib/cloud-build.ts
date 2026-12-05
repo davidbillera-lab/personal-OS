@@ -9,7 +9,7 @@ import {
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
 import {
-  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, asTextNotes, notReviewedNotes, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
 import { cleanEnv } from '@/lib/env-clean'
@@ -1185,7 +1185,8 @@ const prBody = (a: { id: string; title: string | null; verdict: string; headSha:
   ...(a.replaces ? [a.contains
     ? `Replaces the first attempt's draft PR: ${a.replaces}. Close that one; this PR contains its commits.`
     : `Follows up on the first attempt's draft PR: ${a.replaces}. This PR is NOT confirmed to contain its reviewed commit; check before closing that one.`] : []),
-  ...(a.binaries.length ? ['', binaryHeading(a.binaries), fenceForGitHub(a.binaries.map(binaryLine).join('\n'), Infinity)] : []),
+  ...(notReviewedNotes(a.binaries).length ? ['', binaryHeading(notReviewedNotes(a.binaries)), fenceForGitHub(notReviewedNotes(a.binaries).map(binaryLine).join('\n'), Infinity)] : []),
+  ...(asTextNotes(a.binaries).length ? ['', `Shown as text in the diff and also checked by the pipeline (${asTextNotes(a.binaries).length}):`, fenceForGitHub(asTextNotes(a.binaries).map(binaryLine).join('\n'), Infinity)] : []),
   '',
   'Agent-written text, shown as plain text:',
   fenceForGitHub(`Title: ${oneLine(a.title ?? '', 200)}\n${agentText({ testsCommand: a.summary.testsCommand, changed: a.summary.changed, notes: a.summary.notes })}`),
@@ -1363,9 +1364,10 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     const tooLongNow = binaryListTooLong(binaries)
     if (tooLongNow) return block(tooLongNow, kept)
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
-    const reviewerDiff = binaries.length
-      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? `Binary files in this change, NOT reviewed (${binaries.length}). They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}); a deleted file has no contents to check:` : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`
-      : diff
+    const unseen = notReviewedNotes(binaries)
+    const seenAsText = asTextNotes(binaries)
+    const sep = diff.endsWith('\n') ? '' : '\n'
+    const reviewerDiff = `${diff}${unseen.length ? `${sep}\n${unseen.some(binaryChecked) ? `Binary files in this change, NOT reviewed (${unseen.length}). They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}); a deleted file has no contents to check:` : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${unseen.map(binaryLine).join('\n')}\n` : ''}${seenAsText.length ? `${unseen.length ? '' : sep}\nShown as text in the diff above and also checked by the pipeline (${seenAsText.length}):\n${seenAsText.map(binaryLine).join('\n')}\n` : ''}`
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
       commitUrl: `https://github.com/${repo}/commit/${headSha}`, timeoutMs: budget(deps, deadline, CAP_QC_MS),
@@ -1444,7 +1446,8 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   // A FIX-FIRST commit gets a failing status and a draft PR to read; it is never described as passed or cleared.
   const reason = verdict === 'SHIP' ? 'QC: SHIP; draft PR open' : 'QC: FIX-FIRST; draft PR open for reading, not cleared to merge'
   // Count and a pointer, never a clipped list: the complete list is in the PR description and cloud_qc.binaries.
-  const binaryNote = binaries.length ? `Binary files not reviewed (${binaries.length}); the complete list is in the PR description.` : null
+  const unreviewed = notReviewedNotes(binaries).length
+  const binaryNote = unreviewed ? `Binary files not reviewed (${unreviewed}); the complete list is in the PR description.` : null
   return { stop: 'outcome', outcome: { status: 'awaiting_approval', reason, verdict, prUrl, testsResult: 'passed', agent, binaryNote } }
 }
 

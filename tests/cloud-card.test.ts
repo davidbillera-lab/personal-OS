@@ -33,6 +33,13 @@ describe('cloudCardView', () => {
     expect(v.reason).toBeNull()
   })
 
+  it('a checked file shown as text is not counted as not reviewed', () => {
+    const v = cloudCardView({ ...base, status: 'awaiting_approval', cloud_session_id: 'sesn_abc', cloud_qc: { verdict: 'SHIP', binaries: [{ path: 'a.png' }, { path: 'b.png', as_text: true }] } })!
+    expect(v.binaryLine).toBe('1 binary file not reviewed; the complete list is in the PR description')
+    const only = cloudCardView({ ...base, status: 'awaiting_approval', cloud_session_id: 'sesn_abc', cloud_qc: { verdict: 'SHIP', binaries: [{ path: 'b.png', as_text: true }] } })!
+    expect(only.binaryLine).toBeNull()
+  })
+
   it('cost still being recorded says pending, not a partial number', () => {
     const v = cloudCardView({ ...base, status: 'failed', cloud_cost_cents: 50, cloud_cost_open: true })!
     expect(v.cost).toMatch(/^pending/)

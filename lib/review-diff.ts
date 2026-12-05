@@ -185,6 +185,9 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
 // Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
 // What the pipeline's check does and does not prove. Every place that describes the check uses this text.
 export const BINARY_CHECK_SCOPE = 'file type, header and container structure, image size; pixel data not decoded'
+// Notes the reviewer did not see (binary in the diff) versus checked files whose text hunks it did see (as_text). Old saved notes have no as_text.
+export const notReviewedNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => !b.as_text)
+export const asTextNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => b.as_text)
 export const binaryChecked = (b: BinaryNote): boolean => typeof b.kind === 'string' && b.kind !== ''
 const checkedDetail = (b: BinaryNote): string => [b.kind, b.width && b.height ? `${b.width}x${b.height}` : null, typeof b.bytes === 'number' ? `${b.bytes.toLocaleString('en-US')} bytes` : null].filter(Boolean).join(', ')
 export const binaryLine = (b: BinaryNote): string => `${b.as_text ? `shown as text in the diff, also checked by the pipeline (${checkedDetail(b)}): ` : `binary, ${binaryChecked(b) ? `checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: `}${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
@@ -321,6 +324,7 @@ function bmpCheck(b: Buffer): Dims {
   const [w, h] = dib === 12 ? [b.readUInt16LE(18), b.readUInt16LE(20)] : [Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22))]
   const bpp = b.readUInt16LE(dib === 12 ? 24 : 28)
   const comp = dib === 12 ? 0 : b.readUInt32LE(30)
+  if (comp === 3 && dib === 40 && off < 14 + 40 + 12) return null // bit fields: the three 4-byte masks follow the 40-byte header
   // Uncompressed pixels (compression 0, or 3/6 bit fields with 16 or 32 bits) must fit in full: offset + row stride x rows.
   if (comp === 0 || ((comp === 3 || comp === 6) && (bpp === 16 || bpp === 32))) {
     if (![1, 4, 8, 16, 24, 32].includes(bpp)) return null
@@ -355,10 +359,13 @@ function woff2Check(b: Buffer): Dims {
   if (n < 1 || compressed < 1) return null
   let pos = 48
   const base128 = (): boolean => { // a UIntBase128 value: at most 5 bytes, no leading 0x80, ends on a byte without the high bit
+    let acc = 0
     for (let i = 0; i < 5; i++) {
       if (pos >= b.length) return false
       const x = b[pos++]
       if (i === 0 && x === 0x80) return false
+      if (acc >= 0x2000000) return false // overflow: (acc & 0xFE000000) != 0 before the next shift, per the WOFF2 spec
+      acc = acc * 128 + (x & 0x7f)
       if (!(x & 0x80)) return true
     }
     return false
