@@ -173,7 +173,7 @@ function binaryIndexProblem(blk: Block, oldSha: string | null, newSha: string | 
 
 // Binary files in the diff, as the reviewer and the PR body list them. Call after the proof passed (or was checkpointed).
 // kind/width/height/bytes: what the pipeline's own check read (inspectBinary). Absent on notes saved before that check existed.
-export type BinaryNote = { path: string; mode: string | null; old_blob: string | null; new_blob: string | null; kind?: string; width?: number; height?: number; bytes?: number }
+export type BinaryNote = { path: string; mode: string | null; old_blob: string | null; new_blob: string | null; kind?: string; width?: number; height?: number; bytes?: number; as_text?: true }
 export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[] {
   const byPath = new Map(changes.map(c => [c.path, c]))
   return (splitBlocks(diff) ?? []).filter(isBinaryBlock).flatMap(b => {
@@ -187,7 +187,7 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
 export const BINARY_CHECK_SCOPE = 'file type, header and container structure, image size; pixel data not decoded'
 export const binaryChecked = (b: BinaryNote): boolean => typeof b.kind === 'string' && b.kind !== ''
 const checkedDetail = (b: BinaryNote): string => [b.kind, b.width && b.height ? `${b.width}x${b.height}` : null, typeof b.bytes === 'number' ? `${b.bytes.toLocaleString('en-US')} bytes` : null].filter(Boolean).join(', ')
-export const binaryLine = (b: BinaryNote): string => `binary, ${binaryChecked(b) ? `checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: ${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
+export const binaryLine = (b: BinaryNote): string => `${b.as_text ? `shown as text in the diff, also checked by the pipeline (${checkedDetail(b)}): ` : `binary, ${binaryChecked(b) ? `checked by the pipeline (${checkedDetail(b)}), ` : ''}not reviewed: `}${b.path}, mode ${b.mode ?? 'none'}, base blob ${b.old_blob ?? 'none'} -> head blob ${b.new_blob ?? 'none'}`
 
 // The binary exception is for regular, non-executable files only: mode 100644 on every side that exists. Executable
 // (100755), symlink (120000), submodule (160000) or any other mode fails closed, even when the diff and the trees agree.
@@ -215,7 +215,7 @@ const latin = (b: Buffer, from: number, to: number): string => b.toString('latin
 const isSfnt = (b: Buffer): boolean => b.length >= 4 && (b.readUInt32BE(0) === 0x00010000 || latin(b, 0, 4) === 'true' || latin(b, 0, 4) === 'OTTO')
 const sfntKind = (b: Buffer): string => (latin(b, 0, 4) === 'OTTO' ? 'OpenType (CFF)' : 'TrueType')
 
-// PNG: IHDR first (length 13, CRC right, valid depth and colour type), then chunks by their length to an IEND, with an IDAT before it.
+// PNG: IHDR first (length 13, CRC right, valid depth and colour type), then chunks by their length to an IEND, with an IDAT before it (a long APNG is fine).
 const PNG_DEPTHS: Record<number, number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] }
 function pngCheck(b: Buffer): Dims {
   if (b.length < 33 || b.readUInt32BE(8) !== 13 || latin(b, 12, 16) !== 'IHDR') return null
@@ -223,7 +223,7 @@ function pngCheck(b: Buffer): Dims {
   if (!PNG_DEPTHS[b[25]]?.includes(b[24]) || b[26] !== 0 || b[27] !== 0 || b[28] > 1) return null // depth/colour pair, compression, filter, interlace
   let pos = 33
   let idat = false
-  for (let n = 0; n < 10_000 && pos + 12 <= b.length; n++) {
+  while (pos + 12 <= b.length) { // every chunk is at least 12 bytes, so this walk is bounded by the file length
     const len = b.readUInt32BE(pos)
     const type = latin(b, pos + 4, pos + 8)
     if (pos + 12 + len > b.length) return null
@@ -256,11 +256,11 @@ function jpegCheck(b: Buffer): Dims {
   return null
 }
 
-// WebP: the RIFF size must fit in the file (the file may carry at most one byte beyond it, a pad byte); the first chunk must fit in the RIFF.
+// WebP: the RIFF size must fit in the file (bytes after it are allowed: real files carry them); the first chunk must fit in the RIFF.
 function webpCheck(b: Buffer): Dims {
   if (b.length < 30) return null
   const total = b.readUInt32LE(4) + 8
-  if (total < 20 || total > b.length || b.length - total > 1) return null
+  if (total < 20 || total > b.length) return null
   const c = latin(b, 12, 16)
   const size = b.readUInt32LE(16)
   if (20 + size > total) return null
@@ -271,6 +271,33 @@ function webpCheck(b: Buffer): Dims {
 }
 
 // ICO: at least one entry; the whole directory is in the file and every entry has data that starts after it and ends inside the file.
+// GIF: header, logical screen descriptor, global colour table if flagged, then blocks to the trailer: extensions (0x21), image
+// descriptors (0x2C, local colour table if flagged, LZW size byte, data sub-blocks) and 0x3B ends. Every length must be in the
+// file and at least one image must be present. Bytes after the trailer are allowed (real files carry them).
+function gifCheck(b: Buffer): Dims {
+  if (b.length < 14) return null
+  const colours = (flags: number) => (flags & 0x80 ? 3 * (1 << ((flags & 7) + 1)) : 0)
+  const subBlocks = (from: number): number => { // position after the 0x00 terminator, or -1 when a block runs past the end
+    let p = from
+    while (p < b.length) { if (b[p] === 0) return p + 1; p += 1 + b[p] }
+    return -1
+  }
+  let pos = 13 + colours(b[10])
+  let images = 0
+  while (pos < b.length) {
+    const t = b[pos]
+    if (t === 0x3b) return images ? [b.readUInt16LE(6), b.readUInt16LE(8)] : null
+    if (t === 0x21) pos = subBlocks(pos + 2)
+    else if (t === 0x2c) {
+      if (pos + 11 > b.length) return null
+      pos = subBlocks(pos + 10 + colours(b[pos + 9]) + 1)
+      images++
+    } else return null
+    if (pos < 0) return null
+  }
+  return null
+}
+
 function icoCheck(b: Buffer): Dims {
   const n = b.readUInt16LE(4)
   const dir = 6 + 16 * n
@@ -291,7 +318,16 @@ function bmpCheck(b: Buffer): Dims {
   if (!BMP_DIB.includes(dib) || 14 + dib > b.length || b.readUInt32LE(2) > b.length) return null
   const off = b.readUInt32LE(10)
   if (off < 14 + dib || off >= b.length) return null
-  return dib === 12 ? [b.readUInt16LE(18), b.readUInt16LE(20)] : [Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22))]
+  const [w, h] = dib === 12 ? [b.readUInt16LE(18), b.readUInt16LE(20)] : [Math.abs(b.readInt32LE(18)), Math.abs(b.readInt32LE(22))]
+  const bpp = b.readUInt16LE(dib === 12 ? 24 : 28)
+  const comp = dib === 12 ? 0 : b.readUInt32LE(30)
+  // Uncompressed pixels (compression 0, or 3/6 bit fields with 16 or 32 bits) must fit in full: offset + row stride x rows.
+  if (comp === 0 || ((comp === 3 || comp === 6) && (bpp === 16 || bpp === 32))) {
+    if (![1, 4, 8, 16, 24, 32].includes(bpp)) return null
+    return off + Math.ceil((w * bpp) / 32) * 4 * h <= b.length ? [w, h] : null
+  }
+  // minimal: RLE (1, 2) and embedded JPEG/PNG (4, 5) data have no fixed size, so for those only the pixel offset inside the file is proven.
+  return comp === 1 || comp === 2 || comp === 4 || comp === 5 ? [w, h] : null
 }
 
 // sfnt (TrueType/OpenType): a sane table count, the whole table directory in the file and every table inside the file.
@@ -309,13 +345,43 @@ function woffCheck(b: Buffer): Dims {
   for (let i = 0; i < n; i++) if (b.readUInt32BE(44 + 20 * i + 4) + b.readUInt32BE(44 + 20 * i + 8) > b.length) return null
   return 'none'
 }
-const woff2Check = (b: Buffer): Dims => (b.length >= 48 && b.readUInt32BE(8) === b.length && b.readUInt16BE(12) >= 1 ? 'none' : null)
+// WOFF2: length field == file length, numTables >= 1, reserved == 0, and the variable-length table directory is walked (flag byte,
+// a 4-byte tag when the tag index is 63, UIntBase128 original length, and the transform length when the table is transformed)
+// with every read inside the file; the directory plus totalCompressedSize (> 0) must then fit. The compressed data itself is not parsed.
+function woff2Check(b: Buffer): Dims {
+  if (b.length < 48 || b.readUInt32BE(8) !== b.length || b.readUInt16BE(14) !== 0) return null
+  const n = b.readUInt16BE(12)
+  const compressed = b.readUInt32BE(20)
+  if (n < 1 || compressed < 1) return null
+  let pos = 48
+  const base128 = (): boolean => { // a UIntBase128 value: at most 5 bytes, no leading 0x80, ends on a byte without the high bit
+    for (let i = 0; i < 5; i++) {
+      if (pos >= b.length) return false
+      const x = b[pos++]
+      if (i === 0 && x === 0x80) return false
+      if (!(x & 0x80)) return true
+    }
+    return false
+  }
+  for (let i = 0; i < n; i++) {
+    if (pos >= b.length) return null
+    const flags = b[pos++]
+    const idx = flags & 0x3f
+    const version = flags >> 6
+    let tag = ''
+    if (idx === 63) { if (pos + 4 > b.length) return null; tag = latin(b, pos, pos + 4); pos += 4 }
+    if (!base128()) return null
+    const glyfOrLoca = idx === 10 || idx === 11 || tag === 'glyf' || tag === 'loca'
+    if ((glyfOrLoca ? version !== 3 : version !== 0) && !base128()) return null
+  }
+  return pos + compressed <= b.length ? 'none' : null
+}
 
 type Family = { kind: string; noun: 'image' | 'font'; magic: (b: Buffer) => boolean; check: (b: Buffer) => Dims; kindOf?: (b: Buffer) => string }
 const FAMILY: Record<string, Family> = {
   png: { kind: 'PNG', noun: 'image', magic: b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), check: pngCheck },
   jpg: { kind: 'JPEG', noun: 'image', magic: b => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff, check: jpegCheck },
-  gif: { kind: 'GIF', noun: 'image', magic: b => b.length >= 6 && /^GIF8[79]a$/.test(latin(b, 0, 6)), check: b => (b.length >= 14 && b[b.length - 1] === 0x3b ? [b.readUInt16LE(6), b.readUInt16LE(8)] : null) },
+  gif: { kind: 'GIF', noun: 'image', magic: b => b.length >= 6 && /^GIF8[79]a$/.test(latin(b, 0, 6)), check: gifCheck },
   webp: { kind: 'WebP', noun: 'image', magic: b => b.length >= 12 && latin(b, 0, 4) === 'RIFF' && latin(b, 8, 12) === 'WEBP', check: webpCheck },
   ico: { kind: 'ICO', noun: 'image', magic: b => b.length >= 4 && b.readUInt32BE(0) === 0x00000100, check: icoCheck },
   bmp: { kind: 'BMP', noun: 'image', magic: b => b.length >= 2 && latin(b, 0, 2) === 'BM', check: bmpCheck },
@@ -329,11 +395,11 @@ export function inspectBinary(path: string, bytes: Buffer): BinaryInspection {
   const ext = extOf(path)
   const f = Object.hasOwn(FAMILY, ext) ? FAMILY[ext] : undefined // hasOwn: a name ending .constructor must not find Object's own members
   if (!f) return { ok: false, reason: `File ${show(path)} is not an image or font type the pipeline can check` }
-  if (!f.magic(bytes)) return { ok: false, reason: `File ${show(path)} has a .${ext} name but its contents are not ${f.noun === 'font' ? `a ${f.kind} font` : `a${/^[AEIOU]/.test(f.kind) ? 'n' : ''} ${f.kind} image`}` }
+  if (!f.magic(bytes)) return { ok: false, reason: `File ${show(path)} has a .${ext} name but its contents are not ${f.noun === 'font' ? `a ${f.kind} font` : `a${/^[AEIOU]/.test(f.kind) ? 'n' : ''} ${f.kind} image`}. Rename it to match its real type or re-export it as ${f.kind.replace(/ .*/, '')}.` }
   let s: Dims
   try { s = f.check(bytes) } catch { s = null } // a read past the end of a short file is a malformed file
   const kind = f.kindOf ? f.kindOf(bytes) : f.kind
-  const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header or structure (it is damaged or incomplete)` }
+  const bad: Fail = { ok: false, reason: `File ${show(path)}: could not read its ${f.noun} header or structure (it is damaged or incomplete). Re-export or replace it.` }
   if (s === null) return bad
   if (s === 'none') return { ok: true, kind, bytes: bytes.length }
   if (s[0] < 1 || s[1] < 1) return bad

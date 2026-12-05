@@ -128,7 +128,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.seedBuild()
     addBinary(r, 'public/logo.png', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r.row(ID).cloud_outcome.reason).toBe('File public/logo.png has a .png name but its contents are not a PNG image')
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/logo.png has a .png name but its contents are not a PNG image. Rename it to match its real type or re-export it as PNG.')
     expect(r.qc.calls).toEqual([])
     expect(r.g.prs).toEqual([])
   })
@@ -149,7 +149,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.g.blobs.set(EMPTY_BLOB_SHA, Buffer.alloc(0))
     r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/empty.png b/public/empty.png\nnew file mode 100644\nindex 0000000..e69de29\n`
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r.row(ID).cloud_outcome.reason).toBe('File public/empty.png has a .png name but its contents are not a PNG image')
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/empty.png has a .png name but its contents are not a PNG image. Rename it to match its real type or re-export it as PNG.')
     expect(r.qc.calls).toEqual([])
   })
 
@@ -213,7 +213,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     const c = { path: 'p/odd.png', status: 'added' as const, old_sha: null, new_sha: 'a'.repeat(40), old_mode: null, new_mode: '100644' }
     const out = await checkBinaries([c], [], async () => PNG)
     expect(out).toMatchObject({ ok: true, checked: 1 })
-    expect((out as any).binaries).toEqual([{ path: 'p/odd.png', mode: '100644', old_blob: null, new_blob: 'a'.repeat(40), kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
+    expect((out as any).binaries).toEqual([{ path: 'p/odd.png', mode: '100644', old_blob: null, new_blob: 'a'.repeat(40), as_text: true, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
   })
 
   it('a throttled GitHub answer (403, rate limit exhausted) on the asset read defers; it never blocks, and the next run goes on to the reviewer', async () => {
@@ -244,7 +244,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     const blob = r.github.blob
     r.github.blob = async (repo: string, s: string, t: number) => { if (s === sha) throw new GitHubHttpError(404, 'Not Found'); return blob(repo, s, t) }
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r.row(ID).cloud_outcome.reason).toBe("File public/logo.png could not be read from GitHub, so the pipeline can't check it")
+    expect(r.row(ID).cloud_outcome.reason).toBe("File public/logo.png could not be read from GitHub, so the pipeline can't check it. Check the file is committed at the head of the branch, then start a new request.")
     expect(r.qc.calls).toEqual([])
   })
 

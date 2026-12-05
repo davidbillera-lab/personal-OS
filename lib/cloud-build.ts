@@ -1151,7 +1151,7 @@ export async function checkBinaries(
         done[i] = { path: c.path, sha: c.new_sha!, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes }
       } catch (err) {
         halted = true
-        if (definite(err, [403, 404, 422])) blocks.set(i, `File ${shownPath(c.path)} could not be read from GitHub, so the pipeline can't check it`)
+        if (definite(err, [403, 404, 422])) blocks.set(i, `File ${shownPath(c.path)} could not be read from GitHub, so the pipeline can't check it. Check the file is committed at the head of the branch, then start a new request.`)
         else errors.set(i, err)
       }
     }
@@ -1167,7 +1167,7 @@ export async function checkBinaries(
   // A checked path that git did not print as binary (a real image rendered as text) still gets a note, so the disclosed list
   // and the count the reviewer is told always agree: `checked` is the number of disclosed notes that were actually checked.
   const extra: BinaryNote[] = todo.filter(c => !listed.has(c.path) && found.has(c.path))
-    .map(c => ({ path: c.path, mode: c.new_mode, old_blob: c.old_sha, new_blob: c.new_sha, ...detail(found.get(c.path)!) }))
+    .map(c => ({ path: c.path, mode: c.new_mode, old_blob: c.old_sha, new_blob: c.new_sha, as_text: true as const, ...detail(found.get(c.path)!) }))
   const all = [...binaries.map(b => { const r = found.get(b.path); return r ? { ...b, ...detail(r) } : b }), ...extra]
     .sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
   return { ok: true, checked: all.filter(binaryChecked).length, results, read: read_, binaries: all }

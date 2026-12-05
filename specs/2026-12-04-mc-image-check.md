@@ -35,21 +35,23 @@ Reads headers and container structure only; never decodes pixel data. Returns ok
 
 | Extension | Magic bytes | Structure required (all else refused) | Dimensions from |
 |---|---|---|---|
-| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; valid bit depth / colour type pair; chunks walked by length (each inside the file, at most 10,000) to an IEND, with an IDAT before it | IHDR width/height (big-endian u32) |
+| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; valid bit depth / colour type pair; chunks walked by length (each inside the file, bounded by the file length: every chunk is at least 12 bytes, so a long APNG passes) to an IEND, with an IDAT before it | IHDR width/height (big-endian u32) |
 | jpg, jpeg | `FF D8 FF` | marker segments walked by length (each >= 2 and inside the file) to the first SOF (C0-CF except C4, C8, CC); SOF length >= 8 + 3 x components, precision 2-16, width and height nonzero (height 0 / DNL is refused: fail closed); an EOI (`FF D9`) after the SOF | SOF height then width (u16 BE) |
-| gif | `GIF87a` or `GIF89a` | file ends with the trailer byte `3B` | bytes 6-9 (u16 LE) |
-| webp | `RIFF....WEBP` | RIFF size + 8 must fit in the file and the file may carry at most one byte beyond it (a pad byte); first chunk `VP8 `, `VP8L` or `VP8X` with its declared size inside the RIFF and large enough for its fields | the first chunk |
+| gif | `GIF87a` or `GIF89a` | logical screen descriptor, global colour table if flagged, then blocks walked to the trailer `3B`: extensions (`21`, sub-blocks to a `00`), image descriptors (`2C`, local colour table if flagged, LZW size byte, sub-blocks to a `00`); every length inside the file; at least one image; bytes after the trailer are allowed | bytes 6-9 (u16 LE) |
+| webp | `RIFF....WEBP` | RIFF size + 8 must fit in the file (bytes after it are allowed: real files carry them); first chunk `VP8 `, `VP8L` or `VP8X` with its declared size inside the RIFF and large enough for its fields | the first chunk |
 | ico | `00 00 01 00`, image count >= 1 | the whole 16-byte-per-entry directory is in the file; every entry has size > 0 and its data starts after the directory and ends inside the file | first directory entry (0 means 256) |
-| bmp | `BM` | DIB header size is one of 12, 40, 52, 56, 108, 124; file-size field <= file length; pixel-data offset after the headers and inside the file | DIB header width/height (i32 LE, height may be negative: use abs) |
+| bmp | `BM` | DIB header size is one of 12, 40, 52, 56, 108, 124; file-size field <= file length; pixel-data offset after the headers and inside the file; bits per pixel in 1, 4, 8, 16, 24, 32; for uncompressed pixels (compression 0, or 3/6 with 16 or 32 bits) offset + row stride x rows must fit in the file. For RLE and embedded JPEG/PNG BMPs (compression 1, 2, 4, 5) only the offset is proven (no fixed size) | DIB header width/height (i32 LE, height may be negative: use abs) |
 | woff | `wOFF` | length field == file length; numTables >= 1; table directory and every table inside the file | none |
-| woff2 | `wOF2` | length field == file length; numTables >= 1 | none |
+| woff2 | `wOF2` | length field == file length; numTables >= 1; reserved == 0; the variable-length table directory is walked (flag byte, 4-byte tag when tag index is 63, UIntBase128 original length, transform length when the table is transformed) with every read inside the file; the directory plus totalCompressedSize (> 0) fits. The compressed data itself is not parsed | none |
 | ttf, otf | `00 01 00 00`, `true` or `OTTO` | numTables 1-512; table directory and every table record (offset + length) inside the file | none |
 
 Font compatibility policy: either extension accepts any of the three sfnt magics (real .ttf and .otf files carry either outline kind), and the reported `kind` comes from the DETECTED magic: `OTTO` is "OpenType (CFF)", `00 01 00 00` or `true` is "TrueType".
 
 Refusals (fail-closed, plain English, same `cant()`/`show()` style as the file):
-- Bytes don't match the extension: "File X has a .png name but its contents are not a PNG image".
-- Header or structure malformed, or a dimension zero: "File X: could not read its image header or structure (it is damaged or incomplete)".
+- Bytes don't match the extension: "File X has a .png name but its contents are not a PNG image. Rename it to match its real type or re-export it as PNG."
+- Header or structure malformed, or a dimension zero: "File X: could not read its image header or structure (it is damaged or incomplete). Re-export or replace it."
+- A definite GitHub read failure: "... could not be read from GitHub, so the pipeline can't check it. Check the file is committed at the head of the branch, then start a new request."
+- A checked file git showed as text (its text hunks reach the reviewer) is disclosed as "shown as text in the diff, also checked by the pipeline", never as binary and unreviewed.
 - A side over 16,384: "File X is 20000x300 pixels; the pipeline accepts at most 16,384 on a side. Resize it."
 
 Tests (`tests/review-diff-binary.test.ts` or the existing review-diff test file): one valid tiny sample per format, built from bytes in the test (no fixture files: global git excludes drop them), a wrong-type file per family (PNG bytes named `.jpg`, text named `.png`), a malformed-header or container regression per family (PNG IHDR length 12 / bad CRC / no IEND, JPEG SOF past EOF / no EOI, WebP RIFF size past EOF, ICO entry past EOF, GIF without trailer, font table past EOF, WOFF length mismatch), oversized dimensions.
