@@ -75,8 +75,9 @@ Tests (finish-flow): image that passes → reviewer called, note includes kind a
 The binary appendix in the diff is built from agent-controlled paths, so instructions there carry no weight. Put the rule in the system prompt instead, cloud mode only:
 
 - `deps.qc` / `runCodexQCCore(..., cloud)` gets `cloud.checkedBinaries?: number` (a count only; no paths in the system prompt).
-- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were checked by the pipeline (file type, header and container structure, and image size; pixel data was not decoded). You cannot see binary files and they are out of your scope. Judge the text diff only. Do not return FIX-FIRST or RECONSIDER because of these files; flag only how the text uses them (wrong path, wrong size in markup, missing alt text)."
-- The appendix line in the diff changes to say "checked by the pipeline, not reviewed" to match.
+- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were checked by the pipeline (file type, header and container structure, and image size; pixel data was not decoded). You cannot see the bytes of these files. Do not return FIX-FIRST or RECONSIDER solely because you cannot see their bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text."
+- N is the number of disclosed binary notes that were actually checked (a deleted file has no head blob and is never counted); a checked path git did not print as binary still gets a note, so the count, the PR list and the card agree.
+- The appendix heading in the diff says what the PR heading says: all files are checked by blob id and mode; each one with contents at the head was also checked by the pipeline; a deleted file has no contents to check.
 
 Test: with `checkedBinaries: 1` the `system` passed to `routeTask` contains the rule; with 0 or undefined it is `REVIEWER_PROMPT` unchanged.
 

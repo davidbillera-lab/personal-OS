@@ -18,7 +18,7 @@ import {
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { GitHubHttpError } from '@/lib/github'
 import { pngBytes } from './helpers/binary-bytes'
-import { BASE, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
+import { BASE, baseTree, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
 const ID = uid(1)
 const HOUR = 3_600_000
@@ -108,6 +108,8 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(r.qc.calls[0].diff).toContain(line)
     expect(r.qc.calls[0].diff).toContain('NOT reviewed')
     expect(r.qc.calls[0].diff).toContain('checked by the pipeline')
+    // the appendix heading says what the PR heading says: blob id and mode for all, the pipeline's check only for files with contents
+    expect(r.qc.calls[0].diff).toContain('They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (file type, header and container structure, image size; pixel data not decoded); a deleted file has no contents to check:')
     expect(r.qc.calls[0].checkedBinaries).toBe(1) // a count only, for the reviewer's trusted prompt
     expect(r.qc.calls[0].diff.startsWith(r.g.diff as string)).toBe(true) // the real diff is untouched; the list is appended
     const body = r.g.prs[0].body!
@@ -174,6 +176,34 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r.github.blob = blob
     r.tick(60_000)
     expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+  })
+
+  it('a deleted image is disclosed but never counted or described as checked: the reviewer count equals the checked notes', async () => {
+    const r = rig()
+    r.seedBuild()
+    const gone = pngOf(5, 5)
+    const goneSha = gitBlobSha(gone)
+    r.g.blobs.set(goneSha, gone)
+    r.g.trees.set(BASE, { entries: [...baseTree(), ent('public/old.png', goneSha)], truncated: false })
+    addBinary(r, 'public/new.png', PNG)
+    r.g.diff += `diff --git a/public/old.png b/public/old.png\ndeleted file mode 100644\nindex ${goneSha.slice(0, 7)}..0000000\nBinary files a/public/old.png and /dev/null differ\n`
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    const notes = r.row(ID).cloud_qc.binaries
+    expect(notes.map((n: any) => n.path)).toEqual(['public/new.png', 'public/old.png'])
+    expect(notes[1].kind).toBeUndefined() // the deleted file has no head blob and was not checked
+    expect(r.qc.calls[0].checkedBinaries).toBe(1) // 2 disclosed, 1 checked
+    expect(r.qc.calls[0].checkedBinaries).toBe(notes.filter((n: any) => n.kind).length)
+    expect(r.qc.calls[0].diff).toContain('binary, not reviewed: public/old.png, mode 100644')
+    expect(r.qc.calls[0].diff).not.toContain('checked by the pipeline (PNG, 5x5')
+    expect(r.g.calls.blobs).not.toContain(goneSha) // nothing was read for the deleted side
+    expect(r.g.prs[0].body).toContain('Binary files NOT reviewed (2)')
+  })
+
+  it('checkBinaries: a checked image that git did not print as binary still gets a note, so the count equals the disclosed checked notes', async () => {
+    const c = { path: 'p/odd.png', status: 'added' as const, old_sha: null, new_sha: 'a'.repeat(40), old_mode: null, new_mode: '100644' }
+    const out = await checkBinaries([c], [], async () => PNG)
+    expect(out).toMatchObject({ ok: true, checked: 1 })
+    expect((out as any).binaries).toEqual([{ path: 'p/odd.png', mode: '100644', old_blob: null, new_blob: 'a'.repeat(40), kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
   })
 
   it('a throttled GitHub answer (403, rate limit exhausted) on the asset read defers; it never blocks, and the next run goes on to the reviewer', async () => {

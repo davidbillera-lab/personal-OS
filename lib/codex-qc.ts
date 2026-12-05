@@ -46,7 +46,7 @@ If a section has no items, write "_None._". Reference real file paths/lines from
 export function reviewerPromptFor(checkedBinaries?: number): string {
   const n = Number.isSafeInteger(checkedBinaries) && checkedBinaries! > 0 ? checkedBinaries! : 0
   if (!n) return REVIEWER_PROMPT
-  return `${REVIEWER_PROMPT}\n\n${n} image or font file${n === 1 ? '' : 's'} in this change ${n === 1 ? 'was' : 'were'} checked by the pipeline (file type, header and container structure, and image size; pixel data was not decoded). You cannot see binary files and they are out of your scope. Judge the text diff only. Do not return FIX-FIRST or RECONSIDER because of these files; flag only how the text uses them (wrong path, wrong size in markup, missing alt text).`
+  return `${REVIEWER_PROMPT}\n\n${n} image or font file${n === 1 ? '' : 's'} in this change ${n === 1 ? 'was' : 'were'} checked by the pipeline (file type, header and container structure, and image size; pixel data was not decoded). You cannot see the bytes of ${n === 1 ? 'this file' : 'these files'}. Do not return FIX-FIRST or RECONSIDER solely because you cannot see ${n === 1 ? 'its' : 'their'} bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text.`
 }
 
 export { parseVerdict, qcStatusFor, type QcVerdict } from '@/lib/qc-verdict'

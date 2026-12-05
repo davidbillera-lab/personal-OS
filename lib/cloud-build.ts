@@ -1150,13 +1150,15 @@ export async function checkBinaries(
   const results = done.filter((d): d is CheckedBinary => !!d)
   if (errors.size) return { ok: false, deferred: errors.get([...errors.keys()].sort((a, b) => a - b)[0]), results }
   const found = new Map(results.map(r => [r.path, r]))
-  return {
-    ok: true, checked: todo.length, results, read: read_,
-    binaries: binaries.map(b => {
-      const r = found.get(b.path)
-      return r ? { ...b, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes } : b
-    }),
-  }
+  const detail = (r: CheckedBinary) => ({ kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes })
+  const listed = new Set(binaries.map(b => b.path))
+  // A checked path that git did not print as binary (a real image rendered as text) still gets a note, so the disclosed list
+  // and the count the reviewer is told always agree: `checked` is the number of disclosed notes that were actually checked.
+  const extra: BinaryNote[] = todo.filter(c => !listed.has(c.path) && found.has(c.path))
+    .map(c => ({ path: c.path, mode: c.new_mode, old_blob: c.old_sha, new_blob: c.new_sha, ...detail(found.get(c.path)!) }))
+  const all = [...binaries.map(b => { const r = found.get(b.path); return r ? { ...b, ...detail(r) } : b }), ...extra]
+    .sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
+  return { ok: true, checked: all.filter(binaryChecked).length, results, read: read_, binaries: all }
 }
 
 const binaryHeading = (binaries: BinaryNote[]): string => binaries.some(binaryChecked)
@@ -1344,7 +1346,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     binaries = looked.binaries
     if (timeLeft(deadline, deps.now()) < QC_ADMISSION_MS) return { stop: 'defer', why: 'no_time' }
     const reviewerDiff = binaries.length
-      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? 'Binary files in this change, checked by the pipeline (blob id, mode; ' + BINARY_CHECK_SCOPE + ') and NOT reviewed:' : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`
+      ? `${diff}${diff.endsWith('\n') ? '' : '\n'}\n${binaries.some(binaryChecked) ? `Binary files in this change, NOT reviewed (${binaries.length}). They are checked by blob id and mode, and each one with contents at the head was also checked by the pipeline (${BINARY_CHECK_SCOPE}); a deleted file has no contents to check:` : 'Binary files in this change, NOT reviewed (checked by blob id and mode only):'}\n${binaries.map(binaryLine).join('\n')}\n`
       : diff
     const qc = await deps.qc({
       taskId: row.task_id, projectId: row.project_id, diff: reviewerDiff, reviewedSha: headSha,
