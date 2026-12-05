@@ -133,6 +133,15 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(r.g.prs).toEqual([])
   })
 
+  it('an image with a side over 16,384 pixels is blocked with its measured size and what to do', async () => {
+    const r = rig()
+    r.seedBuild()
+    addBinary(r, 'public/wide.png', pngOf(20_000, 300))
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/wide.png is 20000x300 pixels; the pipeline accepts at most 16,384 on a side. Resize it.')
+    expect(r.qc.calls).toEqual([])
+  })
+
   it('an empty file named .png is not a binary block in the diff but is still checked, and blocks', async () => {
     const r = rig()
     r.seedBuild()
@@ -144,7 +153,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     expect(r.qc.calls).toEqual([])
   })
 
-  it('more than 20 images blocks before any is read; an image over 5 MB blocks after its read', async () => {
+  it('more than 20 images blocks before any is read; an image over 5 MB with no recorded tree size blocks after its read', async () => {
     const r = rig()
     r.seedBuild()
     const ents = addMany(r, Array.from({ length: 21 }, (_, i) => `public/i${i}.png`))
@@ -158,7 +167,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
     r2.seedBuild()
     addBinary(r2, 'public/big.png', pngOf(10, 10, Buffer.alloc(5 * 1024 * 1024)))
     expect(await fin(r2)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r2.row(ID).cloud_outcome.reason).toBe('File public/big.png is over 5 MB; keep large files out of the repo or split the request.')
+    expect(r2.row(ID).cloud_outcome.reason).toBe('File public/big.png is 5.1 MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.')
     expect(r2.qc.calls).toEqual([])
   })
 
@@ -251,7 +260,7 @@ index 0000000..${sha.slice(0, 7)}
 Binary files /dev/null and b/public/big.png differ
 `
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r.row(ID).cloud_outcome.reason).toBe('File public/big.png is over 5 MB; keep large files out of the repo or split the request.')
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/big.png is 5.1 MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.')
     expect(r.g.calls.blobs).toEqual([]) // no download of any kind: the tree size is checked before the text proof
     expect(r.qc.calls).toEqual([])
   })

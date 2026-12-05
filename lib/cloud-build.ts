@@ -1112,7 +1112,8 @@ export type BinaryCheck =
   | { ok: false; reason: string }
   | { ok: false; deferred: unknown; results: CheckedBinary[] }
 const checkable = (paths: PathChange[]): PathChange[] => paths.filter(c => c.new_sha && isReviewBinaryAllowed(c.path)).sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
-const overReason = (p: string) => `File ${shownPath(p)} is over 5 MB; keep large files out of the repo or split the request.`
+// Splitting the request cannot shrink one file, so this says what to do to the file.
+const overReason = (p: string, bytes: number) => `File ${shownPath(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.`
 // The limits that need no download: the number of files and each file's size from the tree. decide() applies them BEFORE any
 // blob is read (the text proof reads allowlisted paths too); checkBinaries applies them again as a backstop.
 // minimal: a path saved before the tree size was recorded (new_size absent) has no size to test here, so its 5 MB limit is
@@ -1121,7 +1122,7 @@ export function binaryLimitReason(paths: PathChange[]): string | null {
   const todo = checkable(paths)
   if (todo.length > MAX_CHECKED_BINARIES) return `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.`
   const big = todo.find(c => typeof c.new_size === 'number' && c.new_size > MAX_BINARY_BYTES)
-  return big ? overReason(big.path) : null
+  return big ? overReason(big.path, big.new_size!) : null
 }
 export async function checkBinaries(
   paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>, prior: unknown = undefined,
@@ -1129,7 +1130,6 @@ export async function checkBinaries(
   const todo = checkable(paths)
   const limit = binaryLimitReason(paths)
   if (limit) return { ok: false, reason: limit }
-  const over = (p: string) => ({ ok: false as const, reason: overReason(p) })
   const have = new Map<string, CheckedBinary>()
   if (Array.isArray(prior)) for (const c of prior) if (validChecked(c)) have.set(c.path, c)
   const done: Array<CheckedBinary | undefined> = todo.map(c => { const h = have.get(c.path); return h && h.sha === c.new_sha ? h : undefined })
@@ -1145,7 +1145,7 @@ export async function checkBinaries(
       try {
         read_++
         const bytes = await read(c.new_sha!)
-        if (bytes.length > MAX_BINARY_BYTES) { blocks.set(i, over(c.path).reason); halted = true; return } // backstop: the tree size was missing or wrong
+        if (bytes.length > MAX_BINARY_BYTES) { blocks.set(i, overReason(c.path, bytes.length)); halted = true; return } // backstop: the tree size was missing or wrong
         const r = inspectBinary(c.path, bytes)
         if (!r.ok) { blocks.set(i, r.reason); halted = true; return }
         done[i] = { path: c.path, sha: c.new_sha!, kind: r.kind, ...(r.width && r.height ? { width: r.width, height: r.height } : {}), bytes: r.bytes }
