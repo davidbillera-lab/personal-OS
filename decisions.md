@@ -1077,7 +1077,7 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 
 ## 2026-12-04 — The cloud pipeline checks images and fonts itself; the reviewer is told they are out of its scope
 
-**Decision:** Before CodexQC runs on a cloud build, the finisher reads each image or font the change adds or edits and checks that its bytes match its extension (and, for images, reads the dimensions). A mismatch blocks the build. The reviewer's system prompt (cloud mode only) says how many such files the pipeline checked and that it must not return FIX-FIRST or RECONSIDER because of them. The PR body shows the type, dimensions and size. Spec: `specs/2026-12-04-mc-image-check.md`.
+**Decision:** Before CodexQC runs on a cloud build, the finisher reads each image or font the change adds or edits and screens it: the file signature matches its extension, header fields and image size are read, and declared lengths fit inside the file. This is not a full validation (image and font data are not decoded; full structural validation is out of scope by decision, the PR preview is the visual check). A refusal blocks the build. The reviewer's system prompt (cloud mode only) says how many such files the pipeline screened, that it cannot see them, and that it must not return FIX-FIRST or RECONSIDER solely for that. The PR body shows the type, dimensions and size. Spec: `specs/2026-12-04-mc-image-check.md`.
 
 **Reasoning:**
 - Every image PR came back FIX-FIRST only because a text reviewer can't see images (friction 6; PR #65 needed a hand-decoded PNG). That verdict carried no information.

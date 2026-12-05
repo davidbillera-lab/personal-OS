@@ -1342,7 +1342,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       await mustWrite(sb, row.id, lease, { cloud_review_input: cpNow })
     }
     if (!row.task_id) return block("QC didn't complete (no task linked to this request)", kept)
-    // Image and font binaries have no text to review: the pipeline checks each one itself (file type, header and container structure, image size), and the reviewer
+    // Image and font binaries have no text to review: the pipeline screens each one itself (see BINARY_CHECK_SCOPE), and the reviewer
     // is told exactly which files it did not see.
     binaries = listBinaries(diff, paths)
     const tooLong = binaryListTooLong(binaries)

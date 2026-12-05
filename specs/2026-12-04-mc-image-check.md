@@ -8,12 +8,13 @@ A cloud build that adds or changes an image always comes back FIX-FIRST. The rev
 
 ## Goal
 
-The pipeline checks each image and font itself before the review: the bytes really are the type the extension says, the header is valid, every length the file declares fits inside the file, the format's required end or structure is present, and for images, the dimensions. Pixel data is never decoded. The reviewer is told, in its trusted instructions, that these files were checked by the pipeline and are not its job. The PR body shows what was found ("PNG, 180x180, 3.2 KB") so the merge owner doesn't decode anything by hand.
+The pipeline screens each image and font itself before the review: the file signature matches the extension, the header fields and image size are read, and the lengths the file declares fit inside the file. It is not a full validation (image and font data are not decoded). The reviewer is told, in its trusted instructions, that these files were screened for type and size and that it cannot see them. The PR body shows what was found ("PNG, 180x180, 3.2 KB") so the merge owner doesn't decode anything by hand.
 
 ## Out of scope
 
 - No new migration, table or model call. No change to which binaries are let through (`REVIEW_BINARY_EXT`, mode 100644, blob-id proof in `lib/review-diff.ts` stay as they are).
-- No image rendering or visual judgement. The check proves file type, header and container structure, and image size (pixel data not decoded), not that the picture is right. The owner still looks at it in the PR.
+- No image rendering or visual judgement. The check proves only: the file signature matches its extension, header fields and image size read, declared lengths fit inside the file. It does not prove the picture is right or the file is fully valid. The owner still looks at it in the PR.
+- Out of scope by decision: full structural validation (JPEG scans, PNG palettes, WebP sub-chunks, ICO payload type, WOFF metadata). The PR preview is the visual check.
 - Non-cloud QC paths (dashboard PR review, `mc_complete_task`) don't change.
 
 ## What already exists (reuse)
@@ -31,7 +32,7 @@ The pipeline checks each image and font itself before the review: the bytes real
 
 `inspectBinary(path, bytes): { ok: true; kind: string; width?: number; height?: number; bytes: number } | { ok: false; reason: string }`
 
-Reads headers and container structure only; never decodes pixel data. Returns ok only when the required header fields are valid, every length the file declares fits inside the file, and the format's required end or structure is present. By extension:
+Screens headers and the outer container structure only; never decodes or parses image or font data. Returns ok only when the signature and required header fields are readable, every length the file declares (as listed below) fits inside the file, and the outer end or structure listed below is present. By extension:
 
 | Extension | Magic bytes | Structure required (all else refused) | Dimensions from |
 |---|---|---|---|
@@ -77,7 +78,7 @@ Tests (finish-flow): image that passes → reviewer called, note includes kind a
 The binary appendix in the diff is built from agent-controlled paths, so instructions there carry no weight. Put the rule in the system prompt instead, cloud mode only:
 
 - `deps.qc` / `runCodexQCCore(..., cloud)` gets `cloud.checkedBinaries?: number` (a count only; no paths in the system prompt).
-- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were checked by the pipeline (file type, header and container structure, and image size; pixel data was not decoded). You cannot see the bytes of these files. Do not return FIX-FIRST or RECONSIDER solely because you cannot see their bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text."
+- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were screened by the pipeline for type and size (the file signature matches the extension, header fields and image size were read, declared lengths fit inside the file; this is not a full validation and does not mean the files are valid or correct). You cannot see the bytes of these files. Do not return FIX-FIRST or RECONSIDER solely because you cannot see their bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text."
 - N is the number of disclosed binary notes that were actually checked (a deleted file has no head blob and is never counted); a checked path git did not print as binary still gets a note, so the count, the PR list and the card agree.
 - The appendix heading in the diff says what the PR heading says: all files are checked by blob id and mode; each one with contents at the head was also checked by the pipeline; a deleted file has no contents to check.
 
@@ -89,7 +90,7 @@ Full vitest (`--maxWorkers=3`, PowerShell, after `Set-Location C:\Users\david\Do
 
 ## Risks and trade-offs
 
-- **A valid header isn't a safe file.** A file can be a real PNG and still carry extra bytes. This check proves file type, header and container structure, and image size only (pixel data is not decoded); the extension allowlist, mode 100644 and "nothing loads a file because of its name" remain the safety boundary (decisions.md, review-diff header). The owner still sees the full binary list in the PR.
+- **A valid header isn't a safe file.** A file can be a real PNG and still carry extra bytes. This screening proves only signature, header fields, image size and declared lengths (image and font data are not decoded); the extension allowlist, mode 100644 and "nothing loads a file because of its name" remain the safety boundary (decisions.md, review-diff header). The owner still sees the full binary list in the PR.
 - **More blocks.** A misnamed or corrupt image now blocks the build instead of reaching review. That is fail-closed on purpose; the reason says which file.
 - **Caps.** 20 files and 5 MB each. A bigger icon set must be split. Chosen to keep the finisher inside its time budget.
 - **Prompt rule might be ignored.** The reviewer is a model; the stop-loss above catches it.

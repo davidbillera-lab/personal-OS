@@ -184,7 +184,7 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
 }
 // Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
 // What the pipeline's check does and does not prove. Every place that describes the check uses this text.
-export const BINARY_CHECK_SCOPE = 'file type, header and container structure, image size; pixel data not decoded'
+export const BINARY_CHECK_SCOPE = 'file signature matches its extension, header fields and image size read, declared lengths fit inside the file; not a full validation (image and font data are not decoded), so look at the file in the PR'
 // Notes the reviewer did not see (binary in the diff) versus checked files whose text hunks it did see (as_text). Old saved notes have no as_text.
 export const notReviewedNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => !b.as_text)
 export const asTextNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => b.as_text)
@@ -200,11 +200,11 @@ export const binaryModeReason = (path: string, oldMode: string | null, newMode: 
   return bad === undefined ? null : cant(`File ${show(path)} is a binary file with file mode ${bad}, and only regular non-executable files (mode ${BINARY_OK_MODE}) are let through`)
 }
 
-// The pipeline's own look at an allowlisted binary: the bytes really are the type the extension says, the header is valid,
-// every length the file declares fits inside the file and the format's required end or structure is present, and for images
-// the size. Reads headers and container structure only; pixel data is never decoded. Proves type, header, structure and
-// size, not that the picture is right, and not that the file carries nothing else (the extension allowlist, mode 100644 and
-// "nothing loads a file by its name" stay the safety boundary). Fails closed: anything unreadable is a refusal.
+// The pipeline's own screening of an allowlisted binary: the file signature matches the extension, the header fields and (for
+// images) the size are read, and the lengths the file declares fit inside the file. It is NOT a full validation: image and
+// font data are never decoded or parsed (out of scope by decision: JPEG scans, PNG palettes, WebP sub-chunks, ICO payload type,
+// WOFF metadata), so it does not prove the picture is right or that the file carries nothing else. The extension allowlist,
+// mode 100644 and "nothing loads a file by its name" stay the safety boundary. Fails closed: anything unreadable is a refusal.
 export const MAX_IMAGE_SIDE = 16_384
 export type BinaryInspection = { ok: true; kind: string; width?: number; height?: number; bytes: number } | Fail
 // What a structure check returns: the image's [width, height], 'none' for a font (no size), or null when malformed.

@@ -1,5 +1,5 @@
-// Minimal image and font files that are structurally valid (headers, lengths and container structure all check out), built from
-// bytes (global git excludes drop fixture files on disk). They are not necessarily decodable: the pipeline never decodes pixels.
+// Header-valid samples: minimal image and font files whose signature, header fields and declared lengths pass the pipeline's
+// screening, built from bytes (global git excludes drop fixture files on disk). They are not necessarily decodable or fully valid.
 const u32be = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b }
 const u32le = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b }
 const u16be = (n: number) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b }
