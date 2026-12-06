@@ -396,12 +396,18 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     const findChild = async () => (await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()).data as unknown as ApprovableRow | null
 
     // Everything after a child is known. `created`: this call's RPC returned the id, and only that caller writes the creation
-    // audit. A reconciled hit (double click, second tab, lost response) never does, and never starts the build a second time.
+    // audit. A reconciled hit (double click, second tab, lost response) writes it only when none exists, and never starts the build a second time.
     const finish = async (childId: string, known: ApprovableRow | null, created: boolean): Promise<SendFixesResult> => {
       if (known && known.status !== 'submitted') {
         return known.status === 'in_progress' ? { ok: true, requestId: childId } : refuse(`A fix round already exists (status: ${known.status}). Refresh the page to see it.`)
       }
-      if (created) await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
+      // Exactly one creation audit row per child: the caller whose RPC returned the id writes it; a reconciled caller writes it only
+      // if none exists yet (a lost response leaves the child with no audit at all).
+      // minimal: two reconciled callers can both see none and both write; upgrade path: a unique index on the audit's child reference.
+      const alreadyAudited = !created && (await supabase.from('mcp_audit_log').select('id').eq('tool', tool).eq('ok', true).eq('detail->>child', childId).limit(1).maybeSingle()).data
+      if (created || !alreadyAudited) {
+        await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length, ...(created ? {} : { recorded_on_reconcile: true }) } })
+      }
       const { data: child, error: childError } = known
         ? { data: known, error: null }
         : await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('id', childId).maybeSingle()

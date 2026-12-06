@@ -41,6 +41,11 @@ vi.mock('@/lib/supabase', () => ({
           return Promise.resolve({ data: copy, error: null })
         }
         if (table === 'mc_requests' && op.op === 'select') return Promise.resolve({ data: id && h.rows[id] ? { ...h.rows[id] } : null, error: null })
+        if (table === 'mcp_audit_log' && op.op === 'select') {
+          const child = op.filters.find(f => f[0] === 'detail->>child')?.[1]
+          const hit = h.ops.find(o => o.table === 'mcp_audit_log' && o.op === 'insert' && o.payload?.ok === true && o.payload?.detail?.child === child)
+          return Promise.resolve({ data: hit ? { id: 'audit' } : null, error: null })
+        }
         if (table === 'projects') return Promise.resolve({ data: { repo_url: h.projectRepo }, error: null })
         if (table === 'mc_requests' && op.op === 'update' && id && h.rows[id]
           && op.filters.some(f => f[0] === 'status' && f[1] !== h.rows[id].status)) return Promise.resolve({ data: null, error: null })
@@ -55,6 +60,7 @@ vi.mock('@/lib/supabase', () => ({
         is: (c: string, v: unknown) => { op.filters.push([c, v]); return b },
         not: (c: string, _o: string, v: unknown) => { op.filters.push([c, v]); return b },
         or: (v: string) => { op.filters.push(['or', v]); return b },
+        limit: () => b,
         abortSignal: () => b,
         maybeSingle: run,
         then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => run().then(res, rej),
@@ -211,14 +217,14 @@ describe('sendFixesBack after a lost RPC response or a lost compare-and-set', ()
     h.rpc.mockImplementationOnce(async () => { h.rows[PARENT].status = 'cancelled'; h.rows[PARENT].updated_at = 'u9'; return { data: null, error } })
   }
 
-  it('a network error with the child committed is a success: same start path, no second creation audit', async () => {
+  it('a network error with the child committed is a success: same start path, exactly one creation audit', async () => {
     stubReady()
     h.create.mockResolvedValue({ id: 'sesn_1' })
     committedThenLost({ message: 'TypeError: fetch failed' })
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
     expect(h.create).toHaveBeenCalledTimes(1)
     expect(h.rows[CHILD].cloud_session_id).toBe('sesn_1')
-    expect(auditOk()).toHaveLength(0)
+    expect(auditOk()).toHaveLength(1)
   })
 
   it('a lost compare-and-set with a child present is a success too', async () => {
@@ -226,7 +232,7 @@ describe('sendFixesBack after a lost RPC response or a lost compare-and-set', ()
     h.create.mockResolvedValue({ id: 'sesn_1' })
     h.rpc.mockResolvedValueOnce({ data: null, error: { code: 'P0001', message: 'This request changed since the page loaded. Refresh and try again.' } })
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
-    expect(auditOk()).toHaveLength(0)
+    expect(auditOk()).toHaveLength(1)
   })
 
   it('a network error with no child and the parent unchanged says it could not confirm, not the raw error', async () => {
@@ -269,7 +275,7 @@ describe('sendFixesBack reconciles to an existing fix round', () => {
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD }) // stale expectedUpdatedAt, parent cancelled
     expect(h.rpc).toHaveBeenCalledTimes(1)
     expect(h.create).toHaveBeenCalledTimes(1)
-    expect(auditOk()).toHaveLength(1)
+    expect(auditOk()).toHaveLength(1) // still exactly one: the second call finds the first's row
   })
 
   it('the RPC refusing "not waiting for review" with a child present reconciles to it', async () => {
@@ -277,7 +283,7 @@ describe('sendFixesBack reconciles to an existing fix round', () => {
     h.create.mockResolvedValue({ id: 'sesn_1' })
     h.rpc.mockResolvedValueOnce({ data: null, error: { code: 'P0001', message: 'This request is not waiting for review (status: cancelled).' } })
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
-    expect(auditOk()).toHaveLength(0)
+    expect(auditOk()).toHaveLength(1)
   })
 
   it('a reconciled caller that loses the start compare-and-set reports already started, not "did not start"', async () => {
@@ -286,7 +292,7 @@ describe('sendFixesBack reconciles to an existing fix round', () => {
     h.staleChild = true
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
     expect(h.create).not.toHaveBeenCalled()
-    expect(auditOk()).toHaveLength(0)
+    expect(auditOk()).toHaveLength(1)
   })
 
   it('a child in any other state gets the already-exists refusal', async () => {
