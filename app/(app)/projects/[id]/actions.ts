@@ -361,7 +361,11 @@ export async function approvePlan(input: {
   }
 }
 
-export type SendFixesResult = { ok: true; requestId: string; pending?: string } | { ok: false; error: string }
+// `notice`: the caller reused an existing fix round, so the note it sent was NOT added to it (the card shows this).
+export type SendFixesResult = { ok: true; requestId: string; pending?: string; notice?: string } | { ok: false; error: string }
+const FIX_ROUND_UNCONFIRMED = 'Could not confirm whether the fix round was created. Refresh the page in a moment before trying again.'
+const FIX_ROUND_NOTE_NOT_ADDED = 'A fix round for this build already existed, so it was used. The note you just sent was not added to it.'
+type ChildLookup = { state: 'found'; row: ApprovableRow } | { state: 'absent' } | { state: 'unreadable' }
 
 // "Send fixes back" after a CodexQC FIX-FIRST cloud build (spec 2026-12-03): mc_start_fix_round closes the parent and creates
 // the linked child in one transaction, then the child goes through the same approve-and-start path as any cloud plan. Cloud
@@ -392,50 +396,68 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       .eq('id', id).maybeSingle()
     if (parentError) return refuse(`Lookup failed: ${parentError.message}`)
     if (!parent) return refuse('Request not found')
-    // The fix round for this parent, if one exists (one per parent: unique index). A lookup error reads as "none".
-    const findChild = async () => (await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()).data as unknown as ApprovableRow | null
+    // The fix round for this parent, if one exists (one per parent: unique index). A lookup error is "unreadable", never "absent".
+    const findChild = async (): Promise<ChildLookup> => {
+      const { data, error } = await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()
+      if (error) return { state: 'unreadable' }
+      return data ? { state: 'found', row: data as unknown as ApprovableRow } : { state: 'absent' }
+    }
+
+    // The ONE state-to-outcome mapping, used by every exit of `finish`. `submitted` returns null: the caller decides (start it, or say it did not start).
+    // A caller that reused an existing round (`!created`) is told its note was not added to it.
+    const outcomeFor = async (childId: string, status: string, created: boolean): Promise<SendFixesResult | null> => {
+      if (status === 'submitted') return null
+      if (status === 'in_progress') return { ok: true, requestId: childId, ...(!created && note ? { notice: FIX_ROUND_NOTE_NOT_ADDED } : {}) }
+      return refuse(`A fix round already exists (status: ${status}). Refresh the page to see it.`)
+    }
 
     // Everything after a child is known. `created`: this call's RPC returned the id, and only that caller writes the creation
     // audit. A reconciled hit (double click, second tab, lost response) writes it only when none exists, and never starts the build a second time.
     const finish = async (childId: string, known: ApprovableRow | null, created: boolean): Promise<SendFixesResult> => {
-      if (known && known.status !== 'submitted') {
-        return known.status === 'in_progress' ? { ok: true, requestId: childId } : refuse(`A fix round already exists (status: ${known.status}). Refresh the page to see it.`)
+      revalidatePath(`/projects/${input.projectId}`)
+      revalidatePath('/queue')
+      if (known) {
+        const settled = await outcomeFor(childId, known.status, created)
+        if (settled) return settled
       }
-      // Exactly one creation audit row per child: the caller whose RPC returned the id writes it; a reconciled caller writes it only
-      // if none exists yet (a lost response leaves the child with no audit at all).
-      // minimal: two reconciled callers can both see none and both write; upgrade path: a unique index on the audit's child reference.
+      // Best effort, not a guarantee: normally one creation audit row per child. The caller whose RPC returned the id writes it; a reconciled
+      // caller writes it only if it finds none. Concurrent reconcilers can both write (a duplicate), and a child approved separately after a
+      // lost response may have none.
+      // minimal: upgrade path for exactly-once is a unique index on the audit's child reference.
       const alreadyAudited = !created && (await supabase.from('mcp_audit_log').select('id').eq('tool', tool).eq('ok', true).eq('detail->>child', childId).limit(1).maybeSingle()).data
       if (created || !alreadyAudited) {
-        await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length, ...(created ? {} : { recorded_on_reconcile: true }) } })
+        // The retry's note is not recorded on a reconciled path: it was not applied to this child.
+        await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, ...(created ? { note: note.length } : { recorded_on_reconcile: true }) } })
       }
       const { data: child, error: childError } = known
         ? { data: known, error: null }
         : await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('id', childId).maybeSingle()
-      revalidatePath(`/projects/${input.projectId}`)
-      revalidatePath('/queue')
       if (childError || !child) {
         return { ok: false, error: `Fix round created but could not be read back (${childError?.message ?? 'not found'}). Refresh the page to see it.` }
       }
       const row = child as unknown as ApprovableRow
       const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool)
       if (!result.ok) {
-        // A reconciled caller that lost the start compare-and-set: another caller already started it.
-        if (!created && !wrote) {
-          const { data: now } = await supabase.from('mc_requests').select('status').eq('id', childId).maybeSingle()
-          if (now && now.status !== 'submitted') return { ok: true, requestId: childId }
+        if (!wrote) {
+          // Whoever we are, the start may have lost its compare-and-set to another caller: answer from the child's actual state.
+          const { data: now, error: nowError } = await supabase.from('mc_requests').select('status').eq('id', childId).maybeSingle()
+          if (nowError || !now) return { ok: false, error: FIX_ROUND_UNCONFIRMED }
+          const settled = await outcomeFor(childId, now.status as string, created)
+          if (settled) return settled
         }
         // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
         return { ok: false, error: wrote
           ? `Fix round created, but the cloud build was refused: ${result.error}. Its one attempt is closed, so close this request on the Queue page, then start a new request from the task.`
           : `Fix round created but did not start: ${result.error}. It is on the card; approve it with Claude (cloud) to retry.` }
       }
-      return result.pending ? { ok: true, requestId: childId, pending: result.pending } : { ok: true, requestId: childId }
+      return { ok: true, requestId: childId, ...(result.pending ? { pending: result.pending } : {}), ...(!created && note ? { notice: FIX_ROUND_NOTE_NOT_ADDED } : {}) }
     }
 
     // A parent that already moved on (second click, second tab) may have a fix round: answer with that, not a refusal.
     if (parent.status !== 'awaiting_approval' || parent.updated_at !== input.expectedUpdatedAt) {
       const existing = await findChild()
-      if (existing) return finish(existing.id, existing, false)
+      if (existing.state === 'unreadable') return await refuse(FIX_ROUND_UNCONFIRMED)
+      if (existing.state === 'found') return await finish(existing.row.id, existing.row, false)
     }
     if (parent.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
     if (parent.status !== 'awaiting_approval' || (parent.cloud_qc as { verdict?: string } | null)?.verdict !== 'FIX-FIRST') {
@@ -453,21 +475,30 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     // The child copies the parent's plan and planOwnerApprovePlan refuses a null one: never close a parent for a child that can't be approved.
     if (typeof parent.plan !== 'string' || parent.plan.trim() === '') return refuse('This build has no plan to carry into a fix round')
 
-    const { data: rpcData, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
-      p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null,
-    })
-    if (typeof rpcData === 'string') return finish(rpcData, null, true)
+    let rpcData: unknown = null
+    let rpcError: { code?: string; message: string } | null = null
+    try {
+      const res = await supabase.rpc('mc_start_fix_round', { p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null })
+      rpcData = res.data
+      rpcError = res.error as typeof rpcError
+    } catch (err) {
+      // A rejected call is a lost response: the write may have committed. Reconcile below.
+      rpcError = { message: err instanceof Error ? err.message : String(err) }
+    }
+    if (typeof rpcData === 'string') return await finish(rpcData, null, true)
 
     // No clean "child created" answer: refusal, lost response or lost compare-and-set. Look for the child before saying anything.
-    const code = (rpcError as { code?: string } | null)?.code
+    const code = rpcError?.code
     const existing = await findChild()
-    if (existing) return finish(existing.id, existing, false)
+    if (existing.state === 'found') return await finish(existing.row.id, existing.row, false)
+    if (existing.state === 'unreadable') return await refuse(FIX_ROUND_UNCONFIRMED)
     if (code === '23505') return refuse('This build already has a fix round.')
     // A coded refusal rolled back: nothing was written, so its own message is accurate.
     if (rpcError && code) return refuse(rpcError.message)
-    const { data: now } = await supabase.from('mc_requests').select('status,updated_at').eq('id', id).maybeSingle()
-    const unchanged = now?.status === parent.status && now?.updated_at === input.expectedUpdatedAt
-    return refuse(unchanged ? 'Could not confirm whether the fix round was created. Refresh the page in a moment before trying again.' : CONFLICT_MESSAGE)
+    const { data: now, error: nowError } = await supabase.from('mc_requests').select('status,updated_at').eq('id', id).maybeSingle()
+    if (nowError || !now) return refuse(FIX_ROUND_UNCONFIRMED)
+    const unchanged = now.status === parent.status && now.updated_at === input.expectedUpdatedAt
+    return refuse(unchanged ? FIX_ROUND_UNCONFIRMED : CONFLICT_MESSAGE)
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }

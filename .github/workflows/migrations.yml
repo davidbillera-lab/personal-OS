@@ -6,6 +6,8 @@ on:
 
 # Applies the REAL supabase/migrations chain to a throwaway Postgres, then runs the Postgres tests against it.
 # supabase/ci/bootstrap.sql stubs only what hosted Supabase provides (roles, realtime publication, default grants).
+# MC_TEST_PG_URL must point at a THROWAWAY test database: the pg tests run DDL and DML. In this mode they assert against the
+# chain's own function definitions and do not replay 037/038 first.
 jobs:
   chain:
     runs-on: ubuntu-latest

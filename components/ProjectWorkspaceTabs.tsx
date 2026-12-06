@@ -919,7 +919,7 @@ function CloudBuildInfo({ request }: { request: LinkedRequest }) {
 }
 
 // Cloud build came back FIX-FIRST: one more build from the reviewed commit, with the review's findings (spec 2026-12-03).
-function SendFixesBack({ request, projectId }: { request: LinkedRequest; projectId: string }) {
+function SendFixesBack({ request, projectId, onNotice }: { request: LinkedRequest; projectId: string; onNotice: (n: string | null) => void }) {
   const [open, setOpen] = useState(false)
   const [note, setNote] = useState('')
   const [isPending, startTransition] = useTransition()
@@ -930,7 +930,11 @@ function SendFixesBack({ request, projectId }: { request: LinkedRequest; project
     startTransition(async () => {
       const res = await sendFixesBack({ id: request.id, projectId, expectedUpdatedAt: request.updated_at, note })
       if (!res.ok) setError(res.error)
-      else setOpen(false)
+      else {
+        // The parent card may unmount once the page refreshes, so the notice lives in the panel above, not here.
+        onNotice(res.notice ?? res.pending ?? null)
+        setOpen(false)
+      }
     })
   }
   return (
@@ -969,6 +973,7 @@ function SendFixesBack({ request, projectId }: { request: LinkedRequest; project
 
 function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; projectId: string }) {
   const cloudReady = useContext(CloudReadyContext)
+  const [fixNotice, setFixNotice] = useState<string | null>(null)
   const prUrl = request.status === 'completed' ? firstPrUrl(request.artifact_refs) : null
   const planReady = request.status === 'submitted' && request.phase === 'planned' && !!request.plan
   return (
@@ -994,6 +999,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
       )}
       {request.fix_of_request_id && <p className="text-[11px] text-gray-400">Fix round of request <span className="font-mono">{request.fix_of_request_id.slice(0, 8)}</span></p>}
       {fixRoundNote(request) && <p role="status" className="text-[11px] text-amber-300">{fixRoundNote(request)}</p>}
+      {fixNotice && <p role="status" className="text-[11px] text-amber-300">{fixNotice}</p>}
       <CloudBuildInfo request={request} />
       {request.status === 'submitted' && request.assigned_to === 'hermes' && !request.plan && (
         <div className="flex flex-col gap-1.5 border-t border-white/10 pt-1.5">
@@ -1002,7 +1008,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
       )}
       {planReady && <PlanApproval request={request} projectId={projectId} />}
       {request.status === 'awaiting_approval' && request.cloud_qc?.verdict === 'FIX-FIRST' && !request.fix_of_request_id && cloudReady && (
-        <SendFixesBack request={request} projectId={projectId} />
+        <SendFixesBack request={request} projectId={projectId} onNotice={setFixNotice} />
       )}
       {request.status === 'in_progress' && !!request.cloud_start_claimed_at && <RetryFinish request={request} projectId={projectId} />}
     </div>
