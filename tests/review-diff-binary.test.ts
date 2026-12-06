@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { binaryLine, inspectBinary } from '@/lib/review-diff'
+import { REAL_SAMPLES } from './helpers/real-encoder-samples'
 import {
   PNG_SIG, bmpBytes, crc32, gifBytes, icoBytes, jpegBytes, pngBytes, pngChunk, pngIhdrData, sfntBytes, webpVp8, webpVp8l, webpVp8x, woff2Bytes, woffBytes,
 } from './helpers/binary-bytes'
@@ -139,4 +140,13 @@ describe('inspectBinary', () => {
     expect(binaryLine({ ...base, kind: 'PNG', width: 1, height: 1, bytes: 70, as_text: true })).toBe('shown as text in the diff, also header-checked by the pipeline (PNG, 1x1, 70 bytes): app/i.png, mode 100644, base blob none -> head blob abc')
     expect(binaryLine(base)).toBe('binary, not reviewed: app/i.png, mode 100644, base blob none -> head blob abc')
   })
+})
+
+describe('real-encoder samples', () => {
+  for (const s of REAL_SAMPLES) {
+    it(`${s.name}: a file written by a real encoder passes with its true type and size`, () => {
+      const bytes = Buffer.from(s.b64, 'base64')
+      expect(inspectBinary(s.name, bytes)).toEqual({ ok: true, kind: s.kind, width: s.width, height: s.height, bytes: bytes.length })
+    })
+  }
 })

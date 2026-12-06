@@ -149,7 +149,8 @@ export function memDb(tables: Record<string, Row[]>, opts: { fault?: Fault; hang
 
 // ---- diff / tree / summary fixtures ---------------------------------------------------------------
 
-export const ent = (path: string, sha: string, mode = '100644', type = 'blob', size?: number) => ({ path, sha, mode, type, ...(size === undefined ? {} : { size }) })
+// A blob entry carries a size, as GitHub's recursive tree does; pass `null` for an entry without one.
+export const ent = (path: string, sha: string, mode = '100644', type = 'blob', size: number | null = type === 'blob' ? 100 : null) => ({ path, sha, mode, type, ...(size === null ? {} : { size }) })
 // lib/a.ts is "a\n" at base and "b\n" at head: the one-hunk diff below really turns one into the other, so the
 // review-input proof (lib/review-diff.ts) passes on the happy path. Blob ids are real git ids.
 export const sha1 = (text: string) => gitBlobSha(Buffer.from(text, 'utf8'))

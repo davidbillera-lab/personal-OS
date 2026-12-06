@@ -18,7 +18,7 @@ import {
 import { EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
 import { GitHubHttpError } from '@/lib/github'
 import { gifBytes, pngBytes } from './helpers/binary-bytes'
-import { BASE, baseTree, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
+import { A1, A2, BASE, baseTree, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
 const ID = uid(1)
 const HOUR = 3_600_000
@@ -210,7 +210,7 @@ describe('item 5: binaries and text the reviewer cannot check', () => {
   })
 
   it('checkBinaries: a checked image that git did not print as binary still gets a note, so the count equals the disclosed checked notes', async () => {
-    const c = { path: 'p/odd.png', status: 'added' as const, old_sha: null, new_sha: 'a'.repeat(40), old_mode: null, new_mode: '100644' }
+    const c = { path: 'p/odd.png', status: 'added' as const, old_sha: null, new_sha: 'a'.repeat(40), old_mode: null, new_mode: '100644', new_size: 100 }
     const out = await checkBinaries([c], [], async () => PNG)
     expect(out).toMatchObject({ ok: true, checked: 1 })
     expect((out as any).binaries).toEqual([{ path: 'p/odd.png', mode: '100644', old_blob: null, new_blob: 'a'.repeat(40), as_text: true, kind: 'PNG', width: 180, height: 180, bytes: PNG.length }])
@@ -265,6 +265,40 @@ Binary files /dev/null and b/public/big.png differ
     expect(r.qc.calls).toEqual([])
   })
 
+  // A checkpoint saved before sizes were recorded: cloud_paths entries have no new_size. The tree is the only place the size is known.
+  const legacy = (treeSize: number | undefined) => {
+    const r = rig()
+    const sha = gitBlobSha(PNG)
+    r.g.blobs.set(sha, PNG)
+    setHead(r, [...headTree(), ent('public/big.png', sha, '100644', 'blob', treeSize ?? null)])
+    r.g.diff = diffOf(['lib/a.ts']) + `diff --git a/public/big.png b/public/big.png
+new file mode 100644
+index 0000000..${sha.slice(0, 7)}
+Binary files /dev/null and b/public/big.png differ
+`
+    r.seedBuild(1, {
+      cloud_head_sha: HEAD, cloud_base_sha: BASE, cloud_paths_checked_at: iso(T0 - 5000),
+      cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644' }, { path: 'public/big.png', status: 'added', old_sha: null, new_sha: sha, old_mode: null, new_mode: '100644' }],
+    })
+    return { r, sha }
+  }
+  it('a saved path with no new_size whose blob is over 5 MB in the tree is refused without the blob being read', async () => {
+    const { r } = legacy(5 * 1024 * 1024 + 1)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe('File public/big.png is 5.1 MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.')
+    expect(r.g.calls.blobs).toEqual([]) // not one blob read, the text proof's included
+    expect(r.qc.calls).toEqual([])
+  })
+  it('a saved path with no new_size is sized from the tree and then checked as usual; one the tree cannot size is refused unread', async () => {
+    const ok = legacy(PNG.length)
+    expect(await fin(ok.r)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(ok.r.g.calls.blobs).toContain(ok.sha)
+    const none = legacy(undefined)
+    expect(await fin(none.r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(none.r.row(ID).cloud_outcome.reason).toBe('File public/big.png has no recorded size, so it was not downloaded. Start a new request.')
+    expect(none.r.g.calls.blobs).toEqual([])
+  })
+
   it('a re-entry after a deferred run reuses the saved check: no binary is read again and the notes are the same', async () => {
     const r = rig()
     r.seedBuild()
@@ -309,7 +343,7 @@ Binary files /dev/null and b/public/big.png differ
   })
 
   describe('checkBinaries', () => {
-    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ path: `p/i${String(i).padStart(2, '0')}.png`, status: 'added' as const, old_sha: null, new_sha: String(i).padStart(40, 'a'), old_mode: null, new_mode: '100644' }))
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ path: `p/i${String(i).padStart(2, '0')}.png`, status: 'added' as const, old_sha: null, new_sha: String(i).padStart(40, 'a'), old_mode: null, new_mode: '100644', new_size: 100 }))
     it('once one read fails, no further read starts (at most the reads already in flight), and what was checked is returned for saving', async () => {
       let calls = 0
       const out = await checkBinaries(many(12), [], async () => { calls++; throw new Error('github down') })
@@ -531,7 +565,7 @@ ${String.fromCharCode(92)} No newline at end of file
     setHead(r, [...headTree(), ent('docs/café.md', 'e1')])
     r.g.diff = diffOf(['lib/a.ts']) + 'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"\nnew file mode 100644\n'
     expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
-    expect(r.row(ID).cloud_outcome.reason).toBe(`File docs/caf?.md has a name the reviewer can't check (non-ASCII, quote, backslash, tab or " b/" in it); rename it`)
+    expect(r.row(ID).cloud_outcome.reason).toBe(`File docs/café.md has a name the reviewer can't check (non-ASCII, quote, backslash, tab or " b/" in it); rename it`)
   })
 
   describe('verifyReviewInput on binaries', () => {

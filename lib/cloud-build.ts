@@ -9,7 +9,7 @@ import {
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
 import {
-  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, asTextNotes, notReviewedNotes, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, asTextNotes, notReviewedNotes, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, shownPath, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
 import { cleanEnv } from '@/lib/env-clean'
@@ -455,7 +455,7 @@ export function protectedPathReason(changes: PathChange[]): string | null {
       || (c.new_mode === '160000' ? 'submodule' : null)
       || (c.new_mode === '120000' ? 'symlink' : null)
       || (c.path === '.gitmodules' || c.path.endsWith('/.gitmodules') ? 'submodule config' : null)
-    if (why) hits.push(`${c.path} (${why})`)
+    if (why) hits.push(`${shownPath(c.path)} (${why})`)
   }
   if (hits.length === 0) return null
   return oneLine(`protected paths changed: ${hits.slice(0, 10).join(', ')}${hits.length > 10 ? `, +${hits.length - 10} more` : ''}`, 600)
@@ -508,7 +508,7 @@ export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok:
   const missing = [...expected].filter(p => !inDiff.has(p))
   const extra = [...inDiff].filter(p => !expected.has(p))
   if (missing.length || extra.length) {
-    return { ok: false, reason: unreadableDiffReason(changes.map(c => c.path), oneLine(`GitHub's diff lists different files than the pushed change (missing ${missing.slice(0, 5).join(', ') || 'none'}; extra ${extra.slice(0, 5).join(', ') || 'none'}), so the reviewer can't check it`, 400)) }
+    return { ok: false, reason: unreadableDiffReason(changes.map(c => c.path), oneLine(`GitHub's diff lists different files than the pushed change (missing ${missing.slice(0, 5).map(shownPath).join(', ') || 'none'}; extra ${extra.slice(0, 5).map(shownPath).join(', ') || 'none'}), so the reviewer can't check it`, 400)) }
   }
   for (const c of changes) {
     const contentChanged = c.status === 'modified' ? c.old_sha !== c.new_sha
@@ -526,7 +526,7 @@ export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok:
         if (modeWhy) return { ok: false, reason: oneLine(modeWhy, 400) }
         continue
       }
-      return { ok: false, reason: oneLine(`GitHub's diff shows no changes for ${c.path} although it changed (usually a file too large for the diff), so the reviewer can't see them`, 400) }
+      return { ok: false, reason: oneLine(`GitHub's diff shows no changes for ${shownPath(c.path)} although it changed (usually a file too large for the diff), so the reviewer can't see them`, 400) }
     }
   }
   return { ok: true }
@@ -1103,7 +1103,6 @@ export const BINARY_READ_CONCURRENCY = 4
 // Bump INSPECT_VERSION on any change to inspectBinary's policy: a saved result made by an older inspector is read again, never trusted.
 export const INSPECT_VERSION = 2
 export type CheckedBinary = { path: string; sha: string; kind: string; width?: number; height?: number; bytes: number; v: number }
-const shownPath = (p: string): string => p.replace(/[^ -~]/g, '?').slice(0, 120)
 const validChecked = (c: unknown): c is CheckedBinary => {
   const o = c as Record<string, unknown> | null
   return !!o && typeof o.path === 'string' && typeof o.sha === 'string' && typeof o.kind === 'string' && typeof o.bytes === 'number' && typeof o.v === 'number'
@@ -1118,13 +1117,21 @@ const checkable = (paths: PathChange[]): PathChange[] => paths.filter(c => c.new
 const overReason = (p: string, bytes: number) => `File ${shownPath(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.`
 // The limits that need no download: the number of files and each file's size from the tree. decide() applies them BEFORE any
 // blob is read (the text proof reads allowlisted paths too); checkBinaries applies them again as a backstop.
-// minimal: a path saved before the tree size was recorded (new_size absent) has no size to test here, so its 5 MB limit is
-// enforced after its read in checkBinaries; upgrade path: re-read the tree for a checkpoint that predates the field.
+// Invariant (allowlisted binary head blobs only): such a blob is not downloaded without its size known and under the cap. The text
+// proof's reads (base blobs, non-allowlisted head blobs) are not size-bounded. A path saved before the tree size was recorded
+// (new_size absent) is sized from the head tree by sizeFromTree before anything is read; one still unsized here is refused.
 export function binaryLimitReason(paths: PathChange[]): string | null {
   const todo = checkable(paths)
   if (todo.length > MAX_CHECKED_BINARIES) return `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.`
   const big = todo.find(c => typeof c.new_size === 'number' && c.new_size > MAX_BINARY_BYTES)
-  return big ? overReason(big.path, big.new_size!) : null
+  if (big) return overReason(big.path, big.new_size!)
+  const unsized = todo.find(c => typeof c.new_size !== 'number')
+  return unsized ? `File ${shownPath(unsized.path)} has no recorded size, so it was not downloaded. Start a new request.` : null
+}
+// Fills new_size from the head tree for a saved path that lacks it (only where the tree entry has the same blob id).
+export const sizeFromTree = (paths: PathChange[], entries: GitTreeEntry[]): PathChange[] => {
+  const at = new Map(entries.map(e => [e.path, e]))
+  return paths.map(c => { const e = at.get(c.path); return typeof c.new_size !== 'number' && c.new_sha && e?.sha === c.new_sha && typeof e.size === 'number' ? { ...c, new_size: e.size } : c })
 }
 export async function checkBinaries(
   paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>, prior: unknown = undefined,
@@ -1305,7 +1312,13 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     // Deliberate caps: 300 changed paths (step 4) and 100 for the proof below, one blob read per changed file; a bigger
     // change blocks with its reason rather than being reviewed in part.
     if (paths.length > MAX_VERIFY_PATHS) return block(`This change has ${paths.length} files and the reviewer checks at most ${MAX_VERIFY_PATHS}, so it is too many to verify; split it into smaller requests`, kept)
-    // The binary count and size limits come before any download, including the text proof's reads below.
+    // The binary count and size limits come before any download, including the text proof's reads below. A path saved before
+    // sizes were recorded is sized from the head tree first.
+    if (checkable(paths).some(c => typeof c.new_size !== 'number')) {
+      const t = await gh.tree(repo, headSha, budget(deps, deadline))
+      if (t.truncated) return block('change set too large to verify', kept)
+      paths = sizeFromTree(paths, t.entries)
+    }
     const overLimit = binaryLimitReason(paths)
     if (overLimit) return block(overLimit, kept)
     // The diff is read every run (it is what the reviewer gets). It must END by the reviewer's admission point, so on a
