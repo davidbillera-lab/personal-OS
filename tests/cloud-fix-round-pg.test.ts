@@ -80,11 +80,11 @@ function fixture(over: Record<string, string> = {}) {
     result_summary: lit('PR https://github.com/o/r/pull/1'), phase: lit('qc'), blocker: lit('x'), approval_required: 'true',
     ...over,
   }
-  const stamp = (id = P) => `(SELECT updated_at FROM mc_requests WHERE id = '${id}')`
+  const stamp = (id: string = P) => `(SELECT updated_at FROM mc_requests WHERE id = '${id}')`
   return {
     P, T, stamp,
     seed: () => psql(`INSERT INTO tasks (id, title) VALUES ('${T}', 'fix-round test task'); INSERT INTO mc_requests (id, ${Object.keys(col).join(', ')}) VALUES ('${P}', ${Object.values(col).join(', ')});`),
-    call: (id = P, at = stamp(id), note = 'NULL') => `SET ROLE service_role; SELECT mc_start_fix_round('${id}', ${at}, ${note});`,
+    call: (id: string = P, at = stamp(id), note = 'NULL') => `SET ROLE service_role; SELECT mc_start_fix_round('${id}', ${at}, ${note});`,
     snapshot: () => psql(`SELECT id, status, updated_at, result_summary, fix_of_request_id FROM mc_requests WHERE id = '${P}' OR fix_of_request_id = '${P}' ORDER BY id;`),
     cleanup: () => psql(`DELETE FROM mc_requests WHERE fix_of_request_id = '${P}'; DELETE FROM mc_requests WHERE id = '${P}'; DELETE FROM tasks WHERE id = '${T}';`),
   }
