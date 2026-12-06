@@ -8,12 +8,12 @@ A cloud build that adds or changes an image always comes back FIX-FIRST. The rev
 
 ## Goal
 
-The pipeline screens each image and font itself before the review: the file signature matches the extension, the header fields and image size are read, and the lengths the file declares fit inside the file. It is not a full validation (image and font data are not decoded). The reviewer is told, in its trusted instructions, that these files were screened for type and size and that it cannot see them. The PR body shows what was found ("PNG, 180x180, 3.2 KB") so the merge owner doesn't decode anything by hand.
+The pipeline screens each image and font itself before the review: the file signature matches the extension, the image size is read, the header fields and the specific lengths the pipeline reads (listed per format below) fit inside the file, and other chunks, segments, tables and payloads are not checked. It is not a full validation (image and font data are not decoded). The reviewer is told, in its trusted instructions, that these files were screened for type and size and that it cannot see them. The PR body shows what was found ("PNG, 180x180, 3.2 KB") so the merge owner doesn't decode anything by hand.
 
 ## Out of scope
 
 - No new migration, table or model call. No change to which binaries are let through (`REVIEW_BINARY_EXT`, mode 100644, blob-id proof in `lib/review-diff.ts` stay as they are).
-- No image rendering or visual judgement. The check proves only: the file signature matches its extension, header fields and image size read, declared lengths fit inside the file. It does not prove the picture is right or the file is fully valid. The owner still looks at it in the PR.
+- No image rendering or visual judgement. The check proves only: the file signature matches its extension, image size read, the header fields and the specific lengths the pipeline reads (listed per format below) fit inside the file; other chunks, segments, tables and payloads are not checked. It does not prove the picture is right or the file is fully valid. The owner still looks at it in the PR.
 - Out of scope by decision: full structural validation (JPEG scans, PNG palettes, WebP sub-chunks, ICO payload type, WOFF metadata). The PR preview is the visual check.
 - Non-cloud QC paths (dashboard PR review, `mc_complete_task`) don't change.
 
@@ -32,19 +32,19 @@ The pipeline screens each image and font itself before the review: the file sign
 
 `inspectBinary(path, bytes): { ok: true; kind: string; width?: number; height?: number; bytes: number } | { ok: false; reason: string }`
 
-Checks header fields and declared lengths only; never decodes or parses image or font data. Returns ok only when the signature and required header fields are readable, every length the file declares (as listed below) fits inside the file, and the outer end marker listed below is present. By extension:
+Checks header fields and only the specific lengths listed in each row below; never decodes or parses image or font data, and anything a row does not list is not checked. Returns ok only when the signature and the header fields are readable and every length listed in the row fits inside the file. By extension:
 
-| Extension | Magic bytes | Header fields and declared lengths checked (all else refused) | Dimensions from |
+| Extension | Magic bytes | Exactly what is checked and bounded (everything else is not checked) | Dimensions from |
 |---|---|---|---|
-| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; permitted bit depth / colour type pair; chunks walked by length (each inside the file, bounded by the file length: every chunk is at least 12 bytes, so a long APNG passes) to an IEND, with an IDAT before it | IHDR width/height (big-endian u32) |
-| jpg, jpeg | `FF D8 FF` | marker segments walked by length (each >= 2 and inside the file) to the first SOF (C0-CF except C4, C8, CC); SOF length >= 8 + 3 x components, precision 2-16, width and height nonzero (height 0 / DNL is refused: fail closed); an EOI (`FF D9`) after the SOF | SOF height then width (u16 BE) |
-| gif | `GIF87a` or `GIF89a` | logical screen descriptor, global colour table if flagged, then blocks walked to the trailer `3B`: extensions (`21`, sub-blocks to a `00`), image descriptors (`2C`, local colour table if flagged, LZW size byte, sub-blocks to a `00`); every length inside the file; at least one image; bytes after the trailer are allowed | bytes 6-9 (u16 LE) |
-| webp | `RIFF....WEBP` | RIFF size + 8 must fit in the file (bytes after it are allowed: real files carry them); first chunk `VP8 `, `VP8L` or `VP8X` with its declared size inside the RIFF and large enough for its fields | the first chunk |
-| ico | `00 00 01 00`, image count >= 1 | the whole 16-byte-per-entry directory is in the file; every entry has size > 0 and its data starts after the directory and ends inside the file | first directory entry (0 means 256) |
+| png | `89 50 4E 47 0D 0A 1A 0A` | first chunk IHDR with length exactly 13 and a correct CRC-32; permitted bit depth / colour type pair; every chunk's length is followed from the first to an IEND (each chunk inside the file; the walk is bounded by the file length because every chunk is at least 12 bytes, so a long APNG passes), with an IDAT seen before the IEND. Chunk CRCs other than IHDR's and chunk contents are not checked | IHDR width/height (big-endian u32) |
+| jpg, jpeg | `FF D8 FF` | marker segment lengths followed (each >= 2 and inside the file) up to the first SOF (C0-CF except C4, C8, CC) only; that SOF's length >= 8 + 3 x components, precision 2-16, width and height nonzero (height 0 / DNL is refused: fail closed); an `FF D9` byte pair somewhere after the SOF segment. Segments after the SOF and the scan data are not checked | SOF height then width (u16 BE) |
+| gif | `GIF87a` or `GIF89a` | logical screen descriptor, global colour table if flagged, then blocks walked to the trailer `3B`: extensions (`21`, sub-blocks to a `00`), image descriptors (`2C`, local colour table if flagged, LZW size byte, sub-blocks to a `00`); every block length followed and inside the file; at least one image descriptor; bytes after the trailer are allowed. Image data is not decoded | bytes 6-9 (u16 LE) |
+| webp | `RIFF....WEBP` | RIFF size + 8 must fit in the file (bytes after it are allowed: real files carry them); the first chunk only (`VP8 `, `VP8L` or `VP8X`): its declared size inside the RIFF and large enough for the dimension fields. Later chunks are not checked | the first chunk |
+| ico | `00 00 01 00`, image count >= 1 | the whole 16-byte-per-entry directory is in the file; every entry has size > 0 and its data range starts after the directory and ends inside the file. The payload (PNG or BMP) is not inspected | first directory entry (0 means 256) |
 | bmp | `BM` | DIB header size is one of 12, 40, 52, 56, 108, 124; file-size field <= file length; pixel-data offset after the headers and inside the file; bits per pixel in 1, 4, 8, 16, 24, 32; for uncompressed pixels (compression 0, or 3/6 with 16 or 32 bits) offset + row stride x rows must fit in the file. For RLE and embedded JPEG/PNG BMPs (compression 1, 2, 4, 5) only the offset is proven (no fixed size) | DIB header width/height (i32 LE, height may be negative: use abs) |
-| woff | `wOFF` | length field == file length; numTables >= 1; table directory and every table inside the file | none |
-| woff2 | `wOF2` | length field == file length; numTables >= 1; reserved == 0; the variable-length table directory is walked (flag byte, 4-byte tag when tag index is 63, UIntBase128 original length, transform length when the table is transformed) with every read inside the file; the directory plus totalCompressedSize (> 0) fits. The compressed data itself is not parsed | none |
-| ttf, otf | `00 01 00 00`, `true` or `OTTO` | numTables 1-512; table directory and every table record (offset + length) inside the file | none |
+| woff | `wOFF` | length field == file length; numTables >= 1; table directory inside the file and each table's offset + compressed length inside the file. Metadata and private data are not checked | none |
+| woff2 | `wOF2` | length field == file length; numTables >= 1; reserved == 0; the variable-length table directory is walked (flag byte, 4-byte tag when tag index is 63, UIntBase128 original length, transform length when the table is transformed) with every read inside the file; the directory plus totalCompressedSize (> 0) fits. The compressed data, metadata and private data are not checked | none |
+| ttf, otf | `00 01 00 00`, `true` or `OTTO` | numTables 1-512; table directory inside the file and each table record's offset + length inside the file. Table contents are not checked | none |
 
 Font compatibility policy: either extension accepts any of the three sfnt magics (real .ttf and .otf files carry either outline kind), and the reported `kind` comes from the DETECTED magic: `OTTO` is "OpenType (CFF)", `00 01 00 00` or `true` is "TrueType".
 
@@ -78,7 +78,7 @@ Tests (finish-flow): image that passes → reviewer called, note includes kind a
 The binary appendix in the diff is built from agent-controlled paths, so instructions there carry no weight. Put the rule in the system prompt instead, cloud mode only:
 
 - `deps.qc` / `runCodexQCCore(..., cloud)` gets `cloud.checkedBinaries?: number` (a count only; no paths in the system prompt).
-- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were screened by the pipeline for type and size (the file signature matches the extension, header fields and image size were read, declared lengths fit inside the file; this is not a full validation and does not mean the files are valid or correct). You cannot see the bytes of these files. Do not return FIX-FIRST or RECONSIDER solely because you cannot see their bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text."
+- When it is > 0, append to `REVIEWER_PROMPT` for that call: "N image or font files in this change were screened by the pipeline for type and size (the file signature matches the extension, image size was read, the header fields and the specific lengths the pipeline reads fit inside the file, and other chunks, segments, tables and payloads were not checked; this is not a full validation and does not mean the files are valid or correct). You cannot see the bytes of these files. Do not return FIX-FIRST or RECONSIDER solely because you cannot see their bytes. You may still flag problems evident in the text diff, including a missing or deleted asset the code still references, wrong paths, wrong sizes in markup, or missing alt text."
 - N is the number of disclosed binary notes that were actually checked AND that the reviewer could not see (a deleted file has no head blob and is never counted; a checked file shown as text in the diff is not counted, and with N = 0 the prompt is unchanged); a checked path git did not print as binary still gets a note, so the count, the PR list and the card agree.
 - The appendix heading in the diff says what the PR heading says: all files are checked by blob id and mode; each one with contents at the head was also header-checked by the pipeline; a deleted file has no contents to check.
 
@@ -90,7 +90,7 @@ Full vitest (`--maxWorkers=3`, PowerShell, after `Set-Location C:\Users\david\Do
 
 ## Risks and trade-offs
 
-- **A valid header isn't a safe file.** A file can be a real PNG and still carry extra bytes. This screening proves only signature, header fields, image size and declared lengths (image and font data are not decoded); the extension allowlist, mode 100644 and "nothing loads a file because of its name" remain the safety boundary (decisions.md, review-diff header). The owner still sees the full binary list in the PR.
+- **A valid header isn't a safe file.** A file can be a real PNG and still carry extra bytes. This screening proves only the signature, header fields, image size and the lengths listed per format (image and font data are not decoded); the extension allowlist, mode 100644 and "nothing loads a file because of its name" remain the safety boundary (decisions.md, review-diff header). The owner still sees the full binary list in the PR.
 - **More blocks.** A misnamed or corrupt image now blocks the build instead of reaching review. That is fail-closed on purpose; the reason says which file.
 - **Caps.** 20 files and 5 MB each. A bigger icon set must be split. Chosen to keep the finisher inside its time budget.
 - **Prompt rule might be ignored.** The reviewer is a model; the stop-loss above catches it.
@@ -98,3 +98,9 @@ Full vitest (`--maxWorkers=3`, PowerShell, after `Set-Location C:\Users\david\Do
 ## Build order
 
 One PR, one build session: spec commit, then pieces 1, 2 and 3 as separate commits. Relay to a build subagent with this spec as the brief.
+
+## Follow-ups
+
+- Real-encoder fixtures: add small samples produced by real encoders as tracked base64 in the tests (the current samples are header-valid and hand-built).
+- Bound downloads for pre-feature `cloud_paths` checkpoints that have no `new_size`: refresh the sizes from the tree, or bound the reader so a huge blob is never fully downloaded.
+- Refusal messages show a clipped, ASCII-only path (`shownPath`): show a recognizable path (non-ASCII and long paths) instead.

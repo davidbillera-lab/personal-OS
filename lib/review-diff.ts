@@ -184,7 +184,7 @@ export function listBinaries(diff: string, changes: ReviewChange[]): BinaryNote[
 }
 // Complete on purpose: the merge owner relies on this list, so the path and both blob ids are never shortened or clipped (the size budget is BINARY_LIST_MAX in lib/cloud-build.ts, which blocks instead).
 // What the pipeline's check does and does not prove. Every place that describes the check uses this text.
-export const BINARY_CHECK_SCOPE = 'file signature matches its extension, header fields and image size read, declared lengths fit inside the file; not a full validation (image and font data are not decoded), so look at the file in the PR'
+export const BINARY_CHECK_SCOPE = 'file signature matches its extension, image size read, the header fields and the specific lengths the pipeline reads (listed per format in the spec) fit inside the file; other chunks, segments, tables and payloads are not checked; not a full validation (image and font data are not decoded), so look at the file in the PR'
 // Notes the reviewer did not see (binary in the diff) versus checked files whose text hunks it did see (as_text). Old saved notes have no as_text.
 export const notReviewedNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => !b.as_text)
 export const asTextNotes = (bs: BinaryNote[]): BinaryNote[] => bs.filter(b => b.as_text)
@@ -201,7 +201,8 @@ export const binaryModeReason = (path: string, oldMode: string | null, newMode: 
 }
 
 // The pipeline's own screening of an allowlisted binary: the file signature matches the extension, the header fields and (for
-// images) the size are read, and the lengths the file declares fit inside the file. It is NOT a full validation: image and
+// images) the size are read, and the specific lengths it reads (listed per format in the spec) fit inside the file; other chunks,
+// segments, tables and payloads are not checked. It is NOT a full validation: image and
 // font data are never decoded or parsed (out of scope by decision: JPEG scans, PNG palettes, WebP sub-chunks, ICO payload type,
 // WOFF metadata), so it does not prove the picture is right or that the file carries nothing else. The extension allowlist,
 // mode 100644 and "nothing loads a file by its name" stay the safety boundary. Fails closed: anything unreadable is a refusal.
