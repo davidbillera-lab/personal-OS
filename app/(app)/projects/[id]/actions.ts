@@ -404,7 +404,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     if ((parent.cloud_qc as { head_sha?: string } | null)?.head_sha !== parent.cloud_head_sha) return refuse('The review does not match the reviewed commit of this build')
     if (!parent.task_id) return refuse('This build has no task to attach the fix round to')
     // The child copies the parent's plan and planOwnerApprovePlan refuses a null one: never close a parent for a child that can't be approved.
-    if (typeof parent.plan !== 'string') return refuse('This build has no plan to carry into a fix round')
+    if (typeof parent.plan !== 'string' || parent.plan.trim() === '') return refuse('This build has no plan to carry into a fix round')
 
     const { data: childId, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
       p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null,
