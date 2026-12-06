@@ -1,0 +1,44 @@
+name: migrations
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Applies the REAL supabase/migrations chain to a throwaway Postgres, then runs the Postgres tests against it.
+# supabase/ci/bootstrap.sql stubs only what hosted Supabase provides (roles, realtime publication, default grants).
+jobs:
+  chain:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      MC_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap Supabase stubs
+        run: psql "$MC_TEST_PG_URL" -v ON_ERROR_STOP=1 -q -f supabase/ci/bootstrap.sql
+      - name: Apply every migration in filename order
+        run: |
+          set -e
+          for f in $(ls supabase/migrations/*.sql | sort); do
+            echo "applying $f"
+            psql "$MC_TEST_PG_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # The test reads MC_TEST_PG_URL: set but unreachable fails the run instead of skipping.
+      - name: Postgres tests
+        run: npx vitest run tests/cloud-fix-round-pg.test.ts
