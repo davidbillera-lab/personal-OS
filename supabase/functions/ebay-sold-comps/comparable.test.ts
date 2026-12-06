@@ -1,5 +1,18 @@
 import { assertEquals } from "jsr:@std/assert@1";
-import { comparable } from "./comparable.ts";
+import { comparable, sharesQueryWords } from "./comparable.ts";
+
+// Queries from the 2026-12-04 lookups that came back with no sales.
+Deno.test("loose matches count only when they share the brand and half the words", () => {
+  const q = "Werner 6 foot fiberglass ladder";
+  assertEquals(sharesQueryWords(q, "Werner FS106 6 ft Fiberglass Step Ladder 225 lb"), true);
+  assertEquals(sharesQueryWords(q, "Louisville 6 ft Fiberglass Step Ladder"), false);
+  assertEquals(sharesQueryWords(q, "Werner ladder hook"), false);
+  assertEquals(sharesQueryWords("Dell XPS 13 Late 2015 laptop", "Dell XPS 13 9350 i5 8GB 256GB"), true);
+  assertEquals(
+    sharesQueryWords("Milwaukee Packout Rolling Tool Box 4-Drawer Chest", "Husky Rolling Tool Box 4 Drawer Chest"),
+    false,
+  );
+});
 
 // Real sales behind the 2026-11-16 Arcade1Up alert, converted from DKK to USD.
 Deno.test("drops the new-in-box sale and the AC adapter", () => {
