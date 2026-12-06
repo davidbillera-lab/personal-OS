@@ -392,6 +392,45 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       .eq('id', id).maybeSingle()
     if (parentError) return refuse(`Lookup failed: ${parentError.message}`)
     if (!parent) return refuse('Request not found')
+    // The fix round for this parent, if one exists (one per parent: unique index). A lookup error reads as "none".
+    const findChild = async () => (await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()).data as unknown as ApprovableRow | null
+
+    // Everything after a child is known. `created`: this call's RPC returned the id, and only that caller writes the creation
+    // audit. A reconciled hit (double click, second tab, lost response) never does, and never starts the build a second time.
+    const finish = async (childId: string, known: ApprovableRow | null, created: boolean): Promise<SendFixesResult> => {
+      if (known && known.status !== 'submitted') {
+        return known.status === 'in_progress' ? { ok: true, requestId: childId } : refuse(`A fix round already exists (status: ${known.status}). Refresh the page to see it.`)
+      }
+      if (created) await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
+      const { data: child, error: childError } = known
+        ? { data: known, error: null }
+        : await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('id', childId).maybeSingle()
+      revalidatePath(`/projects/${input.projectId}`)
+      revalidatePath('/queue')
+      if (childError || !child) {
+        return { ok: false, error: `Fix round created but could not be read back (${childError?.message ?? 'not found'}). Refresh the page to see it.` }
+      }
+      const row = child as unknown as ApprovableRow
+      const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool)
+      if (!result.ok) {
+        // A reconciled caller that lost the start compare-and-set: another caller already started it.
+        if (!created && !wrote) {
+          const { data: now } = await supabase.from('mc_requests').select('status').eq('id', childId).maybeSingle()
+          if (now && now.status !== 'submitted') return { ok: true, requestId: childId }
+        }
+        // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
+        return { ok: false, error: wrote
+          ? `Fix round created, but the cloud build was refused: ${result.error}. Its one attempt is closed, so close this request on the Queue page, then start a new request from the task.`
+          : `Fix round created but did not start: ${result.error}. It is on the card; approve it with Claude (cloud) to retry.` }
+      }
+      return result.pending ? { ok: true, requestId: childId, pending: result.pending } : { ok: true, requestId: childId }
+    }
+
+    // A parent that already moved on (second click, second tab) may have a fix round: answer with that, not a refusal.
+    if (parent.status !== 'awaiting_approval' || parent.updated_at !== input.expectedUpdatedAt) {
+      const existing = await findChild()
+      if (existing) return finish(existing.id, existing, false)
+    }
     if (parent.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
     if (parent.status !== 'awaiting_approval' || (parent.cloud_qc as { verdict?: string } | null)?.verdict !== 'FIX-FIRST') {
       return refuse('Only a cloud build that came back FIX-FIRST can be sent back for fixes')
@@ -411,50 +450,18 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     const { data: rpcData, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
       p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null,
     })
-    let childId: string | null = typeof rpcData === 'string' ? rpcData : null
-    let reconciled: unknown = null
-    if (!childId) {
-      const code = (rpcError as { code?: string } | null)?.code
-      if (code === '23505') return refuse('This build already has a fix round.')
-      const casLost = /changed since the page loaded/.test(rpcError?.message ?? '')
-      // A coded database refusal rolled back: nothing was written. Only a lost response (no code) or a lost compare-and-set
-      // can hide a committed child, so look for one before saying anything about what happened.
-      if (rpcError && code && !casLost) return refuse(rpcError.message)
-      const { data: found, error: findError } = await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()
-      if (findError) return refuse(`${rpcError?.message ?? 'Could not create the fix round'} (could not check whether it was created: ${findError.message}). Refresh the page.`)
-      if (!found) {
-        const { data: now } = await supabase.from('mc_requests').select('status,updated_at').eq('id', id).maybeSingle()
-        const unchanged = now?.status === parent.status && now?.updated_at === input.expectedUpdatedAt
-        return refuse(unchanged ? (rpcError?.message ?? 'Could not create the fix round') : CONFLICT_MESSAGE)
-      }
-      reconciled = found
-      childId = (found as { id: string }).id
-      // The child exists but someone else's click already moved it on: nothing more to start here, and no second audit.
-      const status = (found as { status?: string }).status
-      if (status !== 'submitted') {
-        return status === 'in_progress' ? { ok: true, requestId: childId } : refuse(`A fix round already exists (status: ${status}). Refresh the page to see it.`)
-      }
-    }
+    if (typeof rpcData === 'string') return finish(rpcData, null, true)
 
-    await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
-
-    const { data: child, error: childError } = reconciled
-      ? { data: reconciled, error: null }
-      : await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('id', childId).maybeSingle()
-    revalidatePath(`/projects/${input.projectId}`)
-    revalidatePath('/queue')
-    if (childError || !child) {
-      return { ok: false, error: `Fix round created but could not be read back (${childError?.message ?? 'not found'}). Refresh the page to see it.` }
-    }
-    const row = child as unknown as ApprovableRow
-    const { result, wrote } = await approveAndStart(supabase, row, 'claude_cloud', 'submitted', row.updated_at, tool)
-    if (!result.ok) {
-      // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
-      return { ok: false, error: wrote
-        ? `Fix round created, but the cloud build was refused: ${result.error}. Its one attempt is closed, so close this request on the Queue page, then start a new request from the task.`
-        : `Fix round created but did not start: ${result.error}. It is on the card; approve it with Claude (cloud) to retry.` }
-    }
-    return result.pending ? { ok: true, requestId: childId, pending: result.pending } : { ok: true, requestId: childId }
+    // No clean "child created" answer: refusal, lost response or lost compare-and-set. Look for the child before saying anything.
+    const code = (rpcError as { code?: string } | null)?.code
+    const existing = await findChild()
+    if (existing) return finish(existing.id, existing, false)
+    if (code === '23505') return refuse('This build already has a fix round.')
+    // A coded refusal rolled back: nothing was written, so its own message is accurate.
+    if (rpcError && code) return refuse(rpcError.message)
+    const { data: now } = await supabase.from('mc_requests').select('status,updated_at').eq('id', id).maybeSingle()
+    const unchanged = now?.status === parent.status && now?.updated_at === input.expectedUpdatedAt
+    return refuse(unchanged ? 'Could not confirm whether the fix round was created. Refresh the page in a moment before trying again.' : CONFLICT_MESSAGE)
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }

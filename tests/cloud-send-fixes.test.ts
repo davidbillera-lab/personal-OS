@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   create: vi.fn(),
   owner: { ok: true },
   projectRepo: 'https://github.com/davidbillera-lab/personal-OS',
+  staleChild: false,
 }))
 
 vi.mock('@anthropic-ai/sdk', () => ({ default: class { beta = { sessions: { create: h.create } } } }))
@@ -34,10 +35,15 @@ vi.mock('@/lib/supabase', () => ({
         const fixOf = op.filters.find(f => f[0] === 'fix_of_request_id')?.[1] as string | undefined
         if (table === 'mc_requests' && op.op === 'select' && fixOf) {
           const hit = Object.values(h.rows).find(r => r.fix_of_request_id === fixOf)
-          return Promise.resolve({ data: hit ? { ...hit } : null, error: null })
+          const copy = hit ? { ...hit } : null
+          // simulate: the child was read as `submitted`, then another caller started it before our write
+          if (hit && h.staleChild) { h.staleChild = false; copy!.status = 'submitted'; hit.status = 'in_progress' }
+          return Promise.resolve({ data: copy, error: null })
         }
         if (table === 'mc_requests' && op.op === 'select') return Promise.resolve({ data: id && h.rows[id] ? { ...h.rows[id] } : null, error: null })
         if (table === 'projects') return Promise.resolve({ data: { repo_url: h.projectRepo }, error: null })
+        if (table === 'mc_requests' && op.op === 'update' && id && h.rows[id]
+          && op.filters.some(f => f[0] === 'status' && f[1] !== h.rows[id].status)) return Promise.resolve({ data: null, error: null })
         if (table === 'mc_requests' && op.op === 'update' && id && h.rows[id]) { Object.assign(h.rows[id], op.payload); return Promise.resolve({ data: { id }, error: null }) }
         return Promise.resolve({ data: null, error: null })
       }
@@ -75,6 +81,7 @@ const input = (over: Record<string, unknown> = {}) => ({ id: PARENT, projectId: 
 
 beforeEach(() => {
   h.ops.length = 0
+  h.staleChild = false
   h.owner.ok = true
   h.projectRepo = 'https://github.com/davidbillera-lab/personal-OS'
   h.rpc.mockReset()
@@ -113,6 +120,7 @@ describe('sendFixesBack', () => {
   ]
   it.each(refusals)('refuses %s and calls no RPC', async (name, arrange, msg) => {
     stubReady()
+    delete h.rows[CHILD]
     arrange()
     const res = await sendFixesBack(input(name.startsWith('a note') ? { note: 'x'.repeat(2001) } : {}))
     expect(res).toMatchObject({ ok: false })
@@ -185,6 +193,7 @@ describe('sendFixesBack', () => {
 
   it('a refusal from the RPC is shown, and a unique violation says the build already has a fix round', async () => {
     stubReady()
+    delete h.rows[CHILD]
     h.rpc.mockResolvedValueOnce({ data: null, error: { code: 'P0001', message: 'Only a FIX-FIRST build can be sent back for fixes.' } })
     expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'Only a FIX-FIRST build can be sent back for fixes.' })
     h.rpc.mockResolvedValueOnce({ data: null, error: { code: '23505', message: 'duplicate key value' } })
@@ -202,14 +211,14 @@ describe('sendFixesBack after a lost RPC response or a lost compare-and-set', ()
     h.rpc.mockImplementationOnce(async () => { h.rows[PARENT].status = 'cancelled'; h.rows[PARENT].updated_at = 'u9'; return { data: null, error } })
   }
 
-  it('a network error with the child committed is a success: same start path, audit written once', async () => {
+  it('a network error with the child committed is a success: same start path, no second creation audit', async () => {
     stubReady()
     h.create.mockResolvedValue({ id: 'sesn_1' })
     committedThenLost({ message: 'TypeError: fetch failed' })
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
     expect(h.create).toHaveBeenCalledTimes(1)
     expect(h.rows[CHILD].cloud_session_id).toBe('sesn_1')
-    expect(auditOk()).toHaveLength(1)
+    expect(auditOk()).toHaveLength(0)
   })
 
   it('a lost compare-and-set with a child present is a success too', async () => {
@@ -217,14 +226,14 @@ describe('sendFixesBack after a lost RPC response or a lost compare-and-set', ()
     h.create.mockResolvedValue({ id: 'sesn_1' })
     h.rpc.mockResolvedValueOnce({ data: null, error: { code: 'P0001', message: 'This request changed since the page loaded. Refresh and try again.' } })
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
-    expect(auditOk()).toHaveLength(1)
+    expect(auditOk()).toHaveLength(0)
   })
 
-  it('a network error with no child and the parent unchanged returns the RPC message (nothing was written)', async () => {
+  it('a network error with no child and the parent unchanged says it could not confirm, not the raw error', async () => {
     stubReady()
     delete h.rows[CHILD]
     h.rpc.mockResolvedValueOnce({ data: null, error: { message: 'TypeError: fetch failed' } })
-    expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'TypeError: fetch failed' })
+    expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'Could not confirm whether the fix round was created. Refresh the page in a moment before trying again.' })
     expect(h.create).not.toHaveBeenCalled()
     expect(auditOk()).toHaveLength(0)
   })
@@ -246,6 +255,45 @@ describe('sendFixesBack after a lost RPC response or a lost compare-and-set', ()
     expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
     expect(h.create).not.toHaveBeenCalled()
     expect(auditOk()).toHaveLength(0)
+  })
+})
+
+describe('sendFixesBack reconciles to an existing fix round', () => {
+  const auditOk = () => h.ops.filter(o => o.table === 'mcp_audit_log' && o.payload?.tool === 'owner_fix_round' && o.payload?.ok === true && o.payload?.detail?.parent === PARENT)
+
+  it('double click: the second call sees the cancelled parent and answers with the existing child; one creation audit in total', async () => {
+    stubReady()
+    h.create.mockResolvedValue({ id: 'sesn_1' })
+    h.rpc.mockImplementationOnce(async () => { h.rows[PARENT].status = 'cancelled'; h.rows[PARENT].updated_at = 'u9'; return { data: CHILD, error: null } })
+    expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
+    expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD }) // stale expectedUpdatedAt, parent cancelled
+    expect(h.rpc).toHaveBeenCalledTimes(1)
+    expect(h.create).toHaveBeenCalledTimes(1)
+    expect(auditOk()).toHaveLength(1)
+  })
+
+  it('the RPC refusing "not waiting for review" with a child present reconciles to it', async () => {
+    stubReady()
+    h.create.mockResolvedValue({ id: 'sesn_1' })
+    h.rpc.mockResolvedValueOnce({ data: null, error: { code: 'P0001', message: 'This request is not waiting for review (status: cancelled).' } })
+    expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
+    expect(auditOk()).toHaveLength(0)
+  })
+
+  it('a reconciled caller that loses the start compare-and-set reports already started, not "did not start"', async () => {
+    stubReady()
+    h.rows[PARENT].status = 'cancelled'; h.rows[PARENT].updated_at = 'u9'
+    h.staleChild = true
+    expect(await sendFixesBack(input())).toEqual({ ok: true, requestId: CHILD })
+    expect(h.create).not.toHaveBeenCalled()
+    expect(auditOk()).toHaveLength(0)
+  })
+
+  it('a child in any other state gets the already-exists refusal', async () => {
+    stubReady()
+    h.rows[PARENT].status = 'cancelled'; h.rows[PARENT].updated_at = 'u9'
+    h.rows[CHILD].status = 'failed'
+    expect(await sendFixesBack(input())).toEqual({ ok: false, error: 'A fix round already exists (status: failed). Refresh the page to see it.' })
   })
 })
 
