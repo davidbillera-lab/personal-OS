@@ -260,6 +260,8 @@ const CLOUD_START_PENDING = 'Cloud start pending confirmation (recovery will set
 
 type ApprovableRow = OwnerRequestRow & { task_id: string | null; project_id: string | null; fix_of_request_id?: string | null }
 
+const APPROVABLE_COLUMNS = 'id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id'
+
 // Shared by approvePlan and sendFixesBack: the cloud checks (before any write), the compare-and-set approval, and the cloud
 // start. `wrote`: the approval landed, so the caller should revalidate. Never throws past its caller's try/catch.
 async function approveAndStart(
@@ -340,7 +342,7 @@ export async function approvePlan(input: {
     if (typeof input.expectedStatus !== 'string' || typeof input.expectedUpdatedAt !== 'string') return refuse('Missing expected version')
 
     const { data, error } = await supabase.from('mc_requests')
-      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id')
+      .select(APPROVABLE_COLUMNS)
       .eq('id', id).maybeSingle()
     if (error) return refuse(`Lookup failed: ${error.message}`)
     if (!data) return refuse('Request not found')
@@ -406,19 +408,39 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     // The child copies the parent's plan and planOwnerApprovePlan refuses a null one: never close a parent for a child that can't be approved.
     if (typeof parent.plan !== 'string' || parent.plan.trim() === '') return refuse('This build has no plan to carry into a fix round')
 
-    const { data: childId, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
+    const { data: rpcData, error: rpcError } = await supabase.rpc('mc_start_fix_round', {
       p_parent: id, p_expected_updated_at: input.expectedUpdatedAt, p_owner_note: note || null,
     })
-    if (rpcError || typeof childId !== 'string') {
-      const duplicate = (rpcError as { code?: string } | null)?.code === '23505'
-      return refuse(duplicate ? 'This build already has a fix round.' : (rpcError?.message ?? 'Could not create the fix round'))
+    let childId: string | null = typeof rpcData === 'string' ? rpcData : null
+    let reconciled: unknown = null
+    if (!childId) {
+      const code = (rpcError as { code?: string } | null)?.code
+      if (code === '23505') return refuse('This build already has a fix round.')
+      const casLost = /changed since the page loaded/.test(rpcError?.message ?? '')
+      // A coded database refusal rolled back: nothing was written. Only a lost response (no code) or a lost compare-and-set
+      // can hide a committed child, so look for one before saying anything about what happened.
+      if (rpcError && code && !casLost) return refuse(rpcError.message)
+      const { data: found, error: findError } = await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()
+      if (findError) return refuse(`${rpcError?.message ?? 'Could not create the fix round'} (could not check whether it was created: ${findError.message}). Refresh the page.`)
+      if (!found) {
+        const { data: now } = await supabase.from('mc_requests').select('status,updated_at').eq('id', id).maybeSingle()
+        const unchanged = now?.status === parent.status && now?.updated_at === input.expectedUpdatedAt
+        return refuse(unchanged ? (rpcError?.message ?? 'Could not create the fix round') : CONFLICT_MESSAGE)
+      }
+      reconciled = found
+      childId = (found as { id: string }).id
+      // The child exists but someone else's click already moved it on: nothing more to start here, and no second audit.
+      const status = (found as { status?: string }).status
+      if (status !== 'submitted') {
+        return status === 'in_progress' ? { ok: true, requestId: childId } : refuse(`A fix round already exists (status: ${status}). Refresh the page to see it.`)
+      }
     }
 
     await recordOwnerAudit(supabase, { tool, ok: true, request_id: id, detail: { parent: id, child: childId, note: note.length } })
 
-    const { data: child, error: childError } = await supabase.from('mc_requests')
-      .select('id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id')
-      .eq('id', childId).maybeSingle()
+    const { data: child, error: childError } = reconciled
+      ? { data: reconciled, error: null }
+      : await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('id', childId).maybeSingle()
     revalidatePath(`/projects/${input.projectId}`)
     revalidatePath('/queue')
     if (childError || !child) {
