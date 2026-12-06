@@ -21,13 +21,15 @@ export const REVIEW_BINARY_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'b
 const extOf = (p: string): string => p.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? ''
 export const isReviewBinaryAllowed = (path: string): boolean => REVIEW_BINARY_EXT.includes(extOf(path))
 
-// A path as shown in a reason, the one function every refusal and the PR body use. Letters in any script stay; control, bidi-override,
-// zero-width and line-separator characters (they can disguise a path) are removed. A long path keeps its first directory and its
+// A path as shown in a refusal reason (the one function every refusal uses). The binary list in the PR body (binaryLine) prints the raw
+// path by design and is never clipped; those paths already passed the oddPath / diff-parser gate, which refuses non-ASCII, quoted and
+// tab paths. Letters in any script stay; control, bidi-override,
+// zero-width, invisible-filler, variation-selector, tag and line-separator characters and lone surrogates (they can disguise a path) are removed. A long path keeps its first directory and its
 // filename and drops the middle; a filename too long for that is cut in its middle, which keeps the extension.
 export const SHOWN_PATH_MAX = 120
 const midCut = (s: string[], n: number): string => (s.length <= n ? s.join('') : `${s.slice(0, Math.ceil((n - 1) / 2)).join('')}…${s.slice(s.length - Math.floor((n - 1) / 2)).join('')}`)
 export const shownPath = (p: string): string => {
-  const t = Array.from(p.replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g, ''))
+  const t = Array.from(p.replace(/[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F-\u1160\u200B-\u200F\u2028-\u202E\u2060-\u2069\u2800\u3164\uD800-\uDFFF\uFE00-\uFE0F\uFEFF\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu, ''))
   if (t.length <= SHOWN_PATH_MAX) return t.join('')
   const s = t.join(''), i = s.indexOf('/'), j = s.lastIndexOf('/')
   if (i > 0 && j > i) { const elided = `${s.slice(0, i + 1)}…${s.slice(j)}`; if (Array.from(elided).length <= SHOWN_PATH_MAX) return elided }

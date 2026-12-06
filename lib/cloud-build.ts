@@ -1117,7 +1117,8 @@ const checkable = (paths: PathChange[]): PathChange[] => paths.filter(c => c.new
 const overReason = (p: string, bytes: number) => `File ${shownPath(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.`
 // The limits that need no download: the number of files and each file's size from the tree. decide() applies them BEFORE any
 // blob is read (the text proof reads allowlisted paths too); checkBinaries applies them again as a backstop.
-// Invariant: no blob is downloaded without its size known and under the cap. A path saved before the tree size was recorded
+// Invariant (allowlisted binary head blobs only): such a blob is not downloaded without its size known and under the cap. The text
+// proof's reads (base blobs, non-allowlisted head blobs) are not size-bounded. A path saved before the tree size was recorded
 // (new_size absent) is sized from the head tree by sizeFromTree before anything is read; one still unsized here is refused.
 export function binaryLimitReason(paths: PathChange[]): string | null {
   const todo = checkable(paths)

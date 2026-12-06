@@ -103,8 +103,9 @@ One PR, one build session: spec commit, then pieces 1, 2 and 3 as separate commi
 
 Done (PR #77):
 - Real-encoder fixtures: 13 samples from Pillow and Windows GDI+ (PNG, JPEG, GIF, BMP, ICO, three WebP kinds) pass the check unchanged.
-- Saved `cloud_paths` entries without `new_size` are sized from the head tree before any read; an unsizable one is refused unread.
+- Saved `cloud_paths` entries without `new_size` are sized from the head tree before any read of an allowlisted binary head blob; an unsizable one is refused unread.
 - Refusals show a recognizable path (`shownPath`: non-ASCII kept, bidi and zero-width removed, long paths elided in the middle).
 
 Remaining:
 - Real-encoder samples for WOFF, WOFF2, TTF and OTF: no font encoder is available offline on the build machine; those formats still rely on hand-built samples.
+- Text-proof reads (base blobs and non-allowlisted head blobs) are not size-bounded.
