@@ -51,9 +51,27 @@ const FALLBACK_COST_PER_LISTING_USD = 0.003;
 // excluded at the actor. 206 of 287 lookups on 2026-12-04 returned nothing, for
 // common items, because the long item-ID queries rarely match every word in a
 // title. Loose rows are kept only when sharesQueryWords() says they are the item.
-// v11: daily Apify budget for live lookups, in UTC days to match Apify's billing
-// days. Past it, live lookups answer 429 until midnight UTC; cached ones still serve.
+// v11: daily Apify budget for live lookups. Past it, live lookups answer 429
+// until the day resets; cached ones still serve.
+// v13 (2026-12-06): days are Denver days, matching FlipRadar's budgets. UTC days
+// reset at 5 PM Denver, so the evening runs spent the whole budget and the
+// morning runs got no prices.
 const DAILY_BUDGET_USD = Number(Deno.env.get("EBAY_COMPS_DAILY_BUDGET_USD") ?? "5");
+const BUDGET_TZ = "America/Denver";
+// Midnight in BUDGET_TZ, as a UTC instant.
+function budgetDayStart(now = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: BUDGET_TZ,
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+    hourCycle: "h23"
+  }).formatToParts(now).map((x)=>[
+      x.type,
+      Number(x.value)
+    ]));
+  return new Date(now.getTime() - ((p.hour * 60 + p.minute) * 60 + p.second) * 1000 - now.getMilliseconds());
+}
 // eBay's sold search covers ~90 days; anything older, or without a real item
 // number, is not a sale we can stand behind. Mirrors FlipRadar comps-guard.ts.
 const MAX_SOLD_AGE_DAYS = 120;
@@ -372,12 +390,12 @@ Deno.serve(async (req)=>{
     }
   }
   // Daily budget gate, checked before any paid call.
-  const dayStart = new Date().toISOString().slice(0, 10) + "T00:00:00Z";
+  const dayStart = budgetDayStart().toISOString();
   const { data: spentRows } = await admin.from("model_costs").select("cost_usd").eq("provider", "apify").gte("created_at", dayStart);
   const spent = (spentRows ?? []).reduce((s, r) => s + Number(r.cost_usd), 0);
   if (spent >= DAILY_BUDGET_USD) {
     return json({
-      error: `daily eBay comps budget reached: $${spent.toFixed(2)} of $${DAILY_BUDGET_USD} (resets 00:00 UTC)`
+      error: `daily eBay comps budget reached: $${spent.toFixed(2)} of $${DAILY_BUDGET_USD} (resets midnight Denver)`
     }, 429);
   }
   // Live scrape: try each source in order until one returns a usable sale.
