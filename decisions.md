@@ -1074,3 +1074,21 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Stop-loss:** one PR, at most two build sessions. If the first two real fix rounds both need a manual push or come back FIX-FIRST again, reassess.
 
 **Made by:** David ("go"), on Claude's recommendation.
+
+## 2026-12-04 — The cloud pipeline checks images and fonts itself; the reviewer is told they are out of its scope
+
+**Decision:** Before CodexQC runs on a cloud build, the finisher reads each image or font the change adds or edits and screens it: the file signature matches its extension, image size is read, the header fields and the specific lengths the pipeline reads (listed per format in the spec) fit inside the file, and other chunks, segments, tables and payloads are not checked. This is not a full validation (image and font data are not decoded; full structural validation is out of scope by decision, the PR preview is the visual check). A refusal blocks the build. The reviewer's system prompt (cloud mode only) says how many such files the pipeline screened, that it cannot see them, and that it must not return FIX-FIRST or RECONSIDER solely for that. The PR body shows the type, dimensions and size. Spec: `specs/2026-12-04-mc-image-check.md`.
+
+**Reasoning:**
+- Every image PR came back FIX-FIRST only because a text reviewer can't see images (friction 6; PR #65 needed a hand-decoded PNG). That verdict carried no information.
+- A prompt-only fix would let a misnamed file (say, a script named `.png`) through as "out of scope". The byte check closes that, at no model cost.
+- The rule goes in the trusted system prompt as a count, not in the diff appendix, because file paths are agent-controlled.
+
+**Trade-off:**
+- A valid header doesn't make a file safe; the extension allowlist, mode 100644 and "nothing loads a file by its name" stay the safety boundary.
+- The `cloud_review_input.binaries` checkpoint and `INSPECT_VERSION` ship with this PR, so no pre-feature checkpoints exist in production; the post-read 5 MB backstop covers any path without a recorded tree size.
+- Misnamed or corrupt images now block the build. Caps of 20 binaries and 5 MB each mean big asset sets must be split.
+
+**Stop-loss:** one PR, one build session. If the first two image builds still come back FIX-FIRST because of the image, reassess.
+
+**Made by:** David ("B go"), on Claude's recommendation.
