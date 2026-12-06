@@ -1117,13 +1117,20 @@ const checkable = (paths: PathChange[]): PathChange[] => paths.filter(c => c.new
 const overReason = (p: string, bytes: number) => `File ${shownPath(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.`
 // The limits that need no download: the number of files and each file's size from the tree. decide() applies them BEFORE any
 // blob is read (the text proof reads allowlisted paths too); checkBinaries applies them again as a backstop.
-// minimal: a path saved before the tree size was recorded (new_size absent) has no size to test here, so its 5 MB limit is
-// enforced after its read in checkBinaries; upgrade path: re-read the tree for a checkpoint that predates the field.
+// Invariant: no blob is downloaded without its size known and under the cap. A path saved before the tree size was recorded
+// (new_size absent) is sized from the head tree by sizeFromTree before anything is read; one still unsized here is refused.
 export function binaryLimitReason(paths: PathChange[]): string | null {
   const todo = checkable(paths)
   if (todo.length > MAX_CHECKED_BINARIES) return `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.`
   const big = todo.find(c => typeof c.new_size === 'number' && c.new_size > MAX_BINARY_BYTES)
-  return big ? overReason(big.path, big.new_size!) : null
+  if (big) return overReason(big.path, big.new_size!)
+  const unsized = todo.find(c => typeof c.new_size !== 'number')
+  return unsized ? `File ${shownPath(unsized.path)} has no recorded size, so it was not downloaded. Start a new request.` : null
+}
+// Fills new_size from the head tree for a saved path that lacks it (only where the tree entry has the same blob id).
+export const sizeFromTree = (paths: PathChange[], entries: GitTreeEntry[]): PathChange[] => {
+  const at = new Map(entries.map(e => [e.path, e]))
+  return paths.map(c => { const e = at.get(c.path); return typeof c.new_size !== 'number' && c.new_sha && e?.sha === c.new_sha && typeof e.size === 'number' ? { ...c, new_size: e.size } : c })
 }
 export async function checkBinaries(
   paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>, prior: unknown = undefined,
@@ -1304,7 +1311,13 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     // Deliberate caps: 300 changed paths (step 4) and 100 for the proof below, one blob read per changed file; a bigger
     // change blocks with its reason rather than being reviewed in part.
     if (paths.length > MAX_VERIFY_PATHS) return block(`This change has ${paths.length} files and the reviewer checks at most ${MAX_VERIFY_PATHS}, so it is too many to verify; split it into smaller requests`, kept)
-    // The binary count and size limits come before any download, including the text proof's reads below.
+    // The binary count and size limits come before any download, including the text proof's reads below. A path saved before
+    // sizes were recorded is sized from the head tree first.
+    if (checkable(paths).some(c => typeof c.new_size !== 'number')) {
+      const t = await gh.tree(repo, headSha, budget(deps, deadline))
+      if (t.truncated) return block('change set too large to verify', kept)
+      paths = sizeFromTree(paths, t.entries)
+    }
     const overLimit = binaryLimitReason(paths)
     if (overLimit) return block(overLimit, kept)
     // The diff is read every run (it is what the reviewer gets). It must END by the reviewer's admission point, so on a
