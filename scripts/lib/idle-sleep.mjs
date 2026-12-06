@@ -31,7 +31,7 @@ const OUTSTANDING = new Set(['queued', 'claimed', 'in_progress', 'awaiting_appro
  */
 export function isOutstanding(row) {
   if (!row || typeof row.status !== 'string') return false
-  if (row.status === 'submitted') return row.phase === 'planned' && row.plan != null
+  if (row.status === 'submitted') return row.phase === 'planned' && typeof row.plan === 'string' && row.plan.trim() !== ''
   return OUTSTANDING.has(row.status)
 }
 
