@@ -1,0 +1,36 @@
+# Spec: fix-round hardening (follow-ups from PR #72, "Send fixes back")
+
+Date: 2026-12-05. Parent spec: `specs/2026-12-03-mc-send-fixes-back.md`. Decision: `decisions.md` 2026-12-05.
+
+## Problem
+
+PR #72 shipped "Send fixes back". Review left four gaps, all of the same kind: a fix round can close the parent and then fail to produce a build the owner can approve, or tell the owner the wrong thing about what happened.
+
+1. The action checks the parent before the RPC, but the database does not. Any other caller (or a future action) could start a round whose child can never be approved.
+2. A blank plan (`''` or whitespace) passes the "plan is a string" checks. The child inherits it and a build starts from nothing.
+3. If the RPC response is lost (network, timeout) or the compare-and-set loses, the action reports a failure even though the child may exist. The owner retries, or is told "not written", while a live fix round is already running.
+4. The only database test builds a hand-written copy of `mc_requests`. Nothing proves the real migration chain applies, so a migration can break (or the function can drift from the real schema) without CI noticing (friction 16).
+
+## Invariants
+
+- **A. The database refuses a fix round whose child could not be approved.** Migration `038_fix_round_rpc_checks.sql` replaces `mc_start_fix_round` (same signature, `SECURITY INVOKER`, `search_path`, grants) and, inside the same transaction, after the `updated_at` compare-and-set, also refuses when the parent's QC `head_sha` is missing or differs from `cloud_head_sha`, or when the plan is null or blank.
+- **B. A blank plan is a missing plan, on every path.** `sendFixesBack`'s pre-check and `planOwnerApprovePlan` (which `approveAndStart` goes through) reject `''` and whitespace-only plans with the same message as a null one.
+- **C. A lost response or a lost compare-and-set never leaves a wrong message.** After the RPC errors or returns no id, the action looks for a child with `fix_of_request_id = parent`. Child found: success, same path as a normal start; the audit row is written once. No child and the parent is unchanged: the existing "not written" message. No child and the parent changed: the existing refusal message.
+- **D. CI proves the real chain.** `.github/workflows/migrations.yml` runs on pull requests and pushes to main: a Postgres service container, `supabase/ci/bootstrap.sql`, every migration in filename order, then the pg tests with vitest. The pg tests seed and clean their own rows per test, and fail (not skip) in CI when the database variable is set but unreachable.
+
+## Files
+
+- `supabase/migrations/038_fix_round_rpc_checks.sql` (new; NOT applied to prod by this PR).
+- `app/(app)/projects/[id]/actions.ts` (`sendFixesBack`), `lib/owner-requests.ts` (`planOwnerApprovePlan`).
+- `supabase/ci/bootstrap.sql`, `.github/workflows/migrations.yml` (new).
+- `tests/cloud-fix-round-pg.test.ts` (rewritten to the real chain, per-test seeds), `tests/cloud-send-fixes.test.ts`, `tests/owner-requests*.test.ts`.
+
+## Tests
+
+Unit: blank plan refused in the action and in `planOwnerApprovePlan`; the three reconcile outcomes. Postgres: each new 038 refusal leaves both rows unchanged; the existing 037 cases still pass against the real schema. Locally the pg test starts a throwaway `pgvector/pgvector:pg16` container and applies bootstrap plus the whole chain; in CI it connects to the service container through `MC_TEST_PG_URL`.
+
+## Risks
+
+- 038 must be applied to prod before the action relies on it; until then prod runs 037's looser checks (the action's own pre-checks still hold). Applied by the lead after reading it.
+- Reconcile treats any child of this parent as success. That is correct because the unique index allows one child per parent.
+- The CI bootstrap stubs only what Supabase provides on hosted projects (roles, the realtime publication); the `vector` extension comes from the pgvector image. If a future migration needs `auth.uid()` or storage schemas, the bootstrap grows.
