@@ -20,6 +20,10 @@ describe('isOutstanding', () => {
     expect(isOutstanding({ status: 'submitted', phase: 'planned', plan: 'spec' })).toBe(true)
   })
 
+  it('a submitted planned row with a blank plan is not outstanding', () => {
+    for (const plan of ['', '  ', ' \n\t ']) expect(isOutstanding({ status: 'submitted', phase: 'planned', plan })).toBe(false)
+  })
+
   it('a submitted row with NO plan is waiting on Hermes, not us — sleep through it', () => {
     // 26d1849b sat in exactly this state for two days. Staying awake for it is the old
     // always-on behaviour that caused the nagging.

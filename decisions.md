@@ -1092,3 +1092,16 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Stop-loss:** one PR, one build session. If the first two image builds still come back FIX-FIRST because of the image, reassess.
 
 **Made by:** David ("B go"), on Claude's recommendation.
+
+## 2026-12-05 - Fix-round hardening (follow-ups from PR #72)
+
+**Decision:** Four fixes, one PR. (A) Migration 038 makes `mc_start_fix_round` refuse, in the same transaction, a parent whose QC head sha is missing or differs from its cloud head sha, or whose plan is null or blank (Postgres `\s`; the app's JS `trim()` precheck is stricter and gates owner clicks). (B) Blank plans are refused like missing ones in `sendFixesBack` and `planOwnerApprovePlan`. (C) After a lost RPC response or a lost compare-and-set, the action looks for a child before reporting anything: recovery is status-dependent: a child already running is success, a child still `submitted` says it did not start and to approve it, a child in any other state is refused with its status, an unreadable lookup says the result could not be confirmed, and no child gives the old "not written" or refusal message. The creation audit row is best effort: one per child in normal use, but concurrent reconcilers can write a duplicate, and a child approved separately after a lost response may have none. (D) A CI workflow applies the real migration chain to a Postgres service container and runs the pg tests, which now seed per test and fail rather than skip in CI. Spec: `specs/2026-12-05-mc-fix-round-hardening.md`.
+
+**Reasoning:**
+- The database is the last gate. An action pre-check can be bypassed by the next caller; a refusal inside the transaction cannot.
+- A lost response used to show an error for a fix round that was actually running, inviting a duplicate or a wrong "close and restart".
+- The old pg test ran against a hand-copied table, so it could pass while the real chain was broken (friction 16).
+
+**Trade-off:** 038 must be applied to prod by hand before it protects anything. CI gains a container and about a minute per run.
+
+**Made by:** David ("A go"), on Claude's recommendation.

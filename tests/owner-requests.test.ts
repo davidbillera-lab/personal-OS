@@ -258,6 +258,8 @@ describe('planOwnerApprovePlan', () => {
     ['not planned', { phase: null }, 'codex'],
     ['wrong assignee', { assigned_to: 'claude' }, 'codex'],
     ['no plan', { plan: null }, 'codex'],
+    ['empty plan', { plan: '' }, 'codex'],
+    ['whitespace-only plan', { plan: ' \n\t ' }, 'codex'],
     ['bad builder', {}, 'hermes'],
   ] as const)('refuses: %s', (_name, over, builder) => {
     expect(planOwnerApprovePlan({ ...planned, ...over }, builder).ok).toBe(false)

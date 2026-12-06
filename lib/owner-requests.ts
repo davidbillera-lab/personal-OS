@@ -173,7 +173,7 @@ export function planOwnerApprovePlan(row: OwnerRequestRow, builder: string, now:
   if (row.status !== 'submitted') return fail(`Can only approve a submitted plan (this request is ${row.status})`)
   if (row.assigned_to !== 'hermes') return fail('Only a Hermes plan can be approved')
   if (row.phase !== 'planned') return fail('This request has no finished plan yet')
-  if (row.plan == null) return fail('This request has no plan')
+  if (row.plan == null || row.plan.trim() === '') return fail('This request has no plan')
   const detail = {
     builder,
     cloud: builder === 'claude_cloud',

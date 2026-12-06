@@ -8,7 +8,7 @@ export function isClaimablePlanned(row, claimPlanned) {
   if (!isDispatcherRow(row)) return false
   // A fix-round child only ever runs through the owner's cloud approval, never a local rig claim.
   if (row.fix_of_request_id) return false
-  return row.status === 'submitted' && row.phase === 'planned' && row.plan != null
+  return row.status === 'submitted' && row.phase === 'planned' && typeof row.plan === 'string' && row.plan.trim() !== ''
 }
 
 // The dispatcher only ever owns rows assigned to nobody, to claude, or to hermes
