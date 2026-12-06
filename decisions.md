@@ -1105,3 +1105,15 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** 038 must be applied to prod by hand before it protects anything. CI gains a container and about a minute per run.
 
 **Made by:** David ("A go"), on Claude's recommendation.
+
+## 2026-12-06 Advisory Board: override, temperature 0, failure alerts
+
+**Decision:** (1) Owner-only "Override -> Keep" on a KILL or unclear board result, stored as a trailing line in `ab_reasoning` (no migration; the CHECK on `ab_verdict` blocks a new value), original verdict kept, audited, compare-and-set on `updated_at`, read everywhere through `effectiveVerdict`. (2) Temperature 0 on board calls where the model allows it; unreadable replies become "board unclear", not KEEP. This reduces variance, it does not guarantee identical verdicts. (3) Any throw out of `routeTask` (and the board chat call) is written to `mcp_audit_log` and shown in the daily digest. Spec: `specs/2026-12-06-mc-ab-override.md`.
+
+**Reasoning:**
+- Overrides needed SQL on David's word; failures were silent for days (friction 1, 2, 13).
+- Existing tables only, so nothing waits on a migration.
+
+**Trade-off:** the override lives in free text (a re-run clears it), and the digest is daily, not instant. Calls outside Mission Control are not covered.
+
+**Made by:** David's friction list, built by Claude.

@@ -1,0 +1,51 @@
+# Advisory Board: override, steadier verdicts, failure alerts
+
+Date: 2026-12-06. Source: `specs/2026-12-02-step3-cloud-report.md` friction items 1, 2 and 13. One PR, one commit per item. No migration.
+
+## Goal
+
+1. The owner can overrule a KILL (or an unreadable board reply) with one button, and it is recorded who and when.
+2. The board gives steadier answers, and a reply we cannot read is never quietly treated as KEEP.
+3. A model-call failure in Mission Control reaches the daily Telegram digest within a day.
+
+## What exists today (checked)
+
+- Two board paths write `brain_dumps.ab_verdict` / `ab_reasoning`: the `runAdvisoryBoard` server action (via `routeTask`, tier 1 = Haiku 4.5) and `/api/advisory-board` (the chat, calls Sonnet 4.6 directly).
+- `ab_verdict` has a database CHECK: `keep`, `kill`, `pending`. A new value needs a migration, so we do not add one.
+- The verdict gates one thing in the UI: the "Approve -> Generate Spec" button shows only on KEEP (`DumpCard`). `generateSpec` itself does not check the verdict. The verdict also appears in the spec prompt, the suggestions prompt and the graph label.
+- An unparsable reply defaults to KEEP in both paths. That is the bug under item 2.
+
+## Item 1: Override to Keep
+
+Storage uses existing columns only. The board's `ab_verdict` and the reasoning text are never overwritten. The override is one trailing line appended to `ab_reasoning`: `[OVERRIDE -> KEEP by owner at <ISO time>]`. A re-run of the board replaces the reasoning, so a re-run clears the override on purpose (the override belonged to the old verdict).
+
+Invariants:
+- One shared function, `effectiveVerdict` (`lib/ab-verdict.ts`), decides what a card counts as. Every reader uses it: the Generate Spec button, the card label, the graph label, and the verdict text passed into the spec and suggestions prompts.
+- An override only applies to a KILL or a "board unclear" result. It is refused for KEEP, an unrun dump, or one already overridden.
+- Owner-only (`isOwner()`), compare-and-set on `brain_dumps.updated_at` (the 001 trigger bumps it), and one `mcp_audit_log` row via `recordOwnerAudit` (ok or refused).
+- Model text cannot fake an override: any `[OVERRIDE` in board output is neutralised before it is stored.
+- The card shows both: the original verdict and reasoning stay visible, with the override line beside them.
+
+Not covered: `generateSpec` still does not refuse a KILL on the server (it never did). The button is the gate, as before. Adding a server gate is a separate decision.
+
+## Item 2: steadier verdicts
+
+- `temperature: 0` is passed on the board calls (both paths). Haiku 4.5 and Sonnet 4.6 accept it. It is only sent to models on a short allowlist in `lib/models/anthropic.ts`; other models (including Opus 4.7, not verified here) get no temperature rather than a possible API rejection.
+- Claim: this reduces variance. It does not guarantee identical verdicts on identical text. No run-twice, since temperature is available.
+- An unreadable reply (bad JSON, a verdict that is neither keep nor kill, or no "Agreed Recommendation" line in the chat) is stored as `ab_verdict = 'pending'` with reasoning starting `BOARD UNCLEAR:` plus the raw reply, and shown as "Board unclear" with the override button. It is never stored as KEEP.
+- Not changed: the chat path's "conditional" wording still counts as KEEP when a recommendation line is present.
+
+## Item 13: model-call failures reach the digest
+
+Covered: every call that throws out of `routeTask` (inbox classify and summary, orchestrate, Advisory Board, spec generator, suggestions, project chat, plan drafter, Codex QC, `/api/route-task`, `classify`), and the Advisory Board chat call in `/api/advisory-board`. A caller-initiated abort (its own `AbortSignal`) is not recorded.
+
+Not covered: the cloud builder's own Anthropic client, the dispatcher and local agents, Hermes, and any call made outside Mission Control. A failure while writing the failure record is swallowed (best effort, same as the audit log), so a broken database can still hide a failure.
+
+Mechanism: `recordModelCallFailure` writes one `mcp_audit_log` row (actor `system`, tool `model_call_failed`, ok false, short error text, detail with purpose/model/ids). The daily digest route reads rows from the last 24 hours and adds a "MODEL CALLS FAILED" section (count, by purpose, latest error), which makes the digest worth sending even when no project is failing. The digest runs once a day, so the worst case is a day, plus the usual Telegram delivery caveats.
+
+## Tests
+
+- Override: flips the effective verdict to KEEP everywhere, original verdict and reasoning kept; refused for non-owner, stale version, KEEP, already overridden.
+- Unreadable reply gives unclear, not KEEP (action and chat route); model-forged override line is neutralised.
+- Temperature 0 reaches the Anthropic request for allowlisted models and is omitted for others.
+- A thrown model call writes a failure row; an aborted one does not; the digest includes it and is silent with none.
