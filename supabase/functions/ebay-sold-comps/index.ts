@@ -1,6 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { comparable } from "./comparable.ts";
+import { comparable, sharesQueryWords } from "./comparable.ts";
 // ---------------------------------------------------------------------------
 // Shared eBay Sold-Comps Service (Mission Control)
 // Returns aggregated eBay SOLD-price comps (trimmed mean / median / count /
@@ -47,6 +47,10 @@ const APIFY_COST_PER_LISTING_USD = 0.0024;
 const FALLBACK_ACTOR = "memo23~ebay-search-scraper-ppe";
 const FALLBACK_COST_PER_RUN_USD = 0.02;
 const FALLBACK_COST_PER_LISTING_USD = 0.003;
+// v12 (2026-12-05): eBay's "results matching fewer words" rows are no longer
+// excluded at the actor. 206 of 287 lookups on 2026-12-04 returned nothing, for
+// common items, because the long item-ID queries rarely match every word in a
+// title. Loose rows are kept only when sharesQueryWords() says they are the item.
 // v11: daily Apify budget for live lookups, in UTC days to match Apify's billing
 // days. Past it, live lookups answer 429 until midnight UTC; cached ones still serve.
 const DAILY_BUDGET_USD = Number(Deno.env.get("EBAY_COMPS_DAILY_BUDGET_USD") ?? "5");
@@ -218,7 +222,7 @@ async function fetchSoldListingsFallback(apiToken, query, limit) {
       marketplace: "ebay.com",
       maxItems: limit,
       soldWithinDays: 90,
-      excludeFewerWordMatches: true,
+      excludeFewerWordMatches: false,
       includeSummary: false,
       includeLegacyFields: false
     })
@@ -230,8 +234,10 @@ async function fetchSoldListingsFallback(apiToken, query, limit) {
   }
   const items = await res.json();
   if (!Array.isArray(items)) throw new Error("Apify fallback sold scrape returned no item list");
-  const listings = items.filter((r)=>r && r.type !== "sold-price-summary" && !r._analytics);
-  const rows = listings.map((r)=>({
+  // _searchMeta marks a free "no exact sold matches" row, not a sale.
+  const listings = items.filter((r)=>r && r.type !== "sold-price-summary" && !r._analytics && !r._searchMeta);
+  // Only a row the actor marks as an exact match skips our own word check.
+  const rows = listings.filter((r)=>r.fewerWordsMatch === false || sharesQueryWords(query, String(r.title ?? ""))).map((r)=>({
       title: r.title,
       price: parsePrice(r.priceValue ?? r.soldPrice ?? r.price),
       currency: r.currency ?? r.priceCurrency,
