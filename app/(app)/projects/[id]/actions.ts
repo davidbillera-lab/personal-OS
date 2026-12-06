@@ -260,7 +260,7 @@ const CLOUD_START_PENDING = 'Cloud start pending confirmation (recovery will set
 
 type ApprovableRow = OwnerRequestRow & { task_id: string | null; project_id: string | null; fix_of_request_id?: string | null }
 
-const APPROVABLE_COLUMNS = 'id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,fix_of_request_id'
+const APPROVABLE_COLUMNS = 'id,task_id,status,updated_at,assigned_to,attempt_id,phase,plan,plan_submitted_at,plan_by,blocker,result_summary,approval_required,reviewed_sha,workspace_ref,project_id,cloud_start_claimed_at,cloud_session_id,fix_of_request_id'
 
 // Shared by approvePlan and sendFixesBack: the cloud checks (before any write), the compare-and-set approval, and the cloud
 // start. `wrote`: the approval landed, so the caller should revalidate. Never throws past its caller's try/catch.
@@ -385,17 +385,17 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       await recordOwnerAudit(supabase, { tool, ok: false, error, request_id: id })
       return { ok: false, error }
     }
-    if (!(await isOwner())) return refuse(NOT_AUTHORIZED.error)
-    if (typeof input.expectedUpdatedAt !== 'string') return refuse('Missing expected version')
-    if (input.note != null && typeof input.note !== 'string') return refuse('The note must be text')
+    if (!(await isOwner())) return await refuse(NOT_AUTHORIZED.error)
+    if (typeof input.expectedUpdatedAt !== 'string') return await refuse('Missing expected version')
+    if (input.note != null && typeof input.note !== 'string') return await refuse('The note must be text')
     const note = (input.note ?? '').trim()
-    if (note.length > 2000) return refuse('The note is too long (2,000 characters at most)')
+    if (note.length > 2000) return await refuse('The note is too long (2,000 characters at most)')
 
     const { data: parent, error: parentError } = await supabase.from('mc_requests')
       .select('id,status,updated_at,cloud_repo,cloud_qc,cloud_head_sha,task_id,fix_of_request_id,plan')
       .eq('id', id).maybeSingle()
-    if (parentError) return refuse(`Lookup failed: ${parentError.message}`)
-    if (!parent) return refuse('Request not found')
+    if (parentError) return await refuse(`Lookup failed: ${parentError.message}`)
+    if (!parent) return await refuse('Request not found')
     // The fix round for this parent, if one exists (one per parent: unique index). A lookup error is "unreadable", never "absent".
     const findChild = async (): Promise<ChildLookup> => {
       const { data, error } = await supabase.from('mc_requests').select(APPROVABLE_COLUMNS).eq('fix_of_request_id', id).maybeSingle()
@@ -405,10 +405,12 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
 
     // The ONE state-to-outcome mapping, used by every exit of `finish`. `submitted` returns null: the caller decides (start it, or say it did not start).
     // A caller that reused an existing round (`!created`) is told its note was not added to it.
-    const outcomeFor = async (childId: string, status: string, created: boolean): Promise<SendFixesResult | null> => {
+    const outcomeFor = async (childId: string, now: { status: string; cloud_start_claimed_at?: string | null; cloud_session_id?: string | null }, created: boolean): Promise<SendFixesResult | null> => {
+      const status = now.status
       if (status === 'submitted') return null
-      if (status === 'in_progress') return { ok: true, requestId: childId, ...(!created && note ? { notice: FIX_ROUND_NOTE_NOT_ADDED } : {}) }
-      return refuse(`A fix round already exists (status: ${status}). Refresh the page to see it.`)
+      // in_progress with a claimed start and no session yet: the start is unconfirmed (recovery settles it), so say pending.
+      if (status === 'in_progress') return { ok: true, requestId: childId, ...(now.cloud_start_claimed_at && !now.cloud_session_id ? { pending: CLOUD_START_PENDING } : {}), ...(!created && note ? { notice: FIX_ROUND_NOTE_NOT_ADDED } : {}) }
+      return await refuse(`A fix round already exists (status: ${status}). Refresh the page to see it.`)
     }
 
     // Everything after a child is known. `created`: this call's RPC returned the id, and only that caller writes the creation
@@ -417,7 +419,7 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       revalidatePath(`/projects/${input.projectId}`)
       revalidatePath('/queue')
       if (known) {
-        const settled = await outcomeFor(childId, known.status, created)
+        const settled = await outcomeFor(childId, known, created)
         if (settled) return settled
       }
       // Best effort, not a guarantee: normally one creation audit row per child. The caller whose RPC returned the id writes it; a reconciled
@@ -440,9 +442,9 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       if (!result.ok) {
         if (!wrote) {
           // Whoever we are, the start may have lost its compare-and-set to another caller: answer from the child's actual state.
-          const { data: now, error: nowError } = await supabase.from('mc_requests').select('status').eq('id', childId).maybeSingle()
+          const { data: now, error: nowError } = await supabase.from('mc_requests').select('status,cloud_start_claimed_at,cloud_session_id').eq('id', childId).maybeSingle()
           if (nowError || !now) return { ok: false, error: FIX_ROUND_UNCONFIRMED }
-          const settled = await outcomeFor(childId, now.status as string, created)
+          const settled = await outcomeFor(childId, now as { status: string; cloud_start_claimed_at?: string | null; cloud_session_id?: string | null }, created)
           if (settled) return settled
         }
         // Not written: the child is still `submitted` and has an Approve button. Written: its one attempt is spent and it is not `submitted`.
@@ -459,21 +461,21 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
       if (existing.state === 'unreadable') return await refuse(FIX_ROUND_UNCONFIRMED)
       if (existing.state === 'found') return await finish(existing.row.id, existing.row, false)
     }
-    if (parent.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
+    if (parent.updated_at !== input.expectedUpdatedAt) return await refuse(CONFLICT_MESSAGE)
     if (parent.status !== 'awaiting_approval' || (parent.cloud_qc as { verdict?: string } | null)?.verdict !== 'FIX-FIRST') {
-      return refuse('Only a cloud build that came back FIX-FIRST can be sent back for fixes')
+      return await refuse('Only a cloud build that came back FIX-FIRST can be sent back for fixes')
     }
-    if (parent.fix_of_request_id) return refuse('A fix round gets no further round')
-    if (!cloudBuildReadyNow()) return refuse("Cloud builds aren't set up yet")
-    if (!approvedRepoNow(parent.cloud_repo as string | null | undefined)) return refuse("This build's repo isn't on the cloud build allowlist")
+    if (parent.fix_of_request_id) return await refuse('A fix round gets no further round')
+    if (!cloudBuildReadyNow()) return await refuse("Cloud builds aren't set up yet")
+    if (!approvedRepoNow(parent.cloud_repo as string | null | undefined)) return await refuse("This build's repo isn't on the cloud build allowlist")
 
     // Refuse deterministic start failures before the parent is closed (same checks as startCloudBuild). The RPC's updated_at
     // compare-and-set makes this pre-check race-free: anything that changes the row after this read makes the RPC refuse.
-    if (!parent.cloud_head_sha) return refuse('This build has no reviewed commit to fix from')
-    if ((parent.cloud_qc as { head_sha?: string } | null)?.head_sha !== parent.cloud_head_sha) return refuse('The review does not match the reviewed commit of this build')
-    if (!parent.task_id) return refuse('This build has no task to attach the fix round to')
+    if (!parent.cloud_head_sha) return await refuse('This build has no reviewed commit to fix from')
+    if ((parent.cloud_qc as { head_sha?: string } | null)?.head_sha !== parent.cloud_head_sha) return await refuse('The review does not match the reviewed commit of this build')
+    if (!parent.task_id) return await refuse('This build has no task to attach the fix round to')
     // The child copies the parent's plan and planOwnerApprovePlan refuses a null one: never close a parent for a child that can't be approved.
-    if (typeof parent.plan !== 'string' || parent.plan.trim() === '') return refuse('This build has no plan to carry into a fix round')
+    if (typeof parent.plan !== 'string' || parent.plan.trim() === '') return await refuse('This build has no plan to carry into a fix round')
 
     let rpcData: unknown = null
     let rpcError: { code?: string; message: string } | null = null
@@ -492,13 +494,13 @@ export async function sendFixesBack(input: { id: string; projectId: string; expe
     const existing = await findChild()
     if (existing.state === 'found') return await finish(existing.row.id, existing.row, false)
     if (existing.state === 'unreadable') return await refuse(FIX_ROUND_UNCONFIRMED)
-    if (code === '23505') return refuse('This build already has a fix round.')
+    if (code === '23505') return await refuse('This build already has a fix round.')
     // A coded refusal rolled back: nothing was written, so its own message is accurate.
-    if (rpcError && code) return refuse(rpcError.message)
+    if (rpcError && code) return await refuse(rpcError.message)
     const { data: now, error: nowError } = await supabase.from('mc_requests').select('status,updated_at').eq('id', id).maybeSingle()
-    if (nowError || !now) return refuse(FIX_ROUND_UNCONFIRMED)
+    if (nowError || !now) return await refuse(FIX_ROUND_UNCONFIRMED)
     const unchanged = now.status === parent.status && now.updated_at === input.expectedUpdatedAt
-    return refuse(unchanged ? FIX_ROUND_UNCONFIRMED : CONFLICT_MESSAGE)
+    return await refuse(unchanged ? FIX_ROUND_UNCONFIRMED : CONFLICT_MESSAGE)
   } catch (err) {
     console.error(`[owner] ${tool} failed:`, err)
     return { ok: false, error: 'Action failed unexpectedly; refresh and try again.' }

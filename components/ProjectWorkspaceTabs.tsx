@@ -974,6 +974,7 @@ function SendFixesBack({ request, projectId, onNotice }: { request: LinkedReques
 function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; projectId: string }) {
   const cloudReady = useContext(CloudReadyContext)
   const [fixNotice, setFixNotice] = useState<string | null>(null)
+  useEffect(() => { setFixNotice(null) }, [request.id])
   const prUrl = request.status === 'completed' ? firstPrUrl(request.artifact_refs) : null
   const planReady = request.status === 'submitted' && request.phase === 'planned' && !!request.plan
   return (

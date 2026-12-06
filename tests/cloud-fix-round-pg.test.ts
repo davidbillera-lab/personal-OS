@@ -165,10 +165,11 @@ describe('mc_start_fix_round (migrations 037 + 038) against the real chain', { t
     })
   }
 
-  it('two concurrent calls on one parent create exactly one child; the loser gets a database refusal', async (ctx) => {
+  it('two near-simultaneous calls on one parent create exactly one child; the loser gets a database refusal', async (ctx) => {
     needPg(ctx)
     await withFixture({}, async (f) => {
-      // ONE expected updated_at, read before either caller starts, passed to both: the two really contend on the same version.
+      // ONE expected updated_at, read before either caller starts, passed to both. Proves two near-simultaneous callers yield exactly one
+      // child and the loser a database refusal; it does not guarantee true contention (no locking machinery to force an interleave).
       const at = `'${psql(`SELECT updated_at FROM mc_requests WHERE id = '${f.P}'`)}'`
       // Two separate connections (two psql processes). A spawn error or a hang fails the test clearly instead of hanging it.
       const run = (sql: string) => new Promise<{ code: number | null; err: string }>((resolve, reject) => {

@@ -329,8 +329,17 @@ describe('sendFixesBack outcome follows the actual state of the child', () => {
 
   it('the creator whose child is still submitted is told to approve it to retry', async () => {
     stubReady()
-    h.rows[CHILD].plan = null
-    expect((await sendFixesBack(input()) as { error: string }).error).toMatch(/approve it with Claude \(cloud\) to retry\.$/)
+    // realistic cause: after the RPC the parent's repo is no longer on the allowlist, so approving the child refuses before any write
+    h.rpc.mockImplementationOnce(async () => { h.rows[PARENT].cloud_repo = 'someone/else'; return { data: CHILD, error: null } })
+    expect((await sendFixesBack(input()) as { error: string }).error).toMatch(/allowlist.*approve it with Claude \(cloud\) to retry\.$/)
+    expect(h.rows[CHILD].status).toBe('submitted')
+  })
+
+  it('an in_progress child with a claimed start and no session yet is reported as pending, not plain success', async () => {
+    stubReady()
+    h.rows[CHILD].status = 'in_progress'; h.rows[CHILD].cloud_start_claimed_at = 't1'; h.rows[CHILD].cloud_session_id = null
+    h.rows[PARENT].status = 'cancelled'; h.rows[PARENT].updated_at = 'u9'
+    expect(await sendFixesBack(input({ note: '' }))).toEqual({ ok: true, requestId: CHILD, pending: 'Cloud start pending confirmation (recovery will settle it)' })
   })
 
   it('a reconciled retry with no note carries no notice', async () => {
