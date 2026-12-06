@@ -2,6 +2,8 @@
 // chain (supabase/ci/bootstrap.sql, then every supabase/migrations/*.sql in filename order), not a hand-copied table.
 // Two ways to get a database:
 //   MC_TEST_PG_URL set  -> CI: the workflow already applied the chain to its service container. Unreachable means FAIL, never skip.
+//                          The behavioural tests run against the definitions the chain produced, with no repair or replay first.
+//                          MUST point at a throwaway test database: the tests run DDL/DML and the Docker-mode check re-runs migrations.
 //   otherwise           -> a throwaway pgvector Docker container, chain applied here. No Docker means SKIPPED (with the reason).
 // Every test inserts its own rows (fresh ids) and deletes them in a finally; no test reads another test's data.
 import { spawn, spawnSync } from 'node:child_process'
@@ -85,24 +87,21 @@ function fixture(over: Record<string, string> = {}) {
     P, T, stamp,
     seed: () => psql(`INSERT INTO tasks (id, title) VALUES ('${T}', 'fix-round test task'); INSERT INTO mc_requests (id, ${Object.keys(col).join(', ')}) VALUES ('${P}', ${Object.values(col).join(', ')});`),
     call: (id: string = P, at = stamp(id), note = 'NULL') => `SET ROLE service_role; SELECT mc_start_fix_round('${id}', ${at}, ${note});`,
-    snapshot: () => psql(`SELECT id, status, updated_at, result_summary, fix_of_request_id FROM mc_requests WHERE id = '${P}' OR fix_of_request_id = '${P}' ORDER BY id;`),
+    snapshot: () => psql(`SELECT to_jsonb(m) FROM mc_requests m WHERE id = '${P}' OR fix_of_request_id = '${P}' ORDER BY id;`), // the whole row, every column
     cleanup: () => psql(`DELETE FROM mc_requests WHERE fix_of_request_id = '${P}'; DELETE FROM mc_requests WHERE id = '${P}'; DELETE FROM tasks WHERE id = '${T}';`),
   }
 }
 
 async function withFixture(over: Record<string, string>, body: (f: ReturnType<typeof fixture>) => void | Promise<void>) {
   const f = fixture(over)
-  f.seed()
-  try { await body(f) } finally { f.cleanup() }
+  // seeding is inside the try: a half-seeded fixture (task inserted, request failed) is still cleaned up
+  try { f.seed(); await body(f) } finally { f.cleanup() }
 }
 
 describe('mc_start_fix_round (migrations 037 + 038) against the real chain', { timeout: 90_000 }, () => {
-  it('happy path: parent cancelled and child live with the link; grants; both migrations idempotent', async (ctx) => {
+  it('happy path: parent cancelled and child live with the link; grants; (Docker mode, last) both migrations idempotent', async (ctx) => {
     needPg(ctx)
     await withFixture({}, (f) => {
-      // re-running the function's migrations changes nothing and does not fail
-      psql(readFileSync(join(root, 'supabase', 'migrations', '037_cloud_fix_round.sql'), 'utf8'))
-      psql(readFileSync(join(root, 'supabase', 'migrations', '038_fix_round_rpc_checks.sql'), 'utf8'))
       const child = psql(f.call(f.P, f.stamp(), `'  tighten the loop  '`)).split('\n').pop()!
       expect(child).toMatch(/^[0-9a-f-]{36}$/)
       expect(psql(`SELECT status, phase IS NULL, blocker IS NULL, approval_required, cloud_pr_url, cloud_qc->>'verdict', result_summary FROM mc_requests WHERE id = '${f.P}'`))
@@ -112,6 +111,11 @@ describe('mc_start_fix_round (migrations 037 + 038) against the real chain', { t
       expect(psql(`SELECT request_text FROM mc_requests WHERE id = '${child}'`)).toContain('Owner note for the fix round:\n  tighten the loop')
       for (const role of ['anon', 'authenticated']) {
         expect(() => psql(`SET ROLE ${role}; SELECT mc_start_fix_round('${f.P}', now(), NULL);`)).toThrow(/permission denied for function/)
+      }
+      // Idempotency, LAST and only on the throwaway container: in CI the chain's own definitions must be what was tested above.
+      if (!url) {
+        psql(readFileSync(join(root, 'supabase', 'migrations', '037_cloud_fix_round.sql'), 'utf8'))
+        psql(readFileSync(join(root, 'supabase', 'migrations', '038_fix_round_rpc_checks.sql'), 'utf8'))
       }
     })
   })
@@ -149,7 +153,7 @@ describe('mc_start_fix_round (migrations 037 + 038) against the real chain', { t
     ['blank plan', {}, `UPDATE mc_requests SET plan = E' \\n\\t ' WHERE id = '$P'`, /no plan to carry/, undefined],
     ['unknown id', {}, '', /Request not found/, undefined],
   ] as Array<[string, Record<string, string>, string, RegExp, string | undefined]>) {
-    it(`refusal (${label}) leaves every row unchanged`, async (ctx) => {
+    it(`refusal (${label}) rolls back: the parent and child rows are identical, column for column`, async (ctx) => {
       needPg(ctx)
       await withFixture(over, (f) => {
         if (mutate) psql(mutate.replace('$P', f.P))
@@ -161,19 +165,26 @@ describe('mc_start_fix_round (migrations 037 + 038) against the real chain', { t
     })
   }
 
-  it('two concurrent calls on one parent create exactly one child; the other fails', async (ctx) => {
+  it('two concurrent calls on one parent create exactly one child; the loser gets a database refusal', async (ctx) => {
     needPg(ctx)
     await withFixture({}, async (f) => {
-      // Two separate connections (two psql processes) racing on the same parent and the same expected updated_at.
-      const run = (sql: string) => new Promise<{ code: number | null }>((resolve) => {
+      // ONE expected updated_at, read before either caller starts, passed to both: the two really contend on the same version.
+      const at = `'${psql(`SELECT updated_at FROM mc_requests WHERE id = '${f.P}'`)}'`
+      // Two separate connections (two psql processes). A spawn error or a hang fails the test clearly instead of hanging it.
+      const run = (sql: string) => new Promise<{ code: number | null; err: string }>((resolve, reject) => {
         const { cmd, args } = target()
         const c = spawn(cmd, args, { windowsHide: true })
-        c.stderr.resume()
-        c.on('close', code => resolve({ code }))
+        let err = ''
+        const timer = setTimeout(() => { c.kill(); reject(new Error('psql did not finish within 60s')) }, 60_000)
+        c.stderr.on('data', d => { err += String(d) })
+        c.on('error', e => { clearTimeout(timer); reject(e) })
+        c.on('close', code => { clearTimeout(timer); resolve({ code, err }) })
         c.stdin.end(sql)
       })
-      const [a, b] = await Promise.all([run(f.call()), run(f.call())])
-      expect([a.code, b.code].filter(c => c === 0)).toHaveLength(1)
+      const results = await Promise.all([run(f.call(f.P, at)), run(f.call(f.P, at))])
+      expect(results.filter(x => x.code === 0)).toHaveLength(1)
+      const loser = results.find(x => x.code !== 0)!
+      expect(loser.err).toMatch(/not waiting for review|changed since the page loaded|duplicate key/)
       expect(psql(`SELECT count(*) FROM mc_requests WHERE fix_of_request_id = '${f.P}'`)).toBe('1')
       expect(psql(`SELECT status FROM mc_requests WHERE id = '${f.P}'`)).toBe('cancelled')
     })
