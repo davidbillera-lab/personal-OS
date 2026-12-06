@@ -9,7 +9,7 @@ import {
   reviewBranchFor, type GitTreeEntry, type PullInfo, type ReviewWrite, type ReviewWriteCtx,
 } from '@/lib/github'
 import {
-  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, asTextNotes, notReviewedNotes, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, unreadableDiffReason, verifyReviewInput,
+  BINARY_CHECK_SCOPE, EMPTY_BLOB_SHA, asTextNotes, notReviewedNotes, binaryChecked, binaryLine, binaryModeReason, binaryNotAllowedReason, inspectBinary, isReviewBinaryAllowed, listBinaries, shownPath, unreadableDiffReason, verifyReviewInput,
   type BinaryNote,
 } from '@/lib/review-diff'
 import { cleanEnv } from '@/lib/env-clean'
@@ -455,7 +455,7 @@ export function protectedPathReason(changes: PathChange[]): string | null {
       || (c.new_mode === '160000' ? 'submodule' : null)
       || (c.new_mode === '120000' ? 'symlink' : null)
       || (c.path === '.gitmodules' || c.path.endsWith('/.gitmodules') ? 'submodule config' : null)
-    if (why) hits.push(`${c.path} (${why})`)
+    if (why) hits.push(`${shownPath(c.path)} (${why})`)
   }
   if (hits.length === 0) return null
   return oneLine(`protected paths changed: ${hits.slice(0, 10).join(', ')}${hits.length > 10 ? `, +${hits.length - 10} more` : ''}`, 600)
@@ -508,7 +508,7 @@ export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok:
   const missing = [...expected].filter(p => !inDiff.has(p))
   const extra = [...inDiff].filter(p => !expected.has(p))
   if (missing.length || extra.length) {
-    return { ok: false, reason: unreadableDiffReason(changes.map(c => c.path), oneLine(`GitHub's diff lists different files than the pushed change (missing ${missing.slice(0, 5).join(', ') || 'none'}; extra ${extra.slice(0, 5).join(', ') || 'none'}), so the reviewer can't check it`, 400)) }
+    return { ok: false, reason: unreadableDiffReason(changes.map(c => c.path), oneLine(`GitHub's diff lists different files than the pushed change (missing ${missing.slice(0, 5).map(shownPath).join(', ') || 'none'}; extra ${extra.slice(0, 5).map(shownPath).join(', ') || 'none'}), so the reviewer can't check it`, 400)) }
   }
   for (const c of changes) {
     const contentChanged = c.status === 'modified' ? c.old_sha !== c.new_sha
@@ -526,7 +526,7 @@ export function checkDiffCoversPaths(diff: string, changes: PathChange[]): { ok:
         if (modeWhy) return { ok: false, reason: oneLine(modeWhy, 400) }
         continue
       }
-      return { ok: false, reason: oneLine(`GitHub's diff shows no changes for ${c.path} although it changed (usually a file too large for the diff), so the reviewer can't see them`, 400) }
+      return { ok: false, reason: oneLine(`GitHub's diff shows no changes for ${shownPath(c.path)} although it changed (usually a file too large for the diff), so the reviewer can't see them`, 400) }
     }
   }
   return { ok: true }
@@ -1103,7 +1103,6 @@ export const BINARY_READ_CONCURRENCY = 4
 // Bump INSPECT_VERSION on any change to inspectBinary's policy: a saved result made by an older inspector is read again, never trusted.
 export const INSPECT_VERSION = 2
 export type CheckedBinary = { path: string; sha: string; kind: string; width?: number; height?: number; bytes: number; v: number }
-const shownPath = (p: string): string => p.replace(/[^ -~]/g, '?').slice(0, 120)
 const validChecked = (c: unknown): c is CheckedBinary => {
   const o = c as Record<string, unknown> | null
   return !!o && typeof o.path === 'string' && typeof o.sha === 'string' && typeof o.kind === 'string' && typeof o.bytes === 'number' && typeof o.v === 'number'

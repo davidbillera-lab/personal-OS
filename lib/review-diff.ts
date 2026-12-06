@@ -21,8 +21,19 @@ export const REVIEW_BINARY_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'b
 const extOf = (p: string): string => p.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? ''
 export const isReviewBinaryAllowed = (path: string): boolean => REVIEW_BINARY_EXT.includes(extOf(path))
 
-// A path as shown in a reason: printable ASCII only, short.
-const show = (p: string): string => { const t = p.replace(/[^ -~]/g, '?'); return t.length > 120 ? `${t.slice(0, 119)}…` : t }
+// A path as shown in a reason, the one function every refusal and the PR body use. Letters in any script stay; control, bidi-override,
+// zero-width and line-separator characters (they can disguise a path) are removed. A long path keeps its first directory and its
+// filename and drops the middle; a filename too long for that is cut in its middle, which keeps the extension.
+export const SHOWN_PATH_MAX = 120
+const midCut = (s: string[], n: number): string => (s.length <= n ? s.join('') : `${s.slice(0, Math.ceil((n - 1) / 2)).join('')}…${s.slice(s.length - Math.floor((n - 1) / 2)).join('')}`)
+export const shownPath = (p: string): string => {
+  const t = Array.from(p.replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g, ''))
+  if (t.length <= SHOWN_PATH_MAX) return t.join('')
+  const s = t.join(''), i = s.indexOf('/'), j = s.lastIndexOf('/')
+  if (i > 0 && j > i) { const elided = `${s.slice(0, i + 1)}…${s.slice(j)}`; if (Array.from(elided).length <= SHOWN_PATH_MAX) return elided }
+  return midCut(t, SHOWN_PATH_MAX)
+}
+const show = shownPath
 const cant = (what: string): string => `${what}, so the reviewer can't check it`
 // A path git writes in quotes (non-ASCII, tab, quote, backslash) or that contains " b/" breaks the diff's file headers.
 const oddPath = (paths: string[]): string | undefined => paths.find(p => /[^ -~]|["\\]| b\//.test(p))
