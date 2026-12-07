@@ -117,7 +117,7 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ brain_dump_id: dump.id, user_message: userMessage, rerun }),
       })
-      const data = await res.json() as { content?: string; run_number?: number; error?: string }
+      const data = await res.json() as { content?: string; run_number?: number; error?: string; verdict_status?: string }
       if (!res.ok || data.error) {
         setError(data.error ?? 'Something went wrong')
         return
@@ -148,6 +148,8 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
           created_at: new Date().toISOString(),
         },
       ])
+      if (data.verdict_status === 'not_saved') setError('Verdict not saved. The reply is shown above; run the board again to save a verdict.')
+      else if (data.verdict_status === 'changed') setError('The card changed while the board replied, so its verdict was left as it is.')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Network error')
     } finally {

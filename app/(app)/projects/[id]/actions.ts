@@ -26,6 +26,7 @@ import { appendOverride, canOverride, effectiveVerdict, overrideInfo, combineBoa
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
 // Never throws on refusal: Next redacts thrown server-action errors in production.
 const NOT_AUTHORIZED = { ok: false as const, error: 'Not authorized' }
+const WRONG_PROJECT = 'That dump belongs to a different project'
 async function isOwner(): Promise<boolean> {
   try {
     await requireOwner()
@@ -40,7 +41,7 @@ export async function runAdvisoryBoard(dumpId: string, projectId: string) {
   const supabase = createAdminSupabaseClient()
   const { data: dump } = await supabase
     .from('brain_dumps')
-    .select('raw_text, classified_type, ai_summary')
+    .select('raw_text, classified_type, ai_summary, project_id, updated_at')
     .eq('id', dumpId)
     .single()
   const { data: project } = await supabase
@@ -49,6 +50,7 @@ export async function runAdvisoryBoard(dumpId: string, projectId: string) {
     .eq('id', projectId)
     .single()
   if (!dump || !project) return { error: 'Dump or project not found' }
+  if (dump.project_id && dump.project_id !== projectId) return { error: WRONG_PROJECT }
   const system = `You are the Advisory Board for a solo AI-native holdco operator. Give honest kill/keep verdicts on ideas — no sugarcoating.
 
 Apply four kill criteria: Functionality (solves a real problem?), Efficiency (right solution?), Scalability (grows without proportional work?), Time-to-revenue (realistic return timeline?).
@@ -74,9 +76,15 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
   const { verdict, reasoning } = combineBoardRuns(parseBoardJson(results[0].text), parseBoardJson(results[1].text))
-  const { data: saved } = await supabase.from('brain_dumps').update({ ab_verdict: verdict, ab_reasoning: reasoning }).eq('id', dumpId).select('updated_at').maybeSingle()
+  // Compare-and-set on the version read before the model call: a decision saved meanwhile (e.g. an owner override) wins.
+  // Success is reported only when the saved row comes back, so the card never shows a verdict that was not committed.
+  const { data: saved, error: saveErr } = await supabase.from('brain_dumps')
+    .update({ ab_verdict: verdict, ab_reasoning: reasoning })
+    .eq('id', dumpId).eq('updated_at', dump.updated_at).select('updated_at').maybeSingle()
+  if (saveErr) return { error: `Verdict not saved (${saveErr.message}). Run the board again.` }
+  if (!saved) return { error: 'The card changed while the board ran, so this result was not saved. Refresh and run it again if you still want it.' }
   revalidatePath(`/projects/${projectId}`)
-  return { verdict, reasoning, updated_at: (saved?.updated_at as string | undefined) ?? null }
+  return { verdict, reasoning, updated_at: saved.updated_at as string }
 }
 
 // The verdict as downstream prompts should see it: an owner override reads as KEEP, and says so.

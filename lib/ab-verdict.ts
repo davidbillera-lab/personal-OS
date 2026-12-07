@@ -22,8 +22,10 @@ export function isUnclear(d: DumpAb): boolean {
   return d.ab_verdict === 'pending' && (d.ab_reasoning ?? '').startsWith(UNCLEAR_PREFIX)
 }
 
+// Only a KILL or an unclear result can carry an override; the marker on a plain KEEP (or anything else) is just text.
 export function overrideInfo(d: DumpAb): { at: string; base: string } | null {
-  const m = (d.ab_reasoning ?? '').match(OVERRIDE_RE)
+  if (d.ab_verdict !== 'kill' && !isUnclear(d)) return null
+  const m =(d.ab_reasoning ?? '').match(OVERRIDE_RE)
   return m ? { at: m[1], base: (d.ab_reasoning ?? '').replace(OVERRIDE_RE, '') } : null
 }
 
@@ -37,7 +39,7 @@ export function appendOverride(reasoning: string | null, now: Date = new Date())
 
 // The one function every gate reads. An overridden KILL (or unclear) counts as KEEP.
 export function effectiveVerdict(d: DumpAb): EffectiveVerdict {
-  if (overrideInfo(d) && (d.ab_verdict === 'kill' || isUnclear(d))) return 'keep'
+  if (overrideInfo(d)) return 'keep'
   if (d.ab_verdict === 'keep' || d.ab_verdict === 'kill') return d.ab_verdict
   return isUnclear(d) ? 'unclear' : 'none'
 }
@@ -48,18 +50,21 @@ export type ParsedBoard = { verdict: 'keep' | 'kill' | 'pending'; reasoning: str
 export function parseBoardJson(text: string): ParsedBoard {
   try {
     const parsed = JSON.parse(text.replace(/^```[a-z]*\n?/m, '').replace(/```$/m, '').trim())
-    if (parsed.verdict === 'keep' || parsed.verdict === 'kill') {
-      return { verdict: parsed.verdict, reasoning: neutralize(String(parsed.reasoning ?? '')) }
+    const v = typeof parsed.verdict === 'string' ? parsed.verdict.trim().toLowerCase() : ''
+    if (v === 'keep' || v === 'kill') {
+      return { verdict: v, reasoning: neutralize(String(parsed.reasoning ?? '')) }
     }
   } catch { /* falls through to unclear */ }
   return { verdict: 'pending', reasoning: unclearReasoning(text) }
 }
 
-// Chat reply: the "**Agreed Recommendation:**" line. A missing line is unclear; "conditional" still counts as keep (unchanged).
+// Chat reply: only an explicit KEEP or KILL at the START of the "**Agreed Recommendation:**" line (same line as the heading)
+// counts. Anything else (missing line, empty heading, "Defer...", "Conditional...", a decision word on a later line) is unclear.
 export function parseChatRecommendation(content: string): ParsedBoard {
-  const line = content.match(/\*\*Agreed Recommendation:\*\*\s*(.+)/i)?.[1]
-  if (!line) return { verdict: 'pending', reasoning: unclearReasoning(content) }
-  return { verdict: line.toLowerCase().includes('kill') ? 'kill' : 'keep', reasoning: neutralize(line) }
+  const line = content.match(/\*\*Agreed Recommendation:\*\*[ \t]*(.*)/i)?.[1]
+  const word = line?.match(/^[\s*_"'`(\[]*(keep|kill)\b/i)?.[1]
+  if (!line || !word) return { verdict: 'pending', reasoning: unclearReasoning(content) }
+  return { verdict: word.toLowerCase() as 'keep' | 'kill', reasoning: neutralize(line) }
 }
 
 // What a chat follow-up may write to the dump. null = leave the stored verdict alone: an owner override
