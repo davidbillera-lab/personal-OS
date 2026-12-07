@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { buildProjectDigest, type DigestProject } from '@/lib/alerts/digest'
-import { buildModelFailureSection, combineDigest, MODEL_FAILURE_TOOL, MODEL_FALLBACK_TOOL, MODEL_FAILURE_WINDOW_MS, type ModelFailureRow } from '@/lib/model-failure'
+import { buildModelFailureSection, combineDigest, MODEL_CHECK_FAILED_TEXT, readModelFailures } from '@/lib/model-failure'
 
 export const runtime = 'nodejs'
 
@@ -44,16 +44,9 @@ export async function GET(req: NextRequest) {
 
   // 4. Build; suppress all-clear (send nothing).
   const projectMessage = buildProjectDigest((data ?? []) as unknown as DigestProject[])
-  // Model-call failures from the last 24h also make the digest worth sending. A read error here must not hide the project digest.
-  const { data: failures, error: failErr } = await supabase
-    .from('mcp_audit_log')
-    .select('tool, error, created_at, detail')
-    .in('tool', [MODEL_FAILURE_TOOL, MODEL_FALLBACK_TOOL])
-    .gte('created_at', new Date(Date.now() - MODEL_FAILURE_WINDOW_MS).toISOString())
-    .order('created_at', { ascending: false })
-    .limit(200)
-  if (failErr) console.error('digest: model failure read failed', failErr.message)
-  const failureSection = buildModelFailureSection((failures ?? []) as ModelFailureRow[])
+  // Model-call failures from the last 24h also make the digest worth sending. If they cannot be read, say so: never all-clear.
+  const failures = await readModelFailures(supabase)
+  const failureSection = failures ? buildModelFailureSection(failures) : MODEL_CHECK_FAILED_TEXT
   const message = combineDigest(projectMessage, failureSection)
   if (message === null) {
     return NextResponse.json({ sent: false, reason: 'all_clear' }, { status: 200 })

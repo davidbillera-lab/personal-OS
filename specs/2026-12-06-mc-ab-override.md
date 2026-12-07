@@ -37,11 +37,13 @@ Not covered: `generateSpec` still does not refuse a KILL on the server (it never
 
 ## Item 13: model-call failures reach the digest
 
-Covered, exactly: (1) a final throw out of `routeTask` (inbox classify and summary, orchestrate, Advisory Board, spec generator, suggestions, project chat, plan drafter, Codex QC, `/api/route-task`, `classify`); (2) a primary-model failure inside `routeTask` that a fallback, escalation or tier-3 partner model rescued, recorded as `model_fallback_used` and listed in the digest as "fallback used"; (3) the Advisory Board chat call in `/api/advisory-board`. A caller-initiated abort (its own `AbortSignal`) is not recorded. If both board runs fail in one click, two rows are written.
+Covered, exactly: (1) every failed provider attempt inside `routeTask` (inbox classify and summary, orchestrate, Advisory Board, spec generator, suggestions, project chat, plan drafter, Codex QC, `/api/route-task`, `classify`), recorded against the model that actually failed. If the call ended in a throw the rows are `model_call_failed`; if another model answered (fallback, escalation, or the other tier-3 model) they are `model_fallback_used`, shown in the digest as "failed, but another model answered". (2) The Advisory Board chat call in `/api/advisory-board`. A caller-initiated abort (its own `AbortSignal`) is not recorded on either path.
 
-Not covered: the cloud builder's own Anthropic client, the dispatcher and local agents, Hermes, and any call made outside Mission Control. A failure while writing the failure record is swallowed (best effort, same as the audit log), so a broken database can still hide a failure.
+Not covered: the cloud builder's own Anthropic client, the dispatcher and local agents, Hermes, anything outside Mission Control. If both board runs fail in one click, two rows are written. A failure while writing the record is swallowed (best effort), so a broken database can still hide a failure.
 
-Mechanism: `recordModelCallFailure` writes one `mcp_audit_log` row (actor `system`, tool `model_call_failed`, or `model_fallback_used` with ok true for a rescued call, short error text, detail with purpose/model/ids). The daily digest route reads rows from the last 24 hours and adds a "MODEL CALLS FAILED" section (count, by purpose, latest error), which makes the digest worth sending even when no project is failing. The digest runs once a day, so the worst case is a day, plus the usual Telegram delivery caveats.
+What is stored: the model, an error category (auth, rate_limit, timeout, http_4xx, http_5xx, unknown), and the call purpose. The raw provider error text is not stored and is not sent to Telegram.
+
+Mechanism: one `mcp_audit_log` row per failed attempt (actor `system`). The daily digest reads the last 24 hours with two separate queries (failed, and rescued) so neither can crowd the other out, with exact counts. It is best effort: a gap of more than 24 hours between cron runs can skip rows, and the digest runs once a day. If the audit read fails, the digest sends "Could not check model failures" instead of staying silent. The section is trimmed so the whole message stays under Telegram's 4096-character limit.
 
 ## Tests
 

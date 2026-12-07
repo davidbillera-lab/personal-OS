@@ -3,7 +3,7 @@ import { callAnthropic } from './anthropic'
 import { callOpenAI } from './openai'
 import { callGemini } from './gemini'
 import { calcCost } from './pricing'
-import { recordModelCallFailure } from '../model-failure'
+import { recordModelAttempts, type ModelAttempt } from '../model-failure'
 
 export type ComplexityTier = 1 | 2 | 3 | 4
 
@@ -20,7 +20,7 @@ const ANTHROPIC_TIERS = new Set(['claude-haiku-4-5-20251001', 'claude-sonnet-4-6
 
 type AdapterResult = { text: string; tokens_in: number; tokens_out: number; finish_reason?: string }
 
-async function callModel(
+async function callModelRaw(
   prompt: string,
   model: string,
   options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
@@ -79,33 +79,37 @@ export interface RouteTaskInput {
 
 type RouteResult = { text: string; model: string; cost_usd: number; finish_reason?: string }
 
-// Every caller goes through here, so a throw (after fallback) is recorded once for the daily digest.
-// A caller-initiated abort is a cancellation, not a failure, and is not recorded.
+// Every caller goes through here. Each attempt that failed is recorded with the model that actually failed and an error
+// category (never the raw provider text): as "failed" if the call ended in a throw, or as "rescued" if another model
+// answered. A caller-initiated abort is a cancellation, not a failure, and is not recorded on either path.
 export async function routeTask(input: RouteTaskInput): Promise<RouteResult> {
+  const attempts: ModelAttempt[] = []
+  const base = { purpose: input.purpose, project_id: input.project_id, task_id: input.task_id, brain_dump_id: input.brain_dump_id }
   try {
-    return await routeTaskInner(input)
+    const result = await routeTaskInner(input, attempts)
+    if (attempts.length && !input.signal?.aborted) await recordModelAttempts(input.supabase, base, attempts, true)
+    return result
   } catch (err) {
     if (!input.signal?.aborted) {
-      await recordModelCallFailure(input.supabase, {
-        purpose: input.purpose, model: input.model ?? TIER_MODEL[input.complexity_tier], error: err,
-        project_id: input.project_id, task_id: input.task_id, brain_dump_id: input.brain_dump_id,
-      })
+      await recordModelAttempts(input.supabase, base, attempts.length ? attempts : [{ model: input.model ?? TIER_MODEL[input.complexity_tier], err }], false)
     }
     throw err
   }
 }
 
-async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
+async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): Promise<RouteResult> {
   const {
     prompt, complexity_tier, purpose, model: modelOverride,
     system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, signal, supabase,
   } = input
 
+  // Every provider call goes through here so the model that failed is the one recorded.
+  const callModel = async (...args: Parameters<typeof callModelRaw>) => {
+    try { return await callModelRaw(...args) } catch (err) { attempts.push({ model: args[1], err }); throw err }
+  }
+
   const primaryModel = modelOverride ?? TIER_MODEL[complexity_tier]
   const sharedLogFields = { purpose, project_id, task_id, brain_dump_id }
-
-  // A primary failure that another model rescued is still a dead primary: record it (once) so it can't stay silent.
-  const recordRescued = (primaryErr: unknown) => recordModelCallFailure(supabase, { purpose, model: primaryModel, error: primaryErr, project_id, task_id, brain_dump_id, fallback: true })
 
   // Tier 3: race Opus vs GPT-4o in parallel
   if (complexity_tier === 3 && !modelOverride) {
@@ -127,7 +131,6 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
       throw new Error(`Both tier-3 models failed: ${opusResult.reason}`)
     }
 
-    if (opusResult.status === 'rejected') await recordRescued(opusResult.reason)
     const winnerCost = calcCost(winnerModel, winner.tokens_in, winner.tokens_out)
     await logCost(supabase, { ...sharedLogFields, model: winnerModel, ...winner, cost_usd: winnerCost })
 
@@ -160,7 +163,6 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
       const result = await callModel(prompt, fallbackModel, { system, max_tokens, signal })
       const cost_usd = calcCost(fallbackModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` })
-      await recordRescued(primaryErr)
       return { text: result.text, model: fallbackModel, cost_usd, finish_reason: result.finish_reason }
     } catch (fallbackErr) {
       if (!allow_escalate) throw fallbackErr
@@ -171,7 +173,6 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
       const result = await callModel(prompt, escalateModel, { system, max_tokens, signal })
       const cost_usd = calcCost(escalateModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: escalateModel, ...result, cost_usd, purpose: `${purpose}:escalation` })
-      await recordRescued(primaryErr)
       return { text: result.text, model: escalateModel, cost_usd, finish_reason: result.finish_reason }
     }
   }
