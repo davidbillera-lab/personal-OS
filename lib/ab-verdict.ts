@@ -1,0 +1,43 @@
+// Advisory Board verdict rules, in one place. Pure: no network, no clock reads beyond an injected `now`.
+// Storage uses the two existing columns only (brain_dumps.ab_verdict has a CHECK of keep|kill|pending):
+//  - an override is a trailing line on ab_reasoning, so the board's own verdict and reasoning are never erased;
+//  - an unreadable board reply is ab_verdict 'pending' with reasoning starting UNCLEAR_PREFIX.
+
+export type DumpAb = { ab_verdict: string | null; ab_reasoning: string | null }
+export type EffectiveVerdict = 'keep' | 'kill' | 'unclear' | 'none'
+
+export const UNCLEAR_PREFIX = 'BOARD UNCLEAR:'
+const OVERRIDE_RE = /\n*\[OVERRIDE -> KEEP by owner at (\d{4}-\d{2}-\d{2}T[\d:.]+Z)\]\s*$/
+
+// Board output is model text: stop it from forging the override line (or the unclear marker).
+export function neutralize(text: string): string {
+  return text.replace(/\[OVERRIDE/gi, '(OVERRIDE').replace(/^\s*BOARD UNCLEAR:/i, 'Board unclear -')
+}
+
+export function unclearReasoning(raw: string): string {
+  return `${UNCLEAR_PREFIX} the reply could not be read as keep or kill. Raw reply: ${neutralize(raw).slice(0, 1500)}`
+}
+
+export function isUnclear(d: DumpAb): boolean {
+  return d.ab_verdict === 'pending' && (d.ab_reasoning ?? '').startsWith(UNCLEAR_PREFIX)
+}
+
+export function overrideInfo(d: DumpAb): { at: string; base: string } | null {
+  const m = (d.ab_reasoning ?? '').match(OVERRIDE_RE)
+  return m ? { at: m[1], base: (d.ab_reasoning ?? '').replace(OVERRIDE_RE, '') } : null
+}
+
+export function canOverride(d: DumpAb): boolean {
+  return (d.ab_verdict === 'kill' || isUnclear(d)) && !overrideInfo(d)
+}
+
+export function appendOverride(reasoning: string | null, now: Date = new Date()): string {
+  return `${reasoning ?? ''}\n\n[OVERRIDE -> KEEP by owner at ${now.toISOString()}]`
+}
+
+// The one function every gate reads. An overridden KILL (or unclear) counts as KEEP.
+export function effectiveVerdict(d: DumpAb): EffectiveVerdict {
+  if (overrideInfo(d) && (d.ab_verdict === 'kill' || isUnclear(d))) return 'keep'
+  if (d.ab_verdict === 'keep' || d.ab_verdict === 'kill') return d.ab_verdict
+  return isUnclear(d) ? 'unclear' : 'none'
+}

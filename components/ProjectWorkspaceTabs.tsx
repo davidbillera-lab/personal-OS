@@ -4,6 +4,7 @@ import { createContext, useContext, useState, useTransition, useEffect, useMemo 
 import { useRouter } from 'next/navigation'
 import {
   runAdvisoryBoard,
+  overrideAbToKeep,
   generateSpec,
   approveSpec,
   runCodexQC,
@@ -32,6 +33,7 @@ import {
 } from '@/lib/task-request'
 import { cloudCardView, fixRoundNote } from '@/lib/cloud-card'
 import { qcReportMeta, type QcVerdict } from '@/lib/qc-verdict'
+import { canOverride, effectiveVerdict, overrideInfo } from '@/lib/ab-verdict'
 import { ProjectChat } from '@/components/ProjectChat'
 import { ProjectGraph } from '@/components/ProjectGraph'
 import type {
@@ -611,6 +613,8 @@ function DumpCard({
   const [abVerdict, setAbVerdict] = useState<string | null>(dump.ab_verdict ?? null)
   const [abReasoning, setAbReasoning] = useState<string | null>(dump.ab_reasoning ?? null)
   const [abError, setAbError] = useState<string | null>(null)
+  const [version, setVersion] = useState(dump.updated_at)
+  const [isPendingOverride, startOverride] = useTransition()
   const [specError, setSpecError] = useState<string | null>(null)
   const [specDone, setSpecDone] = useState(false)
 
@@ -623,6 +627,20 @@ function DumpCard({
       } else {
         setAbVerdict(res.verdict)
         setAbReasoning(res.reasoning)
+        setVersion(res.updated_at ?? version)
+      }
+    })
+  }
+
+  function handleOverride() {
+    setAbError(null)
+    startOverride(async () => {
+      const res = await overrideAbToKeep({ dumpId: dump.id, projectId: project.id, expectedUpdatedAt: version })
+      if (res.ok) {
+        setAbReasoning(res.ab_reasoning)
+        setVersion(res.updated_at)
+      } else {
+        setAbError(res.error)
       }
     })
   }
@@ -641,6 +659,9 @@ function DumpCard({
 
   const verdict = abVerdict ?? dump.ab_verdict
   const reasoning = abReasoning ?? dump.ab_reasoning
+  const ab = { ab_verdict: verdict ?? null, ab_reasoning: reasoning ?? null }
+  const effective = effectiveVerdict(ab)
+  const override = overrideInfo(ab)
 
   return (
     <div className="rounded-lg border border-white/10 bg-white/5 p-3 flex flex-col gap-2">
@@ -667,20 +688,23 @@ function DumpCard({
       <p className="text-xs text-gray-200 leading-snug whitespace-pre-wrap">{dump.raw_text}</p>
 
       {/* AB verdict */}
-      {verdict && verdict !== 'pending' && (
+      {effective !== 'none' && (
         <div className="flex flex-col gap-1">
-          <span className={`text-xs font-semibold ${verdict === 'keep' ? 'text-green-400' : 'text-red-400'}`}>
-            {verdict === 'keep' ? 'KEEP ✓' : 'KILL ✗'}
+          <span className={`text-xs font-semibold ${verdict === 'keep' ? 'text-green-400' : verdict === 'kill' ? 'text-red-400' : 'text-yellow-400'}`}>
+            {verdict === 'keep' ? 'KEEP ✓' : verdict === 'kill' ? 'KILL ✗' : 'Board unclear'}
           </span>
           {reasoning && (
-            <p className="text-[11px] text-gray-400 leading-relaxed">{reasoning}</p>
+            <p className="text-[11px] text-gray-400 leading-relaxed whitespace-pre-wrap">{override ? override.base : reasoning}</p>
+          )}
+          {override && (
+            <p className="text-[11px] text-green-400">Overridden to KEEP by owner, {new Date(override.at).toLocaleString()}</p>
           )}
         </div>
       )}
 
       {/* Actions */}
       <div className="flex items-center gap-2 flex-wrap pt-1">
-        {!verdict || verdict === 'pending' ? (
+        {effective === 'none' ? (
           <button
             onClick={handleRunAB}
             disabled={isPendingAB}
@@ -698,7 +722,17 @@ function DumpCard({
           </button>
         )}
 
-        {(verdict === 'keep') && !specDone && dump.status !== 'spec_generated' && (
+        {canOverride(ab) && (
+          <button
+            onClick={handleOverride}
+            disabled={isPendingOverride}
+            className="rounded border border-green-700/60 px-3 py-1 text-[11px] text-green-300 hover:bg-green-900/30 disabled:opacity-40"
+          >
+            {isPendingOverride ? 'Saving…' : 'Override → Keep'}
+          </button>
+        )}
+
+        {(effective === 'keep') && !specDone && dump.status !== 'spec_generated' && (
           <button
             onClick={handleGenerateSpec}
             disabled={isPendingSpec}
