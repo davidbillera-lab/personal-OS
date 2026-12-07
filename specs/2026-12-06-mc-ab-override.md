@@ -30,10 +30,10 @@ Not covered: `generateSpec` still does not refuse a KILL on the server (it never
 
 ## Item 2: steadier verdicts
 
-- `temperature: 0` is passed on the board calls (both paths). Haiku 4.5 and Sonnet 4.6 accept it. It is only sent to models on a short allowlist in `lib/models/anthropic.ts`; other models (including Opus 4.7, not verified here) get no temperature rather than a possible API rejection.
-- Claim: this reduces variance. It does not guarantee identical verdicts on identical text. No run-twice, since temperature is available.
-- An unreadable reply (bad JSON, a verdict that is neither keep nor kill, or no "Agreed Recommendation" line in the chat) is stored as `ab_verdict = 'pending'` with reasoning starting `BOARD UNCLEAR:` plus the raw reply, and shown as "Board unclear" with the override button. It is never stored as KEEP.
-- Not changed: the chat path's "conditional" wording still counts as KEEP when a recommendation line is present.
+- Temperature is not available. Our SDK (1.14) has no `temperature` parameter, and the API rejects sampling parameters from 2026-10-21 on every model (per the Claude API reference). So we do not send it, and the first version of this change that did was withdrawn.
+- Instead `runAdvisoryBoard` runs the board twice on the same text. Two readable runs that agree keep their verdict. A split, or either run unreadable, is stored as "board unclear" with both reasonings, and the override is available. Cost: two Haiku calls instead of one. Claim: this stops a coin-flip verdict from being treated as a decision; it does not make the board deterministic, and two agreeing runs can still both be wrong.
+- Not covered: the chat path (`/api/advisory-board`) is a multi-turn conversation and runs once. Its only change is that a reply with no "Agreed Recommendation" line is unclear instead of KEEP ("conditional" wording still counts as KEEP, unchanged).
+- An unreadable reply (bad JSON, a verdict that is neither keep nor kill) is stored as `ab_verdict = 'pending'` with reasoning starting `BOARD UNCLEAR:`, shown as "Board unclear" with the override button. It is never stored as KEEP.
 
 ## Item 13: model-call failures reach the digest
 
@@ -47,5 +47,5 @@ Mechanism: `recordModelCallFailure` writes one `mcp_audit_log` row (actor `syste
 
 - Override: flips the effective verdict to KEEP everywhere, original verdict and reasoning kept; refused for non-owner, stale version, KEEP, already overridden.
 - Unreadable reply gives unclear, not KEEP (action and chat route); model-forged override line is neutralised.
-- Temperature 0 reaches the Anthropic request for allowlisted models and is omitted for others.
+- The board runs twice; a disagreement or unreadable run is unclear.
 - A thrown model call writes a failure row; an aborted one does not; the digest includes it and is silent with none.

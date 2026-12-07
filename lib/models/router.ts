@@ -22,9 +22,9 @@ type AdapterResult = { text: string; tokens_in: number; tokens_out: number; fini
 async function callModel(
   prompt: string,
   model: string,
-  options?: { system?: string; max_tokens?: number; signal?: AbortSignal; temperature?: number }
+  options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
 ): Promise<AdapterResult> {
-  if (ANTHROPIC_TIERS.has(model)) return callAnthropic(prompt, model, { system: options?.system, max_tokens: options?.max_tokens, signal: options?.signal, temperature: options?.temperature })
+  if (ANTHROPIC_TIERS.has(model)) return callAnthropic(prompt, model, { system: options?.system, max_tokens: options?.max_tokens, signal: options?.signal })
   if (model.startsWith('gpt') || model.startsWith('codex')) return callOpenAI(prompt, model, options)
   if (model.startsWith('gemini')) return callGemini(prompt, model, options)
   throw new Error(`Unknown model: ${model}`)
@@ -72,7 +72,6 @@ export interface RouteTaskInput {
   allow_escalate?: boolean
   no_fallback?: boolean       // throw if the requested model fails instead of dropping a tier
   max_tokens?: number         // applies to all providers (Claude default 4096)
-  temperature?: number        // Anthropic only, and only for models in lib/models/anthropic.ts that accept it; other providers ignore it
   signal?: AbortSignal        // aborts the provider request (callers that must be able to cancel, e.g. cloud-build QC)
   supabase: SupabaseClient
 }
@@ -80,7 +79,7 @@ export interface RouteTaskInput {
 export async function routeTask(input: RouteTaskInput): Promise<{ text: string; model: string; cost_usd: number; finish_reason?: string }> {
   const {
     prompt, complexity_tier, purpose, model: modelOverride,
-    system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, temperature, signal, supabase,
+    system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, signal, supabase,
   } = input
 
   const primaryModel = modelOverride ?? TIER_MODEL[complexity_tier]
@@ -121,7 +120,7 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
 
   // Tiers 1, 2, 4: try primary, fall back one tier down, optionally escalate
   try {
-    const result = await callModel(prompt, primaryModel, { system, max_tokens, signal, temperature })
+    const result = await callModel(prompt, primaryModel, { system, max_tokens, signal })
     const cost_usd = calcCost(primaryModel, result.tokens_in, result.tokens_out)
     await logCost(supabase, { ...sharedLogFields, model: primaryModel, ...result, cost_usd })
     return { text: result.text, model: primaryModel, cost_usd, finish_reason: result.finish_reason }
@@ -135,7 +134,7 @@ export async function routeTask(input: RouteTaskInput): Promise<{ text: string; 
     if (fallbackModel === primaryModel) throw primaryErr // already at tier 1
 
     try {
-      const result = await callModel(prompt, fallbackModel, { system, max_tokens, signal, temperature })
+      const result = await callModel(prompt, fallbackModel, { system, max_tokens, signal })
       const cost_usd = calcCost(fallbackModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` })
       return { text: result.text, model: fallbackModel, cost_usd, finish_reason: result.finish_reason }

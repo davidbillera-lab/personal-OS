@@ -61,3 +61,13 @@ export function parseChatRecommendation(content: string): ParsedBoard {
   if (!line) return { verdict: 'pending', reasoning: unclearReasoning(content) }
   return { verdict: line.toLowerCase().includes('kill') ? 'kill' : 'keep', reasoning: neutralize(line) }
 }
+
+// Two board runs on the same text: only an agreeing, readable pair counts. A split or unreadable run is "unclear".
+export function combineBoardRuns(a: ParsedBoard, b: ParsedBoard): ParsedBoard {
+  if (a.verdict !== 'pending' && a.verdict === b.verdict) return a
+  const show = (p: ParsedBoard) => (p.verdict === 'pending' ? 'unreadable' : p.verdict.toUpperCase())
+  return {
+    verdict: 'pending',
+    reasoning: `${UNCLEAR_PREFIX} two runs on the same text did not agree on keep or kill (run 1: ${show(a)}, run 2: ${show(b)}). Run 1: ${neutralize(a.reasoning).slice(0, 700)} Run 2: ${neutralize(b.reasoning).slice(0, 700)}`,
+  }
+}

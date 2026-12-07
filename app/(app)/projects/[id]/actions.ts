@@ -21,7 +21,7 @@ import { repoSlug } from '../../../../scripts/lib/clone-target.mjs'
 import { draftPlanForRequest, defaultPlanDraftDeps } from '@/lib/plan-draft'
 import { MC_PLANNER_ACTOR, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import { revalidatePath } from 'next/cache'
-import { appendOverride, canOverride, effectiveVerdict, overrideInfo, parseBoardJson } from '@/lib/ab-verdict'
+import { appendOverride, canOverride, effectiveVerdict, overrideInfo, combineBoardRuns, parseBoardJson } from '@/lib/ab-verdict'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
 // Never throws on refusal: Next redacts thrown server-action errors in production.
@@ -62,16 +62,18 @@ Blockers: ${project.blockers ?? 'none'}
 
 Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
 "${dump.raw_text}"`
-  let result: { text: string; model: string; cost_usd: number }
+  // Temperature is not available (the API rejects sampling parameters), so the board runs twice and a disagreement is "unclear".
+  let results: { text: string }[]
   try {
-    result = await routeTask({
-      prompt, system, complexity_tier: 1, purpose: 'advisory_board', temperature: 0,
+    const call = () => routeTask({
+      prompt, system, complexity_tier: 1, purpose: 'advisory_board',
       project_id: projectId, brain_dump_id: dumpId, supabase,
     })
+    results = await Promise.all([call(), call()])
   } catch (err) {
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
-  const { verdict, reasoning } = parseBoardJson(result.text)
+  const { verdict, reasoning } = combineBoardRuns(parseBoardJson(results[0].text), parseBoardJson(results[1].text))
   const { data: saved } = await supabase.from('brain_dumps').update({ ab_verdict: verdict, ab_reasoning: reasoning }).eq('id', dumpId).select('updated_at').maybeSingle()
   revalidatePath(`/projects/${projectId}`)
   return { verdict, reasoning, updated_at: (saved?.updated_at as string | undefined) ?? null }

@@ -140,7 +140,6 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     const response = await anthropic.messages.create({
       model: MODEL,
       max_tokens: 2048,
-      temperature: 0, // reduces variance between identical runs; does not guarantee identical verdicts
       system: SYSTEM_PROMPT,
       messages,
     })

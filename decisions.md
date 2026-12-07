@@ -1108,7 +1108,7 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 
 ## 2026-12-06 Advisory Board: override, temperature 0, failure alerts
 
-**Decision:** (1) Owner-only "Override -> Keep" on a KILL or unclear board result, stored as a trailing line in `ab_reasoning` (no migration; the CHECK on `ab_verdict` blocks a new value), original verdict kept, audited, compare-and-set on `updated_at`, read everywhere through `effectiveVerdict`. (2) Temperature 0 on board calls where the model allows it; unreadable replies become "board unclear", not KEEP. This reduces variance, it does not guarantee identical verdicts. (3) Any throw out of `routeTask` (and the board chat call) is written to `mcp_audit_log` and shown in the daily digest. Spec: `specs/2026-12-06-mc-ab-override.md`.
+**Decision:** (1) Owner-only "Override -> Keep" on a KILL or unclear board result, stored as a trailing line in `ab_reasoning` (no migration; the CHECK on `ab_verdict` blocks a new value), original verdict kept, audited, compare-and-set on `updated_at`, read everywhere through `effectiveVerdict`. (2) Temperature is unavailable (SDK 1.14 has no such parameter; the API rejects sampling parameters from 2026-10-21), so `runAdvisoryBoard` runs twice and a disagreement or unreadable reply becomes "board unclear", not KEEP. It does not make the board deterministic. (3) Any throw out of `routeTask` (and the board chat call) is written to `mcp_audit_log` and shown in the daily digest. Spec: `specs/2026-12-06-mc-ab-override.md`.
 
 **Reasoning:**
 - Overrides needed SQL on David's word; failures were silent for days (friction 1, 2, 13).
