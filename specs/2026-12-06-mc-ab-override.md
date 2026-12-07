@@ -6,7 +6,7 @@ Date: 2026-12-06. Source: `specs/2026-12-02-step3-cloud-report.md` friction item
 
 1. The owner can overrule a KILL (or an unreadable board reply) with one button, and it is recorded who and when.
 2. The board gives steadier answers, and a reply we cannot read is never quietly treated as KEEP.
-3. A model-call failure in Mission Control reaches the daily Telegram digest within a day.
+3. Model-call failures in Mission Control are recorded and summarised in the daily Telegram digest, best effort (see Item 13 for what it can miss).
 
 ## What exists today (checked)
 
@@ -43,7 +43,16 @@ Not covered: the cloud builder's own Anthropic client, the dispatcher and local 
 
 What is stored: the model, an error category (auth, rate_limit, timeout, http_4xx, http_5xx, unknown), and the call purpose. The raw provider error text is not stored and is not sent to Telegram.
 
-Mechanism: one `mcp_audit_log` row per failed attempt (actor `system`). The daily digest reads the last 24 hours with two separate queries (failed, and rescued) so neither can crowd the other out, with exact counts. It is best effort: a gap of more than 24 hours between cron runs can skip rows, and the digest runs once a day. If the audit read fails, the digest sends "Could not check model failures" instead of staying silent. The section is trimmed so the whole message stays under Telegram's 4096-character limit.
+Mechanism: one `mcp_audit_log` row per failed attempt (actor `system`). The daily digest reads the last 24 hours with two separate queries (failed, and rescued) so neither can crowd the other out, with exact counts. It is best effort over a rolling 24-hour window: a gap of more than 24 hours between cron runs can skip rows, and the digest runs once a day, so there is no delivery-time promise. The counts are exact; the per-model breakdown is a sample of the latest 200 rows, so a busy day can under-report older models. Failures that never reach `routeTask` or the board chat call, and audit writes that themselves fail, are not recorded. If the audit read fails, the digest sends "Could not check model failures" instead of staying silent. The section is trimmed so the whole message stays under Telegram's 4096-character limit.
+
+## Owner gate for dashboard pages
+
+`app/(app)/layout.tsx` calls `requireOwner()` and returns a 404 (`notFound()`) for a signed-in non-owner or when the owner id is not configured. Every page under `app/(app)` reads with the service role, and the proxy only checks that *a* session exists. The login page and OAuth routes live outside `app/(app)`, so they are not gated. API routes are not covered by the layout.
+
+## Known limits
+
+- The owner-override marker is plain text in `ab_reasoning` and is recognised regardless of who wrote it. Prod had 0 such markers at ship (2026-12-07). Structured provenance (a column or table) is deferred.
+- The chat route reports `kept_override` and `kept_unclear` when a reply does not change the card, and `changed` when the card moved during the call.
 
 ## Tests
 
