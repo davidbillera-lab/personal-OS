@@ -26,6 +26,11 @@ import { appendOverride, canOverride, effectiveVerdict, overrideInfo, combineBoa
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
 // Never throws on refusal: Next redacts thrown server-action errors in production.
 const NOT_AUTHORIZED = { ok: false as const, error: 'Not authorized' }
+// A dump's project comes from the dump row, not the caller. Global dumps (no project) also live on the inbox.
+function revalidateDumpPaths(dumpProjectId: string | null, callerProjectId: string) {
+  revalidatePath(`/projects/${dumpProjectId ?? callerProjectId}`)
+  if (!dumpProjectId) revalidatePath('/inbox')
+}
 const WRONG_PROJECT = 'That dump belongs to a different project'
 async function isOwner(): Promise<boolean> {
   try {
@@ -83,7 +88,7 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     .eq('id', dumpId).eq('updated_at', dump.updated_at).select('updated_at').maybeSingle()
   if (saveErr) return { error: `Verdict not saved (${saveErr.message}). Run the board again.` }
   if (!saved) return { error: 'The card changed while the board ran, so this result was not saved. Refresh and run it again if you still want it.' }
-  revalidatePath(`/projects/${projectId}`)
+  revalidateDumpPaths(dump.project_id, projectId)
   return { verdict, reasoning, updated_at: saved.updated_at as string }
 }
 
@@ -106,8 +111,9 @@ export async function overrideAbToKeep(input: { dumpId: string; projectId: strin
     return { ok: false as const, error }
   }
   const { data: dump } = await supabase.from('brain_dumps')
-    .select('id, ab_verdict, ab_reasoning, updated_at').eq('id', input.dumpId).maybeSingle()
+    .select('id, project_id, ab_verdict, ab_reasoning, updated_at').eq('id', input.dumpId).maybeSingle()
   if (!dump) return refuse('Dump not found')
+  if (dump.project_id && dump.project_id !== input.projectId) return refuse(WRONG_PROJECT)
   if (dump.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
   if (!canOverride(dump)) return refuse('Only a KILL or an unclear board result can be overridden, once')
   const { data: updated, error } = await supabase.from('brain_dumps')
@@ -116,7 +122,7 @@ export async function overrideAbToKeep(input: { dumpId: string; projectId: strin
     .select('ab_verdict, ab_reasoning, updated_at').maybeSingle()
   if (error || !updated) return refuse(error ? `Update failed: ${error.message}` : CONFLICT_MESSAGE)
   await recordOwnerAudit(supabase, { tool, ok: true, request_id: null, detail: { brain_dump_id: dump.id, original_verdict: dump.ab_verdict } })
-  revalidatePath(`/projects/${input.projectId}`)
+  revalidateDumpPaths(dump.project_id, input.projectId)
   return { ok: true as const, ab_reasoning: updated.ab_reasoning as string, updated_at: updated.updated_at as string }
 }
 
@@ -124,9 +130,10 @@ export async function generateSpec(dumpId: string, projectId: string, claudeMd: 
   if (!(await isOwner())) return NOT_AUTHORIZED
   const supabase = createAdminSupabaseClient()
   const { data: dump } = await supabase.from('brain_dumps')
-    .select('raw_text, classified_type, ai_summary, ab_verdict, ab_reasoning')
+    .select('raw_text, classified_type, ai_summary, ab_verdict, ab_reasoning, project_id')
     .eq('id', dumpId).single()
   if (!dump) return { error: 'Dump not found' }
+  if (dump.project_id && dump.project_id !== projectId) return { error: WRONG_PROJECT }
   const system = `You are a technical spec writer for an AI-native operator. Write a concise, context-loaded implementation spec.
 
 The spec must include:

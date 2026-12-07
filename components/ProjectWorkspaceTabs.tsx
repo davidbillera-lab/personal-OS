@@ -615,6 +615,7 @@ function DumpCard({
   const [abError, setAbError] = useState<string | null>(null)
   const [version, setVersion] = useState(dump.updated_at)
   const [isPendingOverride, startOverride] = useTransition()
+  const router = useRouter()
   const [specError, setSpecError] = useState<string | null>(null)
   const [specDone, setSpecDone] = useState(false)
 
@@ -624,6 +625,7 @@ function DumpCard({
       const res = await runAdvisoryBoard(dump.id, project.id)
       if ('error' in res) {
         setAbError(res.error ?? 'Advisory Board failed')
+        router.refresh() // the card may have changed under us; reload so a retry uses the current version
       } else {
         setAbVerdict(res.verdict)
         setAbReasoning(res.reasoning)
@@ -641,6 +643,7 @@ function DumpCard({
         setVersion(res.updated_at)
       } else {
         setAbError(res.error)
+        router.refresh()
       }
     })
   }
@@ -718,7 +721,7 @@ function DumpCard({
             disabled={isPendingAB}
             className="rounded border border-white/10 px-3 py-1 text-[11px] text-gray-400 hover:text-white hover:border-white/30 disabled:opacity-40"
           >
-            {isPendingAB ? 'Running…' : 'Re-run Advisory Board'}
+            {isPendingAB ? 'Running…' : effective === 'unclear' ? 'Run again' : 'Re-run Advisory Board'}
           </button>
         )}
 
@@ -1475,7 +1478,7 @@ export function ProjectWorkspaceTabs({
               ) : (
                 brainDumps.map(dump => (
                   <DumpCard
-                    key={dump.id}
+                    key={`${dump.id}:${dump.updated_at}`}
                     dump={dump}
                     project={project}
                     claudeMd={claudeMd}

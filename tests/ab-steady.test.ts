@@ -54,7 +54,7 @@ describe('unreadable board replies are unclear, never keep', () => {
     st.db = { from: () => b }
     return { updates }
   }
-  const mkRow = () => ({ id: 'd', raw_text: 't', classified_type: null, ai_summary: null, name: 'P', stage: 's', project_id: null, updated_at: 'v1', ab_verdict: null, ab_reasoning: null })
+  const mkRow = (): Record<string, unknown> => ({ id: 'd', raw_text: 't', classified_type: null, ai_summary: null, name: 'P', stage: 's', project_id: null, updated_at: 'v1', ab_verdict: null, ab_reasoning: null })
 
   it('runAdvisoryBoard runs the board twice and stores a disagreement as unclear, never keep', async () => {
     const row = mkRow(); const { updates } = boardDb(row)
@@ -67,7 +67,7 @@ describe('unreadable board replies are unclear, never keep', () => {
     expect(res).toMatchObject({ verdict: 'pending', updated_at: 'v2' })
   })
   it('a decision saved while the board ran is not overwritten', async () => {
-    const row = mkRow(); boardDb(row)
+    const row = mkRow() as Record<string, unknown>; boardDb(row)
     route.mockReset()
     route.mockImplementation(async () => { row.updated_at = 'v-override'; row.ab_verdict = 'kill'; row.ab_reasoning = appendOverride('x'); return { text: '{"verdict":"kill","reasoning":"no"}' } })
     const res = await runAdvisoryBoard('d', 'p')

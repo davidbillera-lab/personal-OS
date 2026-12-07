@@ -22,7 +22,7 @@ Storage uses existing columns only. The board's `ab_verdict` and the reasoning t
 Invariants:
 - One shared function, `effectiveVerdict` (`lib/ab-verdict.ts`), decides what a card counts as. Every reader uses it: the Generate Spec button, the card label, the graph label, and the verdict text passed into the spec and suggestions prompts.
 - An override only applies to a KILL or a "board unclear" result. It is refused for KEEP, an unrun dump, or one already overridden.
-- Owner-only (`isOwner()`), compare-and-set on `brain_dumps.updated_at` (the 001 trigger bumps it), and one `mcp_audit_log` row via `recordOwnerAudit` (ok or refused).
+- Owner-only (`isOwner()`), compare-and-set on `brain_dumps.updated_at` (the 001 trigger bumps it), and one `mcp_audit_log` row via `recordOwnerAudit` (ok or refused). The audit row is best effort and written after, separately from, the update, so a failed audit write can leave a saved override without a row. The override action, board run and spec generator take the project from the dump row and refuse a caller whose project id differs (a global dump with no project keeps working, and also revalidates the inbox). Only a KILL or unclear result counts as overridden: the marker text on a plain KEEP is ignored.
 - Model text cannot fake an override: any `[OVERRIDE` in board output is neutralised before it is stored.
 - The card shows both: the original verdict and reasoning stay visible, with the override line beside them.
 
