@@ -147,6 +147,8 @@ function QcReport({ notes }: { notes: string }) {
   )
 }
 
+const QC_BLURB = 'Independent review of the finished build. It reports findings and does not build or change anything.'
+
 // Reviews the agent's PR diff on the server; nothing to paste. A re-run keeps loop detection.
 function PrCodexQC({ taskId, projectId, prUrl, qcStatus }: { taskId: string; projectId: string; prUrl: string; qcStatus?: CodexQcStatus | null }) {
   const [isPending, startTransition] = useTransition()
@@ -165,6 +167,7 @@ function PrCodexQC({ taskId, projectId, prUrl, qcStatus }: { taskId: string; pro
 
   return (
     <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2">
+      <p className="text-[11px] text-gray-400">{QC_BLURB}</p>
       <button
         onClick={handleRun}
         disabled={isPending || qcStatus === 'loop_detected'}
@@ -222,6 +225,7 @@ function CodexQCForm({ taskId, projectId, currentQcStatus }: { taskId: string; p
       <p className="text-[10px] text-gray-500 uppercase tracking-wide">
         {isRerun ? 'Re-run Codex QC' : 'Codex QC'}
       </p>
+      <p className="text-[11px] text-gray-400">{QC_BLURB}</p>
       <textarea
         value={diff}
         onChange={e => setDiff(e.target.value)}
@@ -766,6 +770,14 @@ function DumpCard({
 
 // ─── Send to agent + linked request status ───────────────────────────────────
 
+// None of these start on send: the row is only queued (see ROUTES in lib/task-request.ts). A cloud build starts
+// when a Hermes plan is approved with "Claude (cloud)", not from this dropdown.
+const ROUTE_WAIT_NOTE: Record<TaskRoute, string> = {
+  hermes_plan: ': waits for a plan',
+  codex: ': waits for Codex to pick it up',
+  claude: ': waits for Claude to pick it up',
+}
+
 function SendToAgentControl({ taskId, projectId }: { taskId: string; projectId: string }) {
   const [route, setRoute] = useState<TaskRoute>('hermes_plan')
   const [isPending, startSend] = useTransition()
@@ -790,7 +802,7 @@ function SendToAgentControl({ taskId, projectId }: { taskId: string; projectId: 
           aria-label="Who works this task"
           className="rounded border border-white/10 bg-black/30 px-2 py-1 text-[11px] text-gray-300"
         >
-          {TASK_ROUTES.map(r => <option key={r} value={r}>{ROUTE_LABELS[r]}</option>)}
+          {TASK_ROUTES.map(r => <option key={r} value={r}>{ROUTE_LABELS[r]}{ROUTE_WAIT_NOTE[r]}</option>)}
         </select>
         <button
           onClick={handleSend}
@@ -803,7 +815,7 @@ function SendToAgentControl({ taskId, projectId }: { taskId: string; projectId: 
       {message && (
         <p className={`text-[11px] rounded px-2 py-1 ${message.kind === 'error' ? 'text-red-400 bg-red-900/20' : 'text-yellow-300 bg-yellow-900/20'}`}>
           {message.text}
-          {message.requestId && <> <a href={`/queue#${message.requestId}`} className="underline">Open in queue</a></>}
+          {message.requestId && <> <a href={`/queue#${message.requestId}`} className="font-medium underline underline-offset-2">Open in queue</a></>}
         </p>
       )}
     </div>
@@ -1025,7 +1037,7 @@ function LinkedRequestPanel({ request, projectId }: { request: LinkedRequest; pr
         </span>
         <span className="text-[11px] text-gray-200">{requestStatusLine(request)}</span>
         {request.assigned_to && <span className="text-[10px] text-gray-500">worker: {request.assigned_to}</span>}
-        <a href={`/queue#${request.id}`} className="ml-auto text-[11px] text-blue-400 hover:text-blue-300">Open in queue →</a>
+        <a href={`/queue#${request.id}`} className="ml-auto rounded border border-blue-400/40 bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-300 underline underline-offset-2 hover:bg-blue-500/20 hover:text-blue-200">Open in queue →</a>
       </div>
       {request.status !== 'blocked' && !FINISHED_STATUSES.includes(request.status) && request.latest_progress && (
         <p className="text-[11px] text-gray-400">{request.latest_progress}</p>
