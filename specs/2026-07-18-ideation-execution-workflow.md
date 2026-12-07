@@ -8,7 +8,9 @@
 
 ## The one-line version
 
-**Ideate in Hermes. Execute in Claude Code. Each one attacks the other's work before it ships. Mission Control and the repos are the only source of truth.**
+**Ideate in Hermes. Execute in Claude Code by default, or in Hermes for a bounded task under outside-model execution. Each one attacks the other's work before it ships. Mission Control and the repos are the only source of truth.**
+
+*Updated 2026-12-06: Hermes may also build (see "Hermes as builder" below and `decisions.md` 2026-12-06).*
 
 ---
 
@@ -16,7 +18,7 @@
 
 | Actor | Job | Access | Cost |
 |---|---|---|---|
-| **Hermes** | Front door: brain-dump capture, concept development, market/model research, DRAFT specs + handoffs | **Read-only** MC (9 tools). Local machine. | Flat-rate (ChatGPT sub) — ideation here is effectively free |
+| **Hermes** | Front door: brain-dump capture, concept development, market/model research, DRAFT specs + handoffs. Since 2026-12-06 also builds bounded tasks under outside-model execution (branch + PR only) | **Read-only** MC (9 tools). Local machine. | Flat-rate (ChatGPT sub) — ideation here is effectively free |
 | **Claude Code** | Repo-aware execution, spec validation, ALL persistence, MC writes | Full MC. Reads the actual codebase. | Opus/metered — reserve for work that needs the repo |
 | **Codex** | Independent QC on protected or architecturally important work | Repo | Second opinion only |
 | **MC + repos** | **Source of truth. Always.** | — | — |
@@ -129,7 +131,7 @@ A Hermes spec that is not persisted by Claude Code **does not exist**. Treat an 
 | Extended brainstorm, multi-round design, long docs, screenshots | **Hermes Desktop / dashboard** | Handles length + attachments; flat-rate |
 | **Greenfield idea, no repo yet** | **Hermes — genuinely ideal** | Nothing to be unmoored from |
 | **Spec for a change to an EXISTING codebase** | **Hermes drafts intent → Claude Code validates** | A spec written blind to the code will spec things that already exist or conflict |
-| Implementation, refactor, debugging | **Claude Code, fresh project window** | Needs the repo |
+| Implementation, refactor, debugging | **Claude Code, fresh project window** (default). **Hermes** for a bounded task under outside-model execution | Needs the repo |
 | Anything touching VZT or a protected repo | **Claude Code + Codex QC** | Protection level is Medium; escalates before first paying tenant |
 
 **The middle rows are the important ones.** A Hermes spec for existing code is a **draft of intent**, never a final spec, until Claude Code has read the actual files. Real example: the ambient-layer spec was only correct because Claude Code could read `lib/mcp-tools.ts` and discover a fully-built read-scope layer that was dormant. Specced blind, it would have proposed building something that already existed.
@@ -174,6 +176,12 @@ The execution model is chosen **per task, not permanently assigned by platform**
 - **David makes the final approve / modify / reject call.**
 - **Claude Code alone performs final GitHub + Mission Control persistence.**
 
+**Hermes as builder (added 2026-12-06):** Hermes is an approved outside-model executor, so every rule above applies to it. In addition:
+- It works in its **own worktree** on its own branch, never in a checkout another agent is using. On 2026-12-06 its uncommitted files in the shared FlipRadar checkout were swept into a production `railway up` and broke the build.
+- It opens PRs. It never merges, never deploys (`railway up`, `vercel deploy`, `supabase functions deploy`), and its MC access stays read-only.
+- Claude Code's secret-read hook does **not** cover Hermes, and abliterated/uncensored profiles have no refusal training. Credential safety there depends on limiting the profile's file, shell and credential access, not on wording in briefs.
+- Builder scope widens on track record, by the operator, deliberately (`decisions.md` 2026-07-12).
+
 **Ownership:** models perform work; they do not own project state. Git repos + Mission Control remain the only durable sources of truth.
 
 ### Persistence resilience — branch-push always, canonical review never bends
@@ -196,7 +204,7 @@ Persisting to GitHub + MC is a *mechanical* task, not an intelligence task — i
 These protect what the last several months of Mission Control work bought. Violating any of them is a stop-and-flag event, not a judgment call.
 
 1. **MC + repos are the source of truth. Hermes stores nothing durable.** There is no "projects" section in Hermes and there should not be. Hermes's internal workspace concept is NOT an MC portfolio project — never conflate them.
-2. **Hermes stays read-only.** It does not request, accumulate, or route around write access. Credential friction is working as designed (`decisions.md` 2026-07-12). Access is revisited on track record, by the operator, deliberately.
+2. **Hermes stays read-only on MC.** It does not request, accumulate, or route around MC write access. Building code on a branch and opening a PR under outside-model execution is allowed; merging, deploying and MC persistence are not. Credential friction is working as designed (`decisions.md` 2026-07-12). Access is revisited on track record, by the operator, deliberately.
 3. **Use the existing skills and formats.** `davids-way`, `handoff`, `spec-writer`, `dynamic-workflow`, `advisoryboard`, `kill-criteria-examiner`. Do not build parallel versions.
 4. **Every new project gets `CLAUDE.md`, `kill-criteria.md`, and `decisions.md` from day one.** No exceptions.
 5. **Kill criteria get evaluated before build starts** — functionality, efficiency, scalability, time-to-revenue. Ideas that fail get killed, not rescued. Say so plainly.

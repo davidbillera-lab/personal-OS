@@ -1117,3 +1117,16 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** the override lives in free text (a re-run clears it), and the digest is daily, not instant. Calls outside Mission Control are not covered.
 
 **Made by:** David's friction list, built by Claude.
+
+## 2026-12-06 - Hermes may build (outside-model execution lane)
+
+**Decision:** Hermes is now an approved builder for bounded tasks, under the existing "outside-model execution" rules (`specs/2026-07-18-ideation-execution-workflow.md`): its own worktree and branch, PRs only, no merge, no deploy, MC access stays read-only. Claude Code reviews and owns the result, Codex QCs where required, David makes the final call, and Claude Code alone persists to main + MC. The canonical workflow (vault `fb27cf0d`), the `davids-rules` skill and the Hermes agent card (vault `cfe3faff`) are updated to match. First task: FlipRadar's built-in scrapers replacing the paid Apify actors (brief: vault `3d90c08a`), on the profile David calls "DeepSeek Abliterated".
+
+**Reasoning:**
+- David is already using Hermes to build the Apify replacement (PR #42 merged). The 2026-07-16 "NOT a peer builder" role no longer matched practice, and stale rules get followed.
+- The outside-model lane already had the right guardrails, so this extends who may use it rather than adding a new process.
+- Same-day evidence for the worktree rule: Hermes's uncommitted files in the shared FlipRadar checkout were swept into a production `railway up` and broke the build (no outage; the old deploy kept serving).
+
+**Trade-off:** Claude Code's secret-read hook does not cover Hermes, and an abliterated profile has no refusal training, so credential safety on that lane depends on limiting the profile's file, shell and credential access. Every Hermes PR also needs a Claude Code review before merge.
+
+**Made by:** David ("update the workflow rule and decisions.md"), written by Claude.
