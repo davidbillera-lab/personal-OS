@@ -31,7 +31,7 @@ async function run(existing: Row, reply: string, opts: { owner?: boolean; during
     },
     then: (res: (v: unknown) => void) => res({ data: [], error: null }),
   }
-  st.db = { from: () => b }
+  st.db = { from: vi.fn(() => b) }
   create.mockImplementation(async () => { opts.duringModel?.(row); return { content: [{ type: 'text', text: reply }], usage: { input_tokens: 1, output_tokens: 1 } } })
   const req = new Request('http://x', { method: 'POST', body: JSON.stringify({ brain_dump_id: 'd', user_message: 'what about X?' }) })
   const res = await POST(req as never)
@@ -73,11 +73,13 @@ describe('chat follow-up and the stored verdict', () => {
     expect(r.body.content).toContain('Kill it.')
     expect(r.body.verdict_status).toBe('not_saved')
   })
-  it('B4: a non-owner gets the reply and nothing is written', async () => {
+  it('B4: a non-owner gets 403 before any read, model call or write', async () => {
+    create.mockClear()
     const r = await run({ ab_verdict: 'keep', ab_reasoning: 'ok' }, '**Agreed Recommendation:** Kill it.', { owner: false })
-    expect(r.res.status).toBe(200)
-    expect(r.body.content).toContain('Kill it.')
+    expect(r.res.status).toBe(403)
+    expect(r.body).toEqual({ error: 'Owner only' })
+    expect(create).not.toHaveBeenCalled()
     expect(r.updates).toEqual([])
-    expect(r.body.verdict_status).toBe('skipped')
+    expect((st.db as { from: ReturnType<typeof vi.fn> }).from).not.toHaveBeenCalled()
   })
 })

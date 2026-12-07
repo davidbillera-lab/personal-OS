@@ -31,6 +31,9 @@ describe('unreadable board replies are unclear, never keep', () => {
     ['**Agreed Recommendation:** Keep-alive caching is the plan.', 'pending'],
     ['**Agreed Recommendation:**\nKILL', 'pending'],
     ['**Agreed Recommendation:**   \n', 'pending'],
+    ['Earlier, **Agreed Recommendation:** KEEP was provisional.\n\n**Agreed Recommendation:** KILL. No buyer demand.', 'kill'],
+    ['**Agreed Recommendation:** KEEP.\n\n**Agreed Recommendation:** KILL.', 'pending'],
+    ['Earlier, **Agreed Recommendation:** KEEP was provisional.', 'pending'],
   ])('chat recommendation %j', (text, want) => expect(parseChatRecommendation(text).verdict).toBe(want))
 
   it('a keep marker on a plain KEEP is not an override', () => {

@@ -58,6 +58,8 @@ async function isOwner(): Promise<boolean> {
 
 export async function POST(req: NextRequest) {
   const denied = await requireUser(); if (denied) return denied
+  // Owner-only before any read, model call or write: a signed-in non-owner must not reach private dumps or spend credits.
+  if (!(await isOwner())) return NextResponse.json({ error: 'Owner only' }, { status: 403 })
   try {
     const { brain_dump_id, user_message, rerun } = await req.json() as {
       brain_dump_id: string
@@ -173,11 +175,11 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
 
     // Parse verdict from "Agreed Recommendation:" line
     const { verdict, reasoning } = parseChatRecommendation(content)
-    // Only the owner's chat can change the stored decision, and only if the card is unchanged since it was read
+    // The chat may change the stored decision only if the card is unchanged since it was read
     // (compare-and-set on updated_at, so a decision saved during the model call, e.g. an override, is never overwritten).
     // verdict_status: saved | skipped (intentionally left alone) | changed (card changed meanwhile) | not_saved (write failed).
     let verdict_status: 'saved' | 'skipped' | 'changed' | 'not_saved' = 'skipped'
-    const write = (await isOwner()) ? chatVerdictWrite(dump, { verdict, reasoning }) : null
+    const write = chatVerdictWrite(dump, { verdict, reasoning })
     if (write) {
       const { data: saved, error: saveErr } = await supabase
         .from('brain_dumps')

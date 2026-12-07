@@ -59,9 +59,11 @@ export function parseBoardJson(text: string): ParsedBoard {
 }
 
 // Chat reply: only an explicit KEEP or KILL at the START of the "**Agreed Recommendation:**" line (same line as the heading)
-// counts. Anything else (missing line, empty heading, "Defer...", "Conditional...", a decision word on a later line) is unclear.
+// counts, and only if exactly ONE line starts with that heading. Anything else (missing or repeated heading line, empty heading,
+// "Defer...", "Conditional...", a decision word on a later line, an inline mention mid-sentence) is unclear.
 export function parseChatRecommendation(content: string): ParsedBoard {
-  const line = content.match(/\*\*Agreed Recommendation:\*\*[ \t]*(.*)/i)?.[1]
+  const lines = [...content.matchAll(/^[ \t]*\*\*Agreed Recommendation:\*\*[ \t]*(.*)$/gim)]
+  const line = lines.length === 1 ? lines[0][1] : undefined
   const word = line?.match(/^[\s*_"'`(\[]*(keep|kill)(?=$|[\s,.:;!*_"')\]])/i)?.[1]
   if (!line || !word) return { verdict: 'pending', reasoning: unclearReasoning(content) }
   return { verdict: word.toLowerCase() as 'keep' | 'kill', reasoning: neutralize(line) }
