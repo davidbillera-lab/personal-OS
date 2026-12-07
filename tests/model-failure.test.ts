@@ -65,6 +65,24 @@ describe('model-call failures, per attempt', () => {
     expect(d2.audit).toEqual([])
   })
 
+  it('a real failure before the caller cancels is still recorded; the cancelled attempt is not', async () => {
+    const ac = new AbortController()
+    anth.mockReset()
+    anth.mockRejectedValueOnce(apiErr(429)).mockImplementationOnce(async () => { ac.abort(); throw new Error('aborted') })
+    const d = db()
+    await expect(routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'x', signal: ac.signal, supabase: d.client })).rejects.toThrow()
+    expect(d.audit.map(r => [r.tool, detail(r).model, detail(r).category])).toEqual([['model_call_failed', 'claude-sonnet-4-6', 'rate_limit']])
+  })
+
+  it('a hung audit write does not hold up a rescued answer', async () => {
+    anth.mockReset(); anth.mockRejectedValueOnce(apiErr(500)).mockResolvedValueOnce(ok)
+    const hung = { from: () => ({ insert: () => new Promise(() => {}) }) } as never
+    const t0 = Date.now()
+    const res = await routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'x', supabase: hung })
+    expect(res.text).toBe('ok')
+    expect(Date.now() - t0).toBeLessThan(3000)
+  })
+
   it('classifies errors', () => {
     expect([401, 403, 429, 408, 500, 404].map(s => errorCategory(apiErr(s)))).toEqual(['auth', 'auth', 'rate_limit', 'timeout', 'http_5xx', 'http_4xx'])
     expect(errorCategory(new Error('request timed out'))).toBe('timeout')
@@ -90,7 +108,8 @@ describe('the digest', () => {
     const s = await readModelFailures(readDb({ model_call_failed: [r('m1', 'auth')], model_fallback_used: [r('m2', 'rate_limit'), r('m2', 'rate_limit')] }, { model_fallback_used: 450 }))
     const text = buildModelFailureSection(s!)!
     expect(text).toContain('1 failed: m1 auth x1')
-    expect(text).toContain('450 failed, but another model answered: m2 rate_limit x2')
+    expect(text).toContain('450 failed, but another model answered: m2 rate_limit x2 (breakdown from the latest 2)')
+    expect(text).not.toContain('1 failed: m1 auth x1 (breakdown')
     expect(buildModelFailureSection({ failed: [], failedCount: 0, rescued: [], rescuedCount: 0 })).toBeNull()
     expect(buildProjectDigest([])).toBeNull()
   })
@@ -107,5 +126,19 @@ describe('the digest', () => {
     const section = 's'.repeat(3000)
     expect(combineDigest(project, section)!.length).toBeLessThanOrEqual(4096)
     expect(combineDigest(null, section)!.length).toBeLessThanOrEqual(4096)
+    expect(combineDigest('p'.repeat(9000), null)!.length).toBeLessThanOrEqual(4096)
+  })
+
+  it('a huge project section never cuts the model section or the could-not-check warning', () => {
+    const project = 'p'.repeat(9000)
+    for (const section of [MODEL_CHECK_FAILED_TEXT, `🤖 MODEL CALLS (last 24h, best effort)
+• 3 failed: m1 auth x3`]) {
+      const out = combineDigest(project, section)!
+      expect(out.length).toBeLessThanOrEqual(4096)
+      expect(out.endsWith(`
+
+${section}`)).toBe(true)
+      expect(out).toContain('…(trimmed)')
+    }
   })
 })
