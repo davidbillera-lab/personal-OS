@@ -1,5 +1,6 @@
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { QueueAutoRefresh } from '@/components/QueueAutoRefresh'
+import { QueueScrollToAnchor } from '@/components/QueueScrollToAnchor'
 import { OwnerRequestActions } from '@/components/queue/OwnerRequestActions'
 import { ownerActionAvailability, type OwnerRequestRow } from '@/lib/owner-requests'
 
@@ -27,7 +28,12 @@ interface McRequest {
   workspace_ref: string | null
   reviewed_sha: string | null
   attempt_id: string | null
+  plan: string | null
 }
+
+// Written at send time (lib/task-request.ts); stale once a plan exists, so hide it at display time.
+const WAITING_FOR_PLAN = /waiting for hermes to plan/i
+const hasPlan = (r: McRequest) => !!r.plan && r.plan.trim() !== ''
 
 const statusColors: Record<string, string> = {
   submitted: 'bg-slate-100 text-slate-600',
@@ -64,9 +70,10 @@ const TERMINAL = '(completed,failed,cancelled)'
 function RequestCard({ req, projectName }: { req: McRequest; projectName: string | null }) {
   const isBlocked = req.status === 'blocked' || !!req.blocker
   const title = req.title ?? req.request_text.slice(0, 80)
+  const progress = hasPlan(req) && req.latest_progress && WAITING_FOR_PLAN.test(req.latest_progress) ? null : req.latest_progress
 
   return (
-    <div id={req.id} className="scroll-mt-4 rounded-lg border border-border bg-card px-4 py-3 flex flex-col gap-1.5 target:ring-2 target:ring-blue-400">
+    <div id={req.id} className="scroll-mt-20 rounded-lg border border-border bg-card px-4 py-3 flex flex-col gap-1.5 target:border-blue-500 target:bg-blue-50 target:shadow-lg target:ring-4 target:ring-blue-400/60 dark:target:bg-blue-950/40">
       <div className="flex items-center gap-2 flex-wrap">
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${statusColors[req.status] ?? 'bg-slate-100 text-slate-600'}`}>
           {req.status.replace(/_/g, ' ')}
@@ -88,11 +95,11 @@ function RequestCard({ req, projectName }: { req: McRequest; projectName: string
       <p className="text-[11px] font-semibold text-foreground">{title}</p>
       <p className="text-[11px] text-muted-foreground leading-snug">{req.request_text}</p>
 
-      {(req.phase || req.latest_progress) && (
+      {(req.phase || progress) && (
         <p className="text-[11px] text-foreground/80">
           {req.phase && <span className="font-medium">{req.phase}</span>}
-          {req.phase && req.latest_progress && ' — '}
-          {req.latest_progress}
+          {req.phase && progress && ' — '}
+          {progress}
         </p>
       )}
 
@@ -169,6 +176,7 @@ export default async function QueuePage() {
 
   return (
     <div className="flex flex-col gap-6">
+      <QueueScrollToAnchor />
       <div className="flex items-center gap-3">
         <h1 className="text-2xl font-bold tracking-tight">Request Queue</h1>
         <QueueAutoRefresh />
