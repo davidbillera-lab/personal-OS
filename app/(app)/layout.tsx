@@ -1,6 +1,14 @@
+import { notFound } from 'next/navigation'
 import Nav from '@/components/Nav'
+import { requireOwner } from '@/lib/owner'
 
-export default function AppLayout({ children }: { children: React.ReactNode }) {
+export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  // Every dashboard page reads with the service role, so a signed-in non-owner must not render any of them.
+  try {
+    await requireOwner()
+  } catch {
+    notFound()
+  }
   return (
     <div className="min-h-screen flex flex-col bg-[oklch(0.13_0.012_265)]">
       {/* Subtle top-right ambient glow */}
