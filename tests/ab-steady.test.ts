@@ -27,6 +27,8 @@ describe('unreadable board replies are unclear, never keep', () => {
     ['**Agreed Recommendation:** Keep it; don\'t kill it.', 'keep'],
     ['**Agreed Recommendation:** **KILL** - no path to revenue', 'kill'],
     ['**Agreed Recommendation:** Conditional keep, if X.', 'pending'],
+    ['**Agreed Recommendation:** KEEP, but only if X.', 'keep'],
+    ['**Agreed Recommendation:** Keep-alive caching is the plan.', 'pending'],
     ['**Agreed Recommendation:**\nKILL', 'pending'],
     ['**Agreed Recommendation:**   \n', 'pending'],
   ])('chat recommendation %j', (text, want) => expect(parseChatRecommendation(text).verdict).toBe(want))

@@ -42,7 +42,7 @@ CRITICAL FORMAT RULES — follow exactly, no deviation:
 **Friend**
 [Friend's response here]
 
-**Agreed Recommendation:** [one sentence verdict — keep, kill, or conditional]
+**Agreed Recommendation:** [one sentence. It MUST start with exactly KEEP or KILL, then any conditions, e.g. "KEEP, but only if ..."]
 
 - Do NOT use ### headers. Do NOT use "Partner:" with a colon on the same line as text. ONLY use **Name** on its own line.
 - Always include all four personas and the Agreed Recommendation in every response.`
@@ -116,7 +116,7 @@ export async function POST(req: NextRequest) {
 **Friend**
 [response]
 
-**Agreed Recommendation:** [one sentence]`
+**Agreed Recommendation:** [one sentence that starts with exactly KEEP or KILL, then any conditions]`
 
     const dumpContext = `${FORMAT_REMINDER}
 

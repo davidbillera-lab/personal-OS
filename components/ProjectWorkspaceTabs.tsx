@@ -625,7 +625,6 @@ function DumpCard({
       const res = await runAdvisoryBoard(dump.id, project.id)
       if ('error' in res) {
         setAbError(res.error ?? 'Advisory Board failed')
-        router.refresh() // the card may have changed under us; reload so a retry uses the current version
       } else {
         setAbVerdict(res.verdict)
         setAbReasoning(res.reasoning)
@@ -643,7 +642,6 @@ function DumpCard({
         setVersion(res.updated_at)
       } else {
         setAbError(res.error)
-        router.refresh()
       }
     })
   }
@@ -751,7 +749,12 @@ function DumpCard({
       </div>
 
       {abError && (
-        <p className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">AB error: {abError}</p>
+        <p className="text-[11px] text-red-400 bg-red-900/20 rounded px-2 py-1">
+          AB error: {abError}
+          {/changed/i.test(abError) && (
+            <button onClick={() => router.refresh()} className="ml-2 underline text-red-200 hover:text-white">Refresh</button>
+          )}
+        </p>
       )}
 
       {specError && (

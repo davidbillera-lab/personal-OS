@@ -62,7 +62,7 @@ export function parseBoardJson(text: string): ParsedBoard {
 // counts. Anything else (missing line, empty heading, "Defer...", "Conditional...", a decision word on a later line) is unclear.
 export function parseChatRecommendation(content: string): ParsedBoard {
   const line = content.match(/\*\*Agreed Recommendation:\*\*[ \t]*(.*)/i)?.[1]
-  const word = line?.match(/^[\s*_"'`(\[]*(keep|kill)\b/i)?.[1]
+  const word = line?.match(/^[\s*_"'`(\[]*(keep|kill)(?=$|[\s,.:;!*_"')\]])/i)?.[1]
   if (!line || !word) return { verdict: 'pending', reasoning: unclearReasoning(content) }
   return { verdict: word.toLowerCase() as 'keep' | 'kill', reasoning: neutralize(line) }
 }
