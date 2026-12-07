@@ -62,6 +62,14 @@ export function parseChatRecommendation(content: string): ParsedBoard {
   return { verdict: line.toLowerCase().includes('kill') ? 'kill' : 'keep', reasoning: neutralize(line) }
 }
 
+// What a chat follow-up may write to the dump. null = leave the stored verdict alone: an owner override
+// survives chat (only a runAdvisoryBoard re-run clears it), and an unclear chat reply never overwrites a readable keep/kill.
+export function chatVerdictWrite(existing: DumpAb, parsed: ParsedBoard): ParsedBoard | null {
+  if (overrideInfo(existing)) return null
+  if (parsed.verdict === 'pending' && (existing.ab_verdict === 'keep' || existing.ab_verdict === 'kill')) return null
+  return parsed
+}
+
 // Two board runs on the same text: only an agreeing, readable pair counts. A split or unreadable run is "unclear".
 export function combineBoardRuns(a: ParsedBoard, b: ParsedBoard): ParsedBoard {
   if (a.verdict !== 'pending' && a.verdict === b.verdict) return a

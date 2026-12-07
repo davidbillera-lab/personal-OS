@@ -32,16 +32,16 @@ Not covered: `generateSpec` still does not refuse a KILL on the server (it never
 
 - Temperature is not available. Our SDK (1.14) has no `temperature` parameter, and the API rejects sampling parameters from 2026-10-21 on every model (per the Claude API reference). So we do not send it, and the first version of this change that did was withdrawn.
 - Instead `runAdvisoryBoard` runs the board twice on the same text. Two readable runs that agree keep their verdict. A split, or either run unreadable, is stored as "board unclear" with both reasonings, and the override is available. Cost: two Haiku calls instead of one. Claim: this stops a coin-flip verdict from being treated as a decision; it does not make the board deterministic, and two agreeing runs can still both be wrong.
-- Not covered: the chat path (`/api/advisory-board`) is a multi-turn conversation and runs once. Its only change is that a reply with no "Agreed Recommendation" line is unclear instead of KEEP ("conditional" wording still counts as KEEP, unchanged).
+- Not covered: the chat path (`/api/advisory-board`) is a multi-turn conversation and runs once. A reply with no "Agreed Recommendation" line is unclear instead of KEEP ("conditional" wording still counts as KEEP, unchanged). A chat follow-up never clears an owner override (only a `runAdvisoryBoard` re-run does), and an unclear chat reply never overwrites an existing readable keep/kill.
 - An unreadable reply (bad JSON, a verdict that is neither keep nor kill) is stored as `ab_verdict = 'pending'` with reasoning starting `BOARD UNCLEAR:`, shown as "Board unclear" with the override button. It is never stored as KEEP.
 
 ## Item 13: model-call failures reach the digest
 
-Covered: every call that throws out of `routeTask` (inbox classify and summary, orchestrate, Advisory Board, spec generator, suggestions, project chat, plan drafter, Codex QC, `/api/route-task`, `classify`), and the Advisory Board chat call in `/api/advisory-board`. A caller-initiated abort (its own `AbortSignal`) is not recorded.
+Covered, exactly: (1) a final throw out of `routeTask` (inbox classify and summary, orchestrate, Advisory Board, spec generator, suggestions, project chat, plan drafter, Codex QC, `/api/route-task`, `classify`); (2) a primary-model failure inside `routeTask` that a fallback, escalation or tier-3 partner model rescued, recorded as `model_fallback_used` and listed in the digest as "fallback used"; (3) the Advisory Board chat call in `/api/advisory-board`. A caller-initiated abort (its own `AbortSignal`) is not recorded. If both board runs fail in one click, two rows are written.
 
 Not covered: the cloud builder's own Anthropic client, the dispatcher and local agents, Hermes, and any call made outside Mission Control. A failure while writing the failure record is swallowed (best effort, same as the audit log), so a broken database can still hide a failure.
 
-Mechanism: `recordModelCallFailure` writes one `mcp_audit_log` row (actor `system`, tool `model_call_failed`, ok false, short error text, detail with purpose/model/ids). The daily digest route reads rows from the last 24 hours and adds a "MODEL CALLS FAILED" section (count, by purpose, latest error), which makes the digest worth sending even when no project is failing. The digest runs once a day, so the worst case is a day, plus the usual Telegram delivery caveats.
+Mechanism: `recordModelCallFailure` writes one `mcp_audit_log` row (actor `system`, tool `model_call_failed`, or `model_fallback_used` with ok true for a rescued call, short error text, detail with purpose/model/ids). The daily digest route reads rows from the last 24 hours and adds a "MODEL CALLS FAILED" section (count, by purpose, latest error), which makes the digest worth sending even when no project is failing. The digest runs once a day, so the worst case is a day, plus the usual Telegram delivery caveats.
 
 ## Tests
 

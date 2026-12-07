@@ -104,6 +104,9 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
   const primaryModel = modelOverride ?? TIER_MODEL[complexity_tier]
   const sharedLogFields = { purpose, project_id, task_id, brain_dump_id }
 
+  // A primary failure that another model rescued is still a dead primary: record it (once) so it can't stay silent.
+  const recordRescued = (primaryErr: unknown) => recordModelCallFailure(supabase, { purpose, model: primaryModel, error: primaryErr, project_id, task_id, brain_dump_id, fallback: true })
+
   // Tier 3: race Opus vs GPT-4o in parallel
   if (complexity_tier === 3 && !modelOverride) {
     const [opusResult, gptResult] = await Promise.allSettled([
@@ -124,6 +127,7 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
       throw new Error(`Both tier-3 models failed: ${opusResult.reason}`)
     }
 
+    if (opusResult.status === 'rejected') await recordRescued(opusResult.reason)
     const winnerCost = calcCost(winnerModel, winner.tokens_in, winner.tokens_out)
     await logCost(supabase, { ...sharedLogFields, model: winnerModel, ...winner, cost_usd: winnerCost })
 
@@ -156,6 +160,7 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
       const result = await callModel(prompt, fallbackModel, { system, max_tokens, signal })
       const cost_usd = calcCost(fallbackModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` })
+      await recordRescued(primaryErr)
       return { text: result.text, model: fallbackModel, cost_usd, finish_reason: result.finish_reason }
     } catch (fallbackErr) {
       if (!allow_escalate) throw fallbackErr
@@ -166,6 +171,7 @@ async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
       const result = await callModel(prompt, escalateModel, { system, max_tokens, signal })
       const cost_usd = calcCost(escalateModel, result.tokens_in, result.tokens_out)
       await logCost(supabase, { ...sharedLogFields, model: escalateModel, ...result, cost_usd, purpose: `${purpose}:escalation` })
+      await recordRescued(primaryErr)
       return { text: result.text, model: escalateModel, cost_usd, finish_reason: result.finish_reason }
     }
   }

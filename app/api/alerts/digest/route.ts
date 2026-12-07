@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { buildProjectDigest, type DigestProject } from '@/lib/alerts/digest'
-import { buildModelFailureSection, combineDigest, MODEL_FAILURE_TOOL, MODEL_FAILURE_WINDOW_MS, type ModelFailureRow } from '@/lib/model-failure'
+import { buildModelFailureSection, combineDigest, MODEL_FAILURE_TOOL, MODEL_FALLBACK_TOOL, MODEL_FAILURE_WINDOW_MS, type ModelFailureRow } from '@/lib/model-failure'
 
 export const runtime = 'nodejs'
 
@@ -47,8 +47,8 @@ export async function GET(req: NextRequest) {
   // Model-call failures from the last 24h also make the digest worth sending. A read error here must not hide the project digest.
   const { data: failures, error: failErr } = await supabase
     .from('mcp_audit_log')
-    .select('error, created_at, detail')
-    .eq('tool', MODEL_FAILURE_TOOL)
+    .select('tool, error, created_at, detail')
+    .in('tool', [MODEL_FAILURE_TOOL, MODEL_FALLBACK_TOOL])
     .gte('created_at', new Date(Date.now() - MODEL_FAILURE_WINDOW_MS).toISOString())
     .order('created_at', { ascending: false })
     .limit(200)

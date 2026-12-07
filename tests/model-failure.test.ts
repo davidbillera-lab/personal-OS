@@ -22,6 +22,18 @@ describe('model-call failures', () => {
     expect(d.audit).toEqual([expect.objectContaining({ actor: 'system', tool: 'model_call_failed', ok: false, error: '401 invalid key', detail: expect.objectContaining({ purpose: 'advisory_board', brain_dump_id: 'bd' }) })])
   })
 
+  it('a primary failure rescued by the fallback is recorded once as fallback used, the call still succeeds, and the digest lists it', async () => {
+    call.mockReset()
+    call.mockRejectedValueOnce(new Error('primary down')).mockResolvedValueOnce({ text: 'ok', tokens_in: 1, tokens_out: 1 })
+    const d = db()
+    const res = await routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'spec_generation', supabase: d.client })
+    expect(res.text).toBe('ok')
+    expect(d.audit).toEqual([expect.objectContaining({ tool: 'model_fallback_used', error: 'primary down', detail: expect.objectContaining({ purpose: 'spec_generation' }) })])
+    const section = buildModelFailureSection([{ tool: 'model_fallback_used', error: 'primary down', created_at: 'n', detail: { purpose: 'spec_generation' } }])
+    expect(section).toContain('1 fallback used')
+    expect(section).not.toContain('1 failed')
+  })
+
   it('a caller-initiated abort is not recorded', async () => {
     call.mockRejectedValue(new Error('aborted'))
     const d = db()

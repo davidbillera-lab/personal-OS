@@ -5,7 +5,7 @@ import { calcCost } from '@/lib/models/pricing'
 import { captureToVault } from '@/lib/vault'
 import { requireUser } from '@/lib/api-auth'
 import { cleanEnv } from '@/lib/env-clean'
-import { parseChatRecommendation } from '@/lib/ab-verdict'
+import { chatVerdictWrite, parseChatRecommendation } from '@/lib/ab-verdict'
 import { recordModelCallFailure } from '@/lib/model-failure'
 
 const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
@@ -63,7 +63,7 @@ export async function POST(req: NextRequest) {
 
     const { data: dump } = await supabase
       .from('brain_dumps')
-      .select('raw_text, ai_summary, classified_type, project_id')
+      .select('raw_text, ai_summary, classified_type, project_id, ab_verdict, ab_reasoning')
       .eq('id', brain_dump_id)
       .single()
 
@@ -163,10 +163,13 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
 
     // Parse verdict from "Agreed Recommendation:" line
     const { verdict, reasoning } = parseChatRecommendation(content)
-    await supabase
-      .from('brain_dumps')
-      .update({ ab_verdict: verdict, ab_reasoning: reasoning })
-      .eq('id', brain_dump_id)
+    const write = chatVerdictWrite(dump, { verdict, reasoning })
+    if (write) {
+      await supabase
+        .from('brain_dumps')
+        .update({ ab_verdict: write.verdict, ab_reasoning: write.reasoning })
+        .eq('id', brain_dump_id)
+    }
 
     // Log cost
     const cost_usd = calcCost(MODEL, response.usage.input_tokens, response.usage.output_tokens)
