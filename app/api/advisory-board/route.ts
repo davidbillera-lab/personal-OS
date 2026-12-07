@@ -6,6 +6,7 @@ import { captureToVault } from '@/lib/vault'
 import { requireUser } from '@/lib/api-auth'
 import { cleanEnv } from '@/lib/env-clean'
 import { parseChatRecommendation } from '@/lib/ab-verdict'
+import { recordModelCallFailure } from '@/lib/model-failure'
 
 const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
 const MODEL = 'claude-sonnet-4-6'
@@ -142,6 +143,9 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
       max_tokens: 2048,
       system: SYSTEM_PROMPT,
       messages,
+    }).catch(async (err: unknown) => {
+      await recordModelCallFailure(supabase, { purpose: 'advisory_board_chat', model: MODEL, error: err, project_id: dump.project_id ?? undefined, brain_dump_id })
+      throw err
     })
 
     const content = response.content

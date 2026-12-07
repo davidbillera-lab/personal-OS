@@ -3,6 +3,7 @@ import { callAnthropic } from './anthropic'
 import { callOpenAI } from './openai'
 import { callGemini } from './gemini'
 import { calcCost } from './pricing'
+import { recordModelCallFailure } from '../model-failure'
 
 export type ComplexityTier = 1 | 2 | 3 | 4
 
@@ -76,7 +77,25 @@ export interface RouteTaskInput {
   supabase: SupabaseClient
 }
 
-export async function routeTask(input: RouteTaskInput): Promise<{ text: string; model: string; cost_usd: number; finish_reason?: string }> {
+type RouteResult = { text: string; model: string; cost_usd: number; finish_reason?: string }
+
+// Every caller goes through here, so a throw (after fallback) is recorded once for the daily digest.
+// A caller-initiated abort is a cancellation, not a failure, and is not recorded.
+export async function routeTask(input: RouteTaskInput): Promise<RouteResult> {
+  try {
+    return await routeTaskInner(input)
+  } catch (err) {
+    if (!input.signal?.aborted) {
+      await recordModelCallFailure(input.supabase, {
+        purpose: input.purpose, model: input.model ?? TIER_MODEL[input.complexity_tier], error: err,
+        project_id: input.project_id, task_id: input.task_id, brain_dump_id: input.brain_dump_id,
+      })
+    }
+    throw err
+  }
+}
+
+async function routeTaskInner(input: RouteTaskInput): Promise<RouteResult> {
   const {
     prompt, complexity_tier, purpose, model: modelOverride,
     system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, signal, supabase,
