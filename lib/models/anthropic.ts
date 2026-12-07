@@ -14,15 +14,20 @@ export function mapStopReason(stop: string | null | undefined): 'length' | 'stop
   return stop === 'max_tokens' ? 'length' : 'stop'
 }
 
+// Models known to accept `temperature`. Anything else gets none, rather than risking an API rejection
+// (newer models may refuse sampling parameters; claude-opus-4-7 is unverified here).
+export const TEMPERATURE_MODELS = new Set(['claude-haiku-4-5-20251001', 'claude-sonnet-4-6'])
+
 export async function callAnthropic(
   prompt: string,
   model: string,
-  options?: { system?: string; max_tokens?: number; signal?: AbortSignal }
+  options?: { system?: string; max_tokens?: number; signal?: AbortSignal; temperature?: number }
 ): Promise<AdapterResponse> {
   const response = await client().messages.create({
     model,
     max_tokens: options?.max_tokens ?? 4096,
     system: options?.system,
+    ...(options?.temperature !== undefined && TEMPERATURE_MODELS.has(model) ? { temperature: options.temperature } : {}),
     messages: [{ role: 'user', content: prompt }],
   }, options?.signal ? { signal: options.signal } : undefined)
 

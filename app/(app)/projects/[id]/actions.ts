@@ -21,7 +21,7 @@ import { repoSlug } from '../../../../scripts/lib/clone-target.mjs'
 import { draftPlanForRequest, defaultPlanDraftDeps } from '@/lib/plan-draft'
 import { MC_PLANNER_ACTOR, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import { revalidatePath } from 'next/cache'
-import { appendOverride, canOverride, effectiveVerdict, overrideInfo } from '@/lib/ab-verdict'
+import { appendOverride, canOverride, effectiveVerdict, overrideInfo, parseBoardJson } from '@/lib/ab-verdict'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
 // Never throws on refusal: Next redacts thrown server-action errors in production.
@@ -65,20 +65,13 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
   let result: { text: string; model: string; cost_usd: number }
   try {
     result = await routeTask({
-      prompt, system, complexity_tier: 1, purpose: 'advisory_board',
+      prompt, system, complexity_tier: 1, purpose: 'advisory_board', temperature: 0,
       project_id: projectId, brain_dump_id: dumpId, supabase,
     })
   } catch (err) {
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
-  let verdict: 'keep' | 'kill' = 'keep'
-  let reasoning = ''
-  try {
-    const cleaned = result.text.replace(/^```[a-z]*\n?/m, '').replace(/```$/m, '').trim()
-    const parsed = JSON.parse(cleaned)
-    verdict = (['keep', 'kill'] as const).includes(parsed.verdict) ? parsed.verdict : 'keep'
-    reasoning = parsed.reasoning ?? ''
-  } catch { reasoning = result.text }
+  const { verdict, reasoning } = parseBoardJson(result.text)
   const { data: saved } = await supabase.from('brain_dumps').update({ ab_verdict: verdict, ab_reasoning: reasoning }).eq('id', dumpId).select('updated_at').maybeSingle()
   revalidatePath(`/projects/${projectId}`)
   return { verdict, reasoning, updated_at: (saved?.updated_at as string | undefined) ?? null }

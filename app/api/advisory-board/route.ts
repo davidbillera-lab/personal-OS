@@ -5,6 +5,7 @@ import { calcCost } from '@/lib/models/pricing'
 import { captureToVault } from '@/lib/vault'
 import { requireUser } from '@/lib/api-auth'
 import { cleanEnv } from '@/lib/env-clean'
+import { parseChatRecommendation } from '@/lib/ab-verdict'
 
 const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
 const MODEL = 'claude-sonnet-4-6'
@@ -139,6 +140,7 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     const response = await anthropic.messages.create({
       model: MODEL,
       max_tokens: 2048,
+      temperature: 0, // reduces variance between identical runs; does not guarantee identical verdicts
       system: SYSTEM_PROMPT,
       messages,
     })
@@ -157,12 +159,10 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     }).select('id').single()
 
     // Parse verdict from "Agreed Recommendation:" line
-    const verdictMatch = content.match(/\*\*Agreed Recommendation:\*\*\s*(.+)/i)
-    const rawVerdict = verdictMatch?.[1]?.toLowerCase() ?? ''
-    const verdict: 'keep' | 'kill' = rawVerdict.includes('kill') ? 'kill' : 'keep'
+    const { verdict, reasoning } = parseChatRecommendation(content)
     await supabase
       .from('brain_dumps')
-      .update({ ab_verdict: verdict, ab_reasoning: verdictMatch?.[1] ?? content.slice(0, 500) })
+      .update({ ab_verdict: verdict, ab_reasoning: reasoning })
       .eq('id', brain_dump_id)
 
     // Log cost

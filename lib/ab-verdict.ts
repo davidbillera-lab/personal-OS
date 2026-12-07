@@ -41,3 +41,23 @@ export function effectiveVerdict(d: DumpAb): EffectiveVerdict {
   if (d.ab_verdict === 'keep' || d.ab_verdict === 'kill') return d.ab_verdict
   return isUnclear(d) ? 'unclear' : 'none'
 }
+
+export type ParsedBoard = { verdict: 'keep' | 'kill' | 'pending'; reasoning: string }
+
+// runAdvisoryBoard reply: JSON {verdict, reasoning}. Anything else is "unclear", never a silent keep.
+export function parseBoardJson(text: string): ParsedBoard {
+  try {
+    const parsed = JSON.parse(text.replace(/^```[a-z]*\n?/m, '').replace(/```$/m, '').trim())
+    if (parsed.verdict === 'keep' || parsed.verdict === 'kill') {
+      return { verdict: parsed.verdict, reasoning: neutralize(String(parsed.reasoning ?? '')) }
+    }
+  } catch { /* falls through to unclear */ }
+  return { verdict: 'pending', reasoning: unclearReasoning(text) }
+}
+
+// Chat reply: the "**Agreed Recommendation:**" line. A missing line is unclear; "conditional" still counts as keep (unchanged).
+export function parseChatRecommendation(content: string): ParsedBoard {
+  const line = content.match(/\*\*Agreed Recommendation:\*\*\s*(.+)/i)?.[1]
+  if (!line) return { verdict: 'pending', reasoning: unclearReasoning(content) }
+  return { verdict: line.toLowerCase().includes('kill') ? 'kill' : 'keep', reasoning: neutralize(line) }
+}
