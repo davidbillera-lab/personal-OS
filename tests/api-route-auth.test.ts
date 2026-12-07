@@ -77,6 +77,37 @@ describe('API routes require a session (or a full-scope key where allowed)', () 
   })
 })
 
+describe('owner check on the model routes (session path)', () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it.each(keyRoutes)('%s POST returns 403 for a signed-in non-owner, before any body read or DB call', async (name) => {
+    vi.stubEnv('MC_OWNER_USER_ID', 'owner')
+    state.user = { id: 'other' }
+    const res = await post(name)
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ error: 'Owner only' })
+    expect(admin).not.toHaveBeenCalled()
+  })
+
+  it.each(keyRoutes)('%s POST returns 403 when the owner id is not configured', async (name) => {
+    vi.stubEnv('MC_OWNER_USER_ID', '')
+    state.user = { id: 'owner' }
+    expect((await post(name)).status).toBe(403)
+  })
+
+  it.each(keyRoutes)('%s POST lets the owner past the gate (empty body then fails validation, not 403)', async (name) => {
+    vi.stubEnv('MC_OWNER_USER_ID', 'owner')
+    state.user = { id: 'owner' }
+    expect((await post(name)).status).toBe(400)
+  })
+
+  it.each(keyRoutes)('%s POST still lets a full-scope key through with no owner session', async (name) => {
+    vi.stubEnv('MC_OWNER_USER_ID', 'owner')
+    state.row = row('full')
+    expect((await post(name, key())).status).toBe(400)
+  })
+})
+
 describe('requireUserOrBearer', () => {
   const gate = async (token?: string) => {
     const { requireUserOrBearer } = await import('../lib/api-auth')
