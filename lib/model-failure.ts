@@ -97,6 +97,7 @@ export function buildModelFailureSection(s: ModelFailureSummary): string | null 
 // The digest sends when either part has something to say; null (send nothing) only when both are empty.
 // The model section (or the degraded warning) is reserved first; only the project text is trimmed to fit Telegram's limit.
 const TRIMMED = '…(trimmed)'
+const OMITTED = '…(project list omitted)'
 // Every slice drops a trailing lone high surrogate so an emoji is never cut in half.
 const cut = (text: string, n: number) => text.slice(0, Math.max(0, n)).replace(/[\uD800-\uDBFF]$/, '')
 const fit = (text: string, max: number) => (text.length <= max ? text : `${cut(text, max - TRIMMED.length)}${TRIMMED}`)
@@ -109,5 +110,5 @@ export function combineDigest(projectMessage: string | null, section: string | n
 
 ${sec}`
   // No room for any project text: say so rather than dropping it silently (costs the section at most a few trailing characters).
-  return `${cut(sec, TELEGRAM_LIMIT - TRIMMED.length)}${TRIMMED}`
+  return `${cut(sec, TELEGRAM_LIMIT - OMITTED.length)}${OMITTED}`
 }

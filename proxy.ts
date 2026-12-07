@@ -7,6 +7,7 @@ import { NextResponse, type NextRequest } from 'next/server'
 // The /api/* routes are excluded in `config.matcher` below so the GitHub
 // webhook (HMAC-signed) and MCP endpoint keep working — external callers can't
 // "log in" and carry their own auth.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export async function proxy(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request })
 
@@ -55,14 +56,18 @@ export async function proxy(request: NextRequest) {
   // dashboard pages read with the service role). A signed-in non-owner is signed out here and sent to /login, so they are
   // never left stuck behind a 404. An unset owner id stays a plain 404 and signs nobody out (that would lock the owner out on a config mistake).
   if (user && !isLoginRoute) {
-    const ownerId = process.env.MC_OWNER_USER_ID
-    if (!ownerId) {
-      console.error('[proxy] MC_OWNER_USER_ID is not configured; protected pages return 404')
+    // Normalize both sides (a stray newline or uppercase in the env value must not sign the owner out). A value that is not a UUID counts as unconfigured.
+    const ownerId = process.env.MC_OWNER_USER_ID?.trim().toLowerCase()
+    if (!ownerId || !UUID.test(ownerId)) {
+      console.error('[proxy] MC_OWNER_USER_ID is not configured or not a UUID; protected pages return 404')
       return new NextResponse('Not found', { status: 404 })
     }
-    if (user.id !== ownerId) {
+    if (user.id.toLowerCase() !== ownerId) {
+      // signOut does not throw on an outage: it returns { error } and leaves the cookies in place. Redirecting then would loop
+      // (/login sends a still-signed-in user to /), so any failure fails closed to 404.
       try {
-        await supabase.auth.signOut() // setAll above writes the cleared auth cookies onto supabaseResponse
+        const { error } = await supabase.auth.signOut({ scope: 'local' }) // setAll above writes the cleared auth cookies onto supabaseResponse
+        if (error) throw error
       } catch (err) {
         console.error('[proxy] non-owner sign-out failed; returning 404', err)
         return new NextResponse('Not found', { status: 404 }) // still never renders a protected page, and no redirect loop

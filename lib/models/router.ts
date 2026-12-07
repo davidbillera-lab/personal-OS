@@ -60,8 +60,9 @@ function logCost(
       project_id: fields.project_id ?? null,
       task_id: fields.task_id ?? null,
       brain_dump_id: fields.brain_dump_id ?? null,
-    })).then(() => {}, () => {})
-  } catch {
+    })).then(() => {}, e => { console.warn('[router] cost row write failed (non-fatal):', e instanceof Error ? e.message : 'unknown error') })
+  } catch (e) {
+    console.warn('[router] cost row write threw (non-fatal):', e instanceof Error ? e.message : 'unknown error')
     return Promise.resolve()
   }
 }

@@ -155,7 +155,7 @@ describe('the digest', () => {
     for (const section of ['s'.repeat(4090), 's'.repeat(5000)]) {
       const out = combineDigest('P'.repeat(500), section)!
       expect(out.length).toBeLessThanOrEqual(4096)
-      expect(out.endsWith('…(trimmed)')).toBe(true)
+      expect(out.endsWith('…(project list omitted)')).toBe(true)
       expect(out).not.toContain('P')
     }
   })
