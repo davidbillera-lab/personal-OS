@@ -770,12 +770,13 @@ function DumpCard({
 
 // ─── Send to agent + linked request status ───────────────────────────────────
 
-// None of these start on send: the row is only queued (see ROUTES in lib/task-request.ts). A cloud build starts
-// when a Hermes plan is approved with "Claude (cloud)", not from this dropdown.
+// Hermes and Codex wait for someone to pick the row up. A queued Claude row is auto-claimed by the rig dispatcher
+// (scripts/dispatcher.mjs claimOne) when that is running. A cloud build starts when a Hermes plan is approved
+// with "Claude (cloud)".
 const ROUTE_WAIT_NOTE: Record<TaskRoute, string> = {
   hermes_plan: ': waits for a plan',
   codex: ': waits for Codex to pick it up',
-  claude: ': waits for Claude to pick it up',
+  claude: ': starts when the rig dispatcher picks it up',
 }
 
 function SendToAgentControl({ taskId, projectId }: { taskId: string; projectId: string }) {

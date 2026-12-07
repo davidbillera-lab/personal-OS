@@ -6,7 +6,7 @@ import { useEffect } from 'react'
 export function QueueScrollToAnchor() {
   useEffect(() => {
     const go = () => {
-      const id = decodeURIComponent(window.location.hash.slice(1))
+      const id = window.location.hash.slice(1)
       if (id) document.getElementById(id)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
     }
     go()
