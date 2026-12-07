@@ -31,7 +31,7 @@ async function callModelRaw(
   throw new Error(`Unknown model: ${model}`)
 }
 
-async function logCost(
+function logCost(
   supabase: SupabaseClient,
   fields: {
     model: string
@@ -46,7 +46,7 @@ async function logCost(
 ) {
   // Deliberate, for every caller: an insert error is not retried or thrown, so a failed cost row never discards a model
   // answer that was already paid for. Under the cloud finisher's bounded client a hung insert is aborted the same way.
-  await supabase.from('model_costs').insert({
+  return Promise.resolve(supabase.from('model_costs').insert({
     model: fields.model,
     provider: (fields.model.startsWith('gpt') || fields.model.startsWith('codex')) ? 'openai'
       : fields.model.startsWith('gemini') ? 'google'
@@ -58,7 +58,7 @@ async function logCost(
     project_id: fields.project_id ?? null,
     task_id: fields.task_id ?? null,
     brain_dump_id: fields.brain_dump_id ?? null,
-  })
+  })).then(() => {}, () => {})
 }
 
 export interface RouteTaskInput {
@@ -81,23 +81,38 @@ type RouteResult = { text: string; model: string; cost_usd: number; finish_reaso
 
 // Every caller goes through here. Each attempt that failed is recorded with the model that actually failed and an error
 // category (never the raw provider text): as "failed" if the call ended in a throw, or as "rescued" if another model
-// answered. A caller-initiated abort is a cancellation, not a failure, and is not recorded on either path.
+// answered. An attempt that fails after the caller aborted is a cancellation, not a failure, and is not recorded; earlier real failures are.
 export async function routeTask(input: RouteTaskInput): Promise<RouteResult> {
   const attempts: ModelAttempt[] = []
+  const pending: Promise<unknown>[] = [] // cost rows: awaited together with the audit write under one bound
   const base = { purpose: input.purpose, project_id: input.project_id, task_id: input.task_id, brain_dump_id: input.brain_dump_id }
   try {
-    const result = await routeTaskInner(input, attempts)
-    if (attempts.length && !input.signal?.aborted) await recordModelAttempts(input.supabase, base, attempts, true)
+    const result = await routeTaskInner(input, attempts, pending)
+    await boundedAudit(Promise.all([...pending, attempts.length ? recordModelAttempts(input.supabase, base, attempts, true) : undefined]))
     return result
   } catch (err) {
-    if (!input.signal?.aborted) {
-      await recordModelAttempts(input.supabase, base, attempts.length ? attempts : [{ model: input.model ?? TIER_MODEL[input.complexity_tier], err }], false)
-    }
+    // Cancelled attempts were already dropped one by one; earlier real failures stay recorded.
+    const failed = attempts.length || !input.signal?.aborted
+      ? recordModelAttempts(input.supabase, base, attempts.length ? attempts : [{ model: input.model ?? TIER_MODEL[input.complexity_tier], err }], false)
+      : undefined
+    await boundedAudit(Promise.all([...pending, failed]))
     throw err
   }
 }
 
-async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): Promise<RouteResult> {
+// Telemetry is best effort: never let a slow audit write delay the answer by more than this.
+// minimal: next/server after() throws outside a request (scripts, cloud builder), so a bounded wait is used instead.
+export const AUDIT_WAIT_MS = 1500
+async function boundedAudit(write: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([write.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, AUDIT_WAIT_MS) })])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[], pending: Promise<unknown>[]): Promise<RouteResult> {
   const {
     prompt, complexity_tier, purpose, model: modelOverride,
     system, project_id, task_id, brain_dump_id, allow_escalate = false, no_fallback = false, max_tokens, signal, supabase,
@@ -105,7 +120,7 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): 
 
   // Every provider call goes through here so the model that failed is the one recorded.
   const callModel = async (...args: Parameters<typeof callModelRaw>) => {
-    try { return await callModelRaw(...args) } catch (err) { attempts.push({ model: args[1], err }); throw err }
+    try { return await callModelRaw(...args) } catch (err) { if (!signal?.aborted) attempts.push({ model: args[1], err }); throw err }
   }
 
   const primaryModel = modelOverride ?? TIER_MODEL[complexity_tier]
@@ -132,13 +147,13 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): 
     }
 
     const winnerCost = calcCost(winnerModel, winner.tokens_in, winner.tokens_out)
-    await logCost(supabase, { ...sharedLogFields, model: winnerModel, ...winner, cost_usd: winnerCost })
+    pending.push(logCost(supabase, { ...sharedLogFields, model: winnerModel, ...winner, cost_usd: winnerCost }))
 
     // Log the accountability partner result separately if it succeeded
     if (gptResult.status === 'fulfilled' && winnerModel !== 'gpt-4o') {
       const gpt = gptResult.value
       const gptCost = calcCost('gpt-4o', gpt.tokens_in, gpt.tokens_out)
-      await logCost(supabase, { ...sharedLogFields, model: 'gpt-4o', ...gpt, cost_usd: gptCost, purpose: 'accountability_partner' })
+      pending.push(logCost(supabase, { ...sharedLogFields, model: 'gpt-4o', ...gpt, cost_usd: gptCost, purpose: 'accountability_partner' }))
     }
 
     return { text: winner.text, model: winnerModel, cost_usd: winnerCost }
@@ -148,7 +163,7 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): 
   try {
     const result = await callModel(prompt, primaryModel, { system, max_tokens, signal })
     const cost_usd = calcCost(primaryModel, result.tokens_in, result.tokens_out)
-    await logCost(supabase, { ...sharedLogFields, model: primaryModel, ...result, cost_usd })
+    pending.push(logCost(supabase, { ...sharedLogFields, model: primaryModel, ...result, cost_usd }))
     return { text: result.text, model: primaryModel, cost_usd, finish_reason: result.finish_reason }
   } catch (primaryErr) {
     if (no_fallback) throw primaryErr
@@ -162,7 +177,7 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): 
     try {
       const result = await callModel(prompt, fallbackModel, { system, max_tokens, signal })
       const cost_usd = calcCost(fallbackModel, result.tokens_in, result.tokens_out)
-      await logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` })
+      pending.push(logCost(supabase, { ...sharedLogFields, model: fallbackModel, ...result, cost_usd, purpose: `${purpose}:fallback` }))
       return { text: result.text, model: fallbackModel, cost_usd, finish_reason: result.finish_reason }
     } catch (fallbackErr) {
       if (!allow_escalate) throw fallbackErr
@@ -172,7 +187,7 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[]): 
       const escalateModel = TIER_MODEL[escalateTier]
       const result = await callModel(prompt, escalateModel, { system, max_tokens, signal })
       const cost_usd = calcCost(escalateModel, result.tokens_in, result.tokens_out)
-      await logCost(supabase, { ...sharedLogFields, model: escalateModel, ...result, cost_usd, purpose: `${purpose}:escalation` })
+      pending.push(logCost(supabase, { ...sharedLogFields, model: escalateModel, ...result, cost_usd, purpose: `${purpose}:escalation` }))
       return { text: result.text, model: escalateModel, cost_usd, finish_reason: result.finish_reason }
     }
   }

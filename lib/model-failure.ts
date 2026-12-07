@@ -83,7 +83,9 @@ export function buildModelFailureSection(s: ModelFailureSummary): string | null 
     const groups = new Map<string, number>()
     for (const r of rows) { const k = `${r.detail?.model ?? 'unknown model'} ${r.detail?.category ?? r.error ?? 'unknown'}`; groups.set(k, (groups.get(k) ?? 0) + 1) }
     const top = [...groups].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, n]) => `${k} x${n}`).join(', ')
-    return `• ${total} ${label}: ${top}${groups.size > 5 ? ', ...' : ''}`
+    // The total is exact; the breakdown only sees the newest rows. Say so when they differ.
+    const sampled = total > rows.length ? ` (breakdown from the latest ${rows.length})` : ''
+    return `• ${total} ${label}: ${top}${groups.size > 5 ? ', ...' : ''}${sampled}`
   }
   const lines = [
     line('failed', s.failed, s.failedCount),
@@ -93,11 +95,15 @@ export function buildModelFailureSection(s: ModelFailureSummary): string | null 
 }
 
 // The digest sends when either part has something to say; null (send nothing) only when both are empty.
-// The section is trimmed so the whole message stays under Telegram's 4096-character limit.
+// The model section (or the degraded warning) is reserved first; only the project text is trimmed to fit Telegram's limit.
+const TRIMMED = '…(trimmed)'
+const fit = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, Math.max(0, max - TRIMMED.length))}${TRIMMED}`)
 export function combineDigest(projectMessage: string | null, section: string | null): string | null {
-  if (!section) return projectMessage
-  if (!projectMessage) return section.slice(0, TELEGRAM_LIMIT)
-  const room = Math.max(200, TELEGRAM_LIMIT - 100 - projectMessage.length - 2)
-  const sec = section.length > room ? `${section.slice(0, room - 1)}…` : section
-  return `${projectMessage}\n\n${sec}`.slice(0, TELEGRAM_LIMIT)
+  if (!section) return projectMessage === null ? null : fit(projectMessage, TELEGRAM_LIMIT)
+  const sec = section.slice(0, TELEGRAM_LIMIT)
+  if (!projectMessage) return sec
+  const room = TELEGRAM_LIMIT - sec.length - 2
+  return room < TRIMMED.length ? sec : `${fit(projectMessage, room)}
+
+${sec}`
 }
