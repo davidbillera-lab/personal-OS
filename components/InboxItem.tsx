@@ -124,6 +124,9 @@ export function InboxItem({ dump, projects, task }: Props) {
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
           </select>
+          {!dump.project_id && !dump.is_global && (
+            <span className="text-[11px] font-medium text-amber-400">No project — assign one to get a spec</span>
+          )}
 
           {/* Promote */}
           <button
