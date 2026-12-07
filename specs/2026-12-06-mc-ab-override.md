@@ -47,7 +47,7 @@ Mechanism: one `mcp_audit_log` row per failed attempt (actor `system`). The dail
 
 ## Owner gate for dashboard pages
 
-`app/(app)/layout.tsx` calls `requireOwner()` and returns a 404 (`notFound()`) for a signed-in non-owner or when the owner id is not configured. Every page under `app/(app)` reads with the service role, and the proxy only checks that *a* session exists. The login page and OAuth routes live outside `app/(app)`, so they are not gated. API routes are not covered by the layout.
+The owner boundary is in `proxy.ts`, which runs on every page request: a signed-in user who is not `MC_OWNER_USER_ID` gets a plain 404, and so does every protected path when the owner id is not configured (with a `console.error`). A layout check was tried and dropped: Next renders layouts and pages in parallel, client navigation does not re-run a shared layout, and a crafted RSC request can skip it, so it is not a boundary. Public paths (`/login`, `/oauth`, `/.well-known`, `/api`) are unchanged. Server actions are not covered by the proxy page check in the same way; each one checks `isOwner()` itself. `/api/classify`, `/api/kill-criteria` and `/api/route-task` only require a session: they are safe today because sign-ups are off and there is one account, and an owner check is scheduled.
 
 ## Known limits
 

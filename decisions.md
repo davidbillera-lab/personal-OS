@@ -1117,3 +1117,11 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** the override lives in free text (a re-run clears it), and the digest is daily, not instant. Calls outside Mission Control are not covered.
 
 **Made by:** David's friction list, built by Claude.
+
+## 2026-12-06 Owner boundary lives in proxy.ts
+
+**Decision:** Dashboard pages read with the service role, so the owner check is in `proxy.ts` (404 for a non-owner or an unset `MC_OWNER_USER_ID`), not in `app/(app)/layout.tsx`: layouts and pages render in parallel, client navigation skips a shared layout, and a crafted RSC request can bypass it. Server actions still check `isOwner()` themselves. `/api/classify`, `/api/kill-criteria` and `/api/route-task` only require a session; safe today (sign-ups off, one account), owner check scheduled.
+
+**Trade-off:** a non-owner login sees 404 everywhere, with no explanation.
+
+**Made by:** PR #79 review, built by Claude.
