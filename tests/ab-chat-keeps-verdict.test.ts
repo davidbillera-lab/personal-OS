@@ -43,12 +43,12 @@ describe('chat follow-up and the stored verdict', () => {
     const r = await run({ ab_verdict: 'kill', ab_reasoning: appendOverride('Will not scale.') }, '**Agreed Recommendation:** Kill it.')
     expect(r.res.status).toBe(200)
     expect(r.updates).toEqual([])
-    expect(r.body.verdict_status).toBe('skipped')
+    expect(r.body.verdict_status).toBe('kept_override')
   })
   it('(b) an unclear chat reply never overwrites a readable keep/kill', async () => {
     const r = await run({ ab_verdict: 'keep', ab_reasoning: 'ok' }, '**Agreed Recommendation:** Defer until later.')
     expect(r.updates).toEqual([])
-    expect(r.body.verdict_status).toBe('skipped')
+    expect(r.body.verdict_status).toBe('kept_unclear')
   })
   it('a clear reply still saves, and an unclear one may fill an unrun dump', async () => {
     const a = await run({ ab_verdict: 'keep', ab_reasoning: 'ok' }, '**Agreed Recommendation:** Kill it.')
