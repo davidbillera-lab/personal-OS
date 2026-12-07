@@ -77,10 +77,21 @@ describe('model-call failures, per attempt', () => {
   it('a hung audit write does not hold up a rescued answer', async () => {
     anth.mockReset(); anth.mockRejectedValueOnce(apiErr(500)).mockResolvedValueOnce(ok)
     const hung = { from: () => ({ insert: () => new Promise(() => {}) }) } as never
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const t0 = Date.now()
     const res = await routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'x', supabase: hung })
     expect(res.text).toBe('ok')
     expect(Date.now() - t0).toBeLessThan(3000)
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('took over 1.5s'))
+    warn.mockRestore()
+  })
+
+  it('a cost-row write that throws synchronously never triggers a second paid call', async () => {
+    anth.mockReset(); anth.mockResolvedValue(ok)
+    const throwing = { from: () => { throw new Error('from() blew up') } } as never
+    const res = await routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'x', supabase: throwing })
+    expect(res.text).toBe('ok')
+    expect(anth).toHaveBeenCalledTimes(1)
   })
 
   it('classifies errors', () => {
@@ -127,6 +138,26 @@ describe('the digest', () => {
     expect(combineDigest(project, section)!.length).toBeLessThanOrEqual(4096)
     expect(combineDigest(null, section)!.length).toBeLessThanOrEqual(4096)
     expect(combineDigest('p'.repeat(9000), null)!.length).toBeLessThanOrEqual(4096)
+  })
+
+  it('never cuts an emoji in half at the trim point', () => {
+    const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/
+    const project = `${'a'.repeat(4085)}😀${'b'.repeat(100)}` // the cut at 4086 lands between the emoji's two halves
+    const out = combineDigest(project, null)!
+    expect(out).toBe(`${'a'.repeat(4085)}…(trimmed)`)
+    expect(lone.test(out)).toBe(false)
+    const sec = combineDigest(null, `${'s'.repeat(4085)}😀${'x'.repeat(50)}`)!
+    expect(sec).toBe(`${'s'.repeat(4085)}…(trimmed)`)
+    expect(lone.test(sec)).toBe(false)
+  })
+
+  it('says so when the model section leaves no room for project text, and caps an oversize section', () => {
+    for (const section of ['s'.repeat(4090), 's'.repeat(5000)]) {
+      const out = combineDigest('P'.repeat(500), section)!
+      expect(out.length).toBeLessThanOrEqual(4096)
+      expect(out.endsWith('…(project list omitted)')).toBe(true)
+      expect(out).not.toContain('P')
+    }
   })
 
   it('a huge project section never cuts the model section or the could-not-check warning', () => {

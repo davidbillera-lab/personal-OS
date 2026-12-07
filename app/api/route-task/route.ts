@@ -1,11 +1,16 @@
 ﻿import { NextResponse } from 'next/server'
 import { createAdminSupabaseClient } from '@/lib/supabase'
-import { requireUserOrBearer } from '@/lib/api-auth'
+import { bearerToken, requireUserOrBearer } from '@/lib/api-auth'
+import { requireOwner } from '@/lib/owner'
 import { routeTask } from '@/lib/models/router'
 
 export async function POST(req: Request) {
   const denied = await requireUserOrBearer(req)
   if (denied) return denied
+  // Session callers must be the owner (a signed-in non-owner must not spend credits or write). A full-scope key was already decided above.
+  if (!bearerToken(req)) {
+    try { await requireOwner() } catch { return NextResponse.json({ error: 'Owner only' }, { status: 403 }) }
+  }
 
   let body: unknown
   try {

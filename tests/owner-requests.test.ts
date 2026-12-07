@@ -67,27 +67,27 @@ describe('requireOwner', () => {
   })
 
   it('throws on mismatch, without echoing either id', async () => {
-    process.env.MC_OWNER_USER_ID = 'owner-1'
+    process.env.MC_OWNER_USER_ID = '11111111-1111-4111-8111-111111111111'
     getUser.mockResolvedValue({ data: { user: { id: 'other-2' } }, error: null })
     await expect(requireOwner()).rejects.toThrow(/^Not authorized$/)
   })
 
   it('throws when there is no user', async () => {
-    process.env.MC_OWNER_USER_ID = 'owner-1'
+    process.env.MC_OWNER_USER_ID = '11111111-1111-4111-8111-111111111111'
     getUser.mockResolvedValue({ data: { user: null }, error: null })
     await expect(requireOwner()).rejects.toThrow('Not authorized')
   })
 
   it('throws when getUser errors', async () => {
-    process.env.MC_OWNER_USER_ID = 'owner-1'
-    getUser.mockResolvedValue({ data: { user: { id: 'owner-1' } }, error: { message: 'boom' } })
+    process.env.MC_OWNER_USER_ID = '11111111-1111-4111-8111-111111111111'
+    getUser.mockResolvedValue({ data: { user: { id: '11111111-1111-4111-8111-111111111111' } }, error: { message: 'boom' } })
     await expect(requireOwner()).rejects.toThrow('Not authorized')
   })
 
   it('returns the userId on match', async () => {
-    process.env.MC_OWNER_USER_ID = 'owner-1'
-    getUser.mockResolvedValue({ data: { user: { id: 'owner-1' } }, error: null })
-    await expect(requireOwner()).resolves.toEqual({ actor: 'owner', userId: 'owner-1' })
+    process.env.MC_OWNER_USER_ID = '11111111-1111-4111-8111-111111111111'
+    getUser.mockResolvedValue({ data: { user: { id: '11111111-1111-4111-8111-111111111111' } }, error: null })
+    await expect(requireOwner()).resolves.toEqual({ actor: 'owner', userId: '11111111-1111-4111-8111-111111111111' })
   })
 })
 
@@ -552,8 +552,8 @@ function actionSetup(over: Partial<OwnerRequestRow> & Record<string, unknown> = 
   return { m, audits, ops }
 }
 const asOwner = () => {
-  process.env.MC_OWNER_USER_ID = 'owner-1'
-  getUser.mockResolvedValue({ data: { user: { id: 'owner-1' } }, error: null })
+  process.env.MC_OWNER_USER_ID = '11111111-1111-4111-8111-111111111111'
+  getUser.mockResolvedValue({ data: { user: { id: '11111111-1111-4111-8111-111111111111' } }, error: null })
 }
 const args = (m: Mem, over: Record<string, unknown> = {}) => {
   const r = m.get()
@@ -587,7 +587,7 @@ describe('owner server actions', () => {
     delete process.env.MC_OWNER_USER_ID
     const { m, audits, ops } = actionSetup({ status: 'queued' })
     expect(await closeRequest({ ...args(m), outcome: 'cancelled' })).toEqual({ ok: false, error: 'Not authorized' })
-    process.env.MC_OWNER_USER_ID = 'owner-1'
+    process.env.MC_OWNER_USER_ID = '11111111-1111-4111-8111-111111111111'
     getUser.mockResolvedValue({ data: { user: { id: 'someone-else' } }, error: null })
     expect(await reassignRequest({ ...args(m), worker: 'codex' })).toEqual({ ok: false, error: 'Not authorized' })
     expect(ops).toEqual([])
