@@ -186,6 +186,18 @@ describe('every blocked or failed outcome still writes the cost row and sends th
     expect(r.sent[0]).toContain(status === 'failed' ? 'Cloud build failed' : 'Cloud build blocked')
     expect(r.g.prs).toEqual([]) // the merge gate: none of these opens a PR
     expect(r.g.statuses).toEqual([])
+    if (status === 'blocked') expect(r.sent[0]).not.toContain('Tests (agent-reported)')
+  })
+
+  it('a blocked build that got as far as QC still hides the agent-reported tests line', async () => {
+    const r = rig()
+    const { sid } = r.seedBuild()
+    r.qc.impl = async () => ({ verdict: 'RECONSIDER', notes: 'no' })
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.sent[0]).toContain('Cloud build blocked')
+    expect(r.sent[0]).not.toContain('Tests (agent-reported)')
+    expect(r.row(ID).cloud_outcome.ping_text).not.toContain('Tests (agent-reported)')
+    void sid
   })
 })
 
@@ -296,6 +308,14 @@ describe('step 4: pinning and the complete change set', () => {
     expect(r.row(ID).cloud_outcome.reason).toMatch(/different commit/)
     expect(r.g.calls.writes).toEqual([])
     expect(r.qc.calls).toEqual([])
+  })
+
+  it('records cloud_branch when the pushed branch is found and pinned', async () => {
+    const r = rig()
+    r.seedBuild(undefined, { cloud_branch: null })
+    r.g.trees.delete(HEAD) // stop right after the pin write
+    await fin(r)
+    expect(r.row(ID)).toMatchObject({ cloud_branch: `mc-build-${ID}`, cloud_head_sha: HEAD })
   })
 
   it('a re-run after pinning uses the saved base sha even though main moved', async () => {

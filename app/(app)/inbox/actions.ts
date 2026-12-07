@@ -151,7 +151,7 @@ export async function generateSpecAction(
   const supabase = createAdminSupabaseClient()
   try {
     const result = await routeTask({
-      prompt: `Generate an agent-ready implementation spec for this task:\n\n${rawText}\n\nInclude: objective, inputs/outputs, recommended approach, files to touch, verification steps.`,
+      prompt: `Generate an agent-ready implementation spec for this task:\n\n${rawText}\n\nInclude: objective, inputs/outputs, recommended approach, files to touch, verification steps.\n\nDo not add holds, prerequisites or "don't build until..." conditions unless the text above itself asks for them.`,
       complexity_tier: 2,
       purpose: 'spec_generation',
       project_id: projectId ?? undefined,

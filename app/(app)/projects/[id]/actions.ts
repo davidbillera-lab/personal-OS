@@ -146,7 +146,8 @@ The spec must include:
 5. Recommended tool (claude_code / codex / cursor) with reasoning
 6. Acceptance criteria (how to know it's done)
 
-Be specific. No fluff. The engineer reading this has zero context about the project.`
+Be specific. No fluff. The engineer reading this has zero context about the project.
+Do not add holds, prerequisites or "don't build until..." conditions unless the brain dump text itself asks for them.`
   const prompt = `CLAUDE.md:\n${claudeMd || '(not available)'}\n\ndecisions.md:\n${decisionsMd || '(not available)'}\n\nBrain dump:\n"${dump.raw_text}"\n\nAdvisory Board verdict: ${abVerdictText(dump)} — ${dump.ab_reasoning ?? ''}\n\nGenerate the implementation spec.`
   let result: { text: string; model: string; cost_usd: number; finish_reason?: string }
   try {

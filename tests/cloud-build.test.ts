@@ -170,7 +170,11 @@ describe('startCloudBuild', () => {
     expect(ledger).toBeGreaterThan(-1)
     expect(writeBack).toBeGreaterThan(ledger)
     expect(db.ops[ledger].payload).toMatchObject({ session_id: 'sesn_1', request_id: ID })
-    expect(db.ops[writeBack].payload).toMatchObject({ cloud_session_id: 'sesn_1', cloud_branch: `mc-build-${ID}` })
+    expect(db.ops[writeBack].payload).toMatchObject({ cloud_session_id: 'sesn_1' })
+    // The branch is not pushed yet at session start; cloud_branch is recorded only once the finish step finds it on GitHub.
+    expect(db.ops[writeBack].payload).not.toHaveProperty('cloud_branch')
+    // The agent is told MC opens the PR, so its NOTES do not go stale on PR status.
+    expect(body.initial_events[0].content[0].text).toContain('NOTES must not mention PR status')
     // Guarded by the claim and the state, not just the null session id.
     expect(db.ops[writeBack].filters).toEqual(expect.arrayContaining([
       ['cloud_session_id', null], ['status', 'in_progress'], ['cloud_start_claimed_at', '2026-11-28T00:00:00Z'],
