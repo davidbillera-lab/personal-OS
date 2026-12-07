@@ -52,14 +52,28 @@ export async function proxy(request: NextRequest) {
   }
 
   // Owner boundary: every protected page request must come from the owner (single-operator app, and
-  // dashboard pages read with the service role). Plain 404, not a redirect: /login would loop for a signed-in non-owner.
+  // dashboard pages read with the service role). A signed-in non-owner is signed out here and sent to /login, so they are
+  // never left stuck behind a 404. An unset owner id stays a plain 404 and signs nobody out (that would lock the owner out on a config mistake).
   if (user && !isLoginRoute) {
     const ownerId = process.env.MC_OWNER_USER_ID
     if (!ownerId) {
       console.error('[proxy] MC_OWNER_USER_ID is not configured; protected pages return 404')
       return new NextResponse('Not found', { status: 404 })
     }
-    if (user.id !== ownerId) return new NextResponse('Not found', { status: 404 })
+    if (user.id !== ownerId) {
+      try {
+        await supabase.auth.signOut() // setAll above writes the cleared auth cookies onto supabaseResponse
+      } catch (err) {
+        console.error('[proxy] non-owner sign-out failed; returning 404', err)
+        return new NextResponse('Not found', { status: 404 }) // still never renders a protected page, and no redirect loop
+      }
+      const url = request.nextUrl.clone()
+      url.pathname = '/login'
+      url.search = '?error=not_owner'
+      const redirect = NextResponse.redirect(url)
+      supabaseResponse.cookies.getAll().forEach(c => redirect.cookies.set(c))
+      return redirect
+    }
   }
 
   // IMPORTANT: return supabaseResponse so any refreshed auth cookies are kept.
