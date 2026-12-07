@@ -46,19 +46,24 @@ function logCost(
 ) {
   // Deliberate, for every caller: an insert error is not retried or thrown, so a failed cost row never discards a model
   // answer that was already paid for. Under the cloud finisher's bounded client a hung insert is aborted the same way.
-  return Promise.resolve(supabase.from('model_costs').insert({
-    model: fields.model,
-    provider: (fields.model.startsWith('gpt') || fields.model.startsWith('codex')) ? 'openai'
-      : fields.model.startsWith('gemini') ? 'google'
-      : 'anthropic',
-    tokens_in: fields.tokens_in,
-    tokens_out: fields.tokens_out,
-    cost_usd: fields.cost_usd,
-    purpose: fields.purpose,
-    project_id: fields.project_id ?? null,
-    task_id: fields.task_id ?? null,
-    brain_dump_id: fields.brain_dump_id ?? null,
-  })).then(() => {}, () => {})
+  // A synchronous throw (e.g. from() itself) must not escape either: it would land in the caller's model-call try and trigger a second paid call.
+  try {
+    return Promise.resolve(supabase.from('model_costs').insert({
+      model: fields.model,
+      provider: (fields.model.startsWith('gpt') || fields.model.startsWith('codex')) ? 'openai'
+        : fields.model.startsWith('gemini') ? 'google'
+        : 'anthropic',
+      tokens_in: fields.tokens_in,
+      tokens_out: fields.tokens_out,
+      cost_usd: fields.cost_usd,
+      purpose: fields.purpose,
+      project_id: fields.project_id ?? null,
+      task_id: fields.task_id ?? null,
+      brain_dump_id: fields.brain_dump_id ?? null,
+    })).then(() => {}, () => {})
+  } catch {
+    return Promise.resolve()
+  }
 }
 
 export interface RouteTaskInput {
@@ -106,7 +111,10 @@ export const AUDIT_WAIT_MS = 1500
 async function boundedAudit(write: Promise<unknown>): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    await Promise.race([write.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, AUDIT_WAIT_MS) })])
+    await Promise.race([
+      write.catch(() => {}),
+      new Promise<void>(resolve => { timer = setTimeout(() => { console.warn(`[router] a cost/audit write took over ${AUDIT_WAIT_MS / 1000}s; not waiting for it`); resolve() }, AUDIT_WAIT_MS) }),
+    ])
   } finally {
     if (timer) clearTimeout(timer)
   }
