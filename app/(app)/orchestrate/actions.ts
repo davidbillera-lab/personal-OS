@@ -52,6 +52,8 @@ Output valid JSON with exactly these fields:
   "complexity_tier": 1 | 2 | 3 | 4
 }
 
+Do not add holds, prerequisites or "don't build until..." conditions unless the task text itself asks for them.
+
 SCOPE and OFF-LIMITS are required sections. Be explicit — list specific files, directories, or globs. If Lovable is recommended, OFF-LIMITS must include all directories with existing Claude Code history. If Claude Code is recommended, OFF-LIMITS must exclude any isolated UI-only pages appropriate for Lovable.`
 
   const prompt = [
