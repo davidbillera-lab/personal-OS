@@ -154,7 +154,7 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
         },
       ])
       if (data.verdict_status === 'saved') router.refresh() // the card picks up the new verdict and version
-      else if (data.verdict_status === 'kept_override') setNote({ text: "Your keep override stays; chat replies don't change it." })
+      else if (data.verdict_status === 'kept_override') setNote({ text: rerun ? "Your keep override stays; a rerun from the chat won't replace it." : "Your keep override stays; chat replies don't change it." })
       else if (data.verdict_status === 'kept_unclear') setNote({ text: 'No clear KEEP or KILL in this reply, so the card keeps its current verdict.' })
       else if (data.verdict_status === 'not_saved') setError('Verdict not saved. The reply is shown above. Rerun Board gives a new recommendation, not a retry of this save.')
       else if (data.verdict_status === 'changed') setNote({ text: 'The card changed while the board replied, so its verdict was left as it is.', refresh: true })
