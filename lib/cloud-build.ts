@@ -102,6 +102,7 @@ export function buildCloudPrompt(row: CloudPromptRow): string {
     '- Run the tests that cover the change and report the exact command and result. "Tests not run" is a failure to report, not a pass.',
     '- Never discard a failing command\'s output (no `>/dev/null 2>&1` on install or test commands). If install or tests fail, put the failing command and the last ~20 lines of its output in NOTES (no secrets or env values).',
     '- Commit your work, push it, and finish with the summary block below as the last thing you write.',
+    '- Mission Control opens the pull request itself after you finish. NOTES must not mention PR status (not opened, not yet opened, or opened).',
     '',
     'Final message must contain exactly this block:',
     '## MC-BUILD-SUMMARY',
@@ -296,7 +297,6 @@ export async function startCloudBuild(requestId: string, deps: CloudStartDeps = 
     const { data: won, error: setErr } = await supabase.from('mc_requests')
       .update({
         cloud_session_id: session.id,
-        cloud_branch: branch,
         latest_progress: 'Cloud build running.',
         updated_at: new Date().toISOString(),
       })
@@ -971,7 +971,7 @@ function composeOutcome(o: PendingOutcome, ctx: { id: string; title: string | nu
     `${label}: ${oneLine(ctx.title ?? ctx.id, 200)}`,
     o.reason ? `Why: ${oneLine(o.reason, 600)}` : '',
     o.verdict ? `CodexQC: ${o.verdict}` : '',
-    o.testsResult ? `Tests (agent-reported): ${o.testsResult}` : '',
+    o.testsResult && o.status !== 'blocked' ? `Tests (agent-reported): ${o.testsResult}` : '',
     o.prUrl ? `PR: ${o.prUrl}` : '',
     o.binaryNote ?? '',
     o.reviewBranch ? `Review branch (no PR): ${o.reviewBranch}` : '',
@@ -1247,7 +1247,8 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
   if (headSha && summary.headSha !== headSha) return block(mismatch, carry)
   if (!row.cloud_paths_checked_at) {
     if (!headSha || !baseSha) {
-      headSha = await gh.branchHead(repo, row.cloud_branch ?? cloudBranchFor(row.id), budget(deps, deadline))
+      const branchName = row.cloud_branch ?? cloudBranchFor(row.id)
+      headSha = await gh.branchHead(repo, branchName, budget(deps, deadline))
       if (!headSha) {
         // GitHub answers 404 for a repo the token cannot read, too. Only a readable repo makes "no branch" an answer.
         if (!(await gh.branchHead(repo, 'main', budget(deps, deadline)))) throw new Error('could not read main')
@@ -1255,7 +1256,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       }
       baseSha = await gh.mergeBase(repo, 'main', headSha, budget(deps, deadline))
       if (!baseSha) return block('the branch shares no history with main', carry)
-      await mustWrite(sb, row.id, lease, { cloud_head_sha: headSha, cloud_base_sha: baseSha }, 'cloud_head_sha') // write-once pair
+      await mustWrite(sb, row.id, lease, { cloud_head_sha: headSha, cloud_base_sha: baseSha, cloud_branch: branchName }, 'cloud_head_sha') // write-once pair; the branch is recorded only once it is found on GitHub
     }
     if (summary.headSha !== headSha) return block(mismatch, carry)
     const [baseTree, headTree] = [
@@ -1788,7 +1789,7 @@ async function startRecovery(rc: Rc): Promise<void> {
         // too, the same two columns as the no-session settlement (saveNoSessionOutcome), so the two are mutually exclusive:
         // an adoption that loses leaves its session as an extra on the ledger, which the replayed tail or the sweep ends.
         const { data: won, error: adoptErr } = await sb.from('mc_requests').update({
-          cloud_session_id: oldest.id, cloud_branch: cloudBranchFor(row.id), latest_progress: 'Cloud build running.', updated_at: new Date(deps.now()).toISOString(),
+          cloud_session_id: oldest.id, latest_progress: 'Cloud build running.', updated_at: new Date(deps.now()).toISOString(),
         }).eq('id', row.id).eq('status', 'in_progress').is('cloud_session_id', null).is('cloud_outcome', null).select('id').maybeSingle()
         if (adoptErr) throw new Error(`adopt failed: ${adoptErr.message}`)
         if (won) res.adopted.push(row.id)
