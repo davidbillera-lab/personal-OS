@@ -103,6 +103,7 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [note, setNote] = useState<{ text: string; refresh?: boolean } | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const initialized = useRef(false)
 
@@ -111,6 +112,7 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
   async function callBoard(userMessage?: string, rerun?: boolean) {
     setLoading(true)
     setError(null)
+    setNote(null)
     if (rerun) {
       setChats([])
     }
@@ -152,8 +154,10 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
         },
       ])
       if (data.verdict_status === 'saved') router.refresh() // the card picks up the new verdict and version
-      else if (data.verdict_status === 'not_saved') setError('Verdict not saved. The reply is shown above; run the board again to save a verdict.')
-      else if (data.verdict_status === 'changed') setError('The card changed while the board replied, so its verdict was left as it is.')
+      else if (data.verdict_status === 'kept_override') setNote({ text: "Your keep override stays; chat replies don't change it." })
+      else if (data.verdict_status === 'kept_unclear') setNote({ text: 'No clear KEEP or KILL in this reply, so the card keeps its current verdict.' })
+      else if (data.verdict_status === 'not_saved') setError('Verdict not saved. The reply is shown above. Rerun Board gives a new recommendation, not a retry of this save.')
+      else if (data.verdict_status === 'changed') setNote({ text: 'The card changed while the board replied, so its verdict was left as it is.', refresh: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Network error')
     } finally {
@@ -241,6 +245,17 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
             >
               Retry
             </button>
+          </div>
+        )}
+
+        {note && (
+          <div className="rounded-md bg-muted border border-border px-3 py-2 text-sm text-muted-foreground">
+            {note.text}
+            {note.refresh && (
+              <button onClick={() => router.refresh()} className="ml-3 underline hover:text-foreground">
+                Refresh
+              </button>
+            )}
           </div>
         )}
 

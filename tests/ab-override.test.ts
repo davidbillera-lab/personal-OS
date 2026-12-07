@@ -15,7 +15,8 @@ type Row = Record<string, unknown>
 const ID = '0b7c2b1e-4c1a-4f7e-9d2a-1f3e5a7c9b11'
 const V1 = '2026-12-06T10:00:00.000Z'
 
-function fakeDb(dump: Row) {
+// afterRead runs once the override's read has returned, before its compare-and-set update (a concurrent writer).
+function fakeDb(dump: Row, afterRead?: (row: Row) => void) {
   const tables: Record<string, Row[]> = { brain_dumps: [dump], mcp_audit_log: [] }
   const from = (t: string) => {
     const preds: [string, unknown][] = []
@@ -27,8 +28,10 @@ function fakeDb(dump: Row) {
       insert: (p: Row) => { tables[t].push(p); return Promise.resolve({ error: null }) },
       maybeSingle: async () => {
         const hit = tables[t].find(r => preds.every(([c, v]) => r[c] === v))
-        if (hit && op.kind === 'update') Object.assign(hit, op.payload)
-        return { data: hit ?? null, error: null }
+        if (hit && op.kind === 'update') { Object.assign(hit, op.payload); return { data: hit, error: null } }
+        const snap = hit ? { ...hit } : null
+        if (hit && afterRead && t === 'brain_dumps') afterRead(hit)
+        return { data: snap, error: null }
       },
     }
     return b
@@ -64,6 +67,18 @@ describe('Advisory Board override', () => {
     expect(res).toMatchObject({ ok: false, error: expect.stringContaining(msg) })
     expect(JSON.stringify(db.tables.brain_dumps)).toBe(before)
     expect(db.tables.mcp_audit_log[0]).toMatchObject({ ok: false })
+  })
+
+  it('a change between the read and the update reports the conflict and writes nothing', async () => {
+    st.owner = true
+    const db = fakeDb(kill(), row => { row.updated_at = '2026-12-06T10:00:05.000Z' })
+    const res = await run(db)
+    expect(res).toMatchObject({ ok: false, error: expect.stringContaining('Request changed') })
+    const row = db.tables.brain_dumps[0]
+    expect(row.ab_reasoning).toBe('Will not scale.')
+    expect(row.updated_at).toBe('2026-12-06T10:00:05.000Z')
+    expect(db.tables.mcp_audit_log).toEqual([expect.objectContaining({ tool: 'ab_override_keep', ok: false })])
+    expect(db.tables.mcp_audit_log.some(r => r.ok === true)).toBe(false)
   })
 
   it('refuses an override sent with the wrong project', async () => {

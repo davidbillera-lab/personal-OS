@@ -1106,7 +1106,7 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 
 **Made by:** David ("A go"), on Claude's recommendation.
 
-## 2026-12-06 Advisory Board: override, temperature 0, failure alerts
+## 2026-12-06 Advisory Board: override, two-run agreement check, failure alerts
 
 **Decision:** (1) Owner-only "Override -> Keep" on a KILL or unclear board result, stored as a trailing line in `ab_reasoning` (no migration; the CHECK on `ab_verdict` blocks a new value), original verdict kept, audited, compare-and-set on `updated_at`, read everywhere through `effectiveVerdict`. (2) Temperature is unavailable (SDK 1.14 has no such parameter; the API rejects sampling parameters from 2026-10-21), so `runAdvisoryBoard` runs twice and a disagreement or unreadable reply becomes "board unclear", not KEEP. It does not make the board deterministic. (3) Any throw out of `routeTask` (and the board chat call) is written to `mcp_audit_log` and shown in the daily digest. Spec: `specs/2026-12-06-mc-ab-override.md`.
 
@@ -1117,3 +1117,11 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** the override lives in free text (a re-run clears it), and the digest is daily, not instant. Calls outside Mission Control are not covered.
 
 **Made by:** David's friction list, built by Claude.
+
+## 2026-12-06 Owner boundary lives in proxy.ts
+
+**Decision:** Dashboard pages read with the service role, so the owner check is in `proxy.ts` (404 for a non-owner or an unset `MC_OWNER_USER_ID`), not in `app/(app)/layout.tsx`: layouts and pages render in parallel, client navigation skips a shared layout, and a crafted RSC request can bypass it. Server actions still check `isOwner()` themselves. `/api/classify`, `/api/kill-criteria` and `/api/route-task` only require a session; safe today (sign-ups off, one account), owner check scheduled.
+
+**Trade-off:** a non-owner login sees 404 everywhere, with no explanation.
+
+**Made by:** PR #79 review, built by Claude.

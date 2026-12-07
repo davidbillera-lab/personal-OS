@@ -1,4 +1,4 @@
-﻿import { NextRequest, NextResponse } from 'next/server'
+﻿import { NextRequest, NextResponse, after } from 'next/server'
 import Anthropic from '@anthropic-ai/sdk'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { calcCost } from '@/lib/models/pricing'
@@ -6,7 +6,7 @@ import { captureToVault } from '@/lib/vault'
 import { requireUser } from '@/lib/api-auth'
 import { requireOwner } from '@/lib/owner'
 import { cleanEnv } from '@/lib/env-clean'
-import { chatVerdictWrite, parseChatRecommendation } from '@/lib/ab-verdict'
+import { chatVerdictWrite, overrideInfo, parseChatRecommendation } from '@/lib/ab-verdict'
 import { recordModelCallFailure } from '@/lib/model-failure'
 
 const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
@@ -155,8 +155,9 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
       max_tokens: 2048,
       system: SYSTEM_PROMPT,
       messages,
-    }).catch(async (err: unknown) => {
-      await recordModelCallFailure(supabase, { purpose: 'advisory_board_chat', model: MODEL, error: err, project_id: dump.project_id ?? undefined, brain_dump_id })
+    }).catch((err: unknown) => {
+      // after(): the failure audit write runs once the error response is sent, so telemetry never delays the reply.
+      after(() => recordModelCallFailure(supabase, { purpose: 'advisory_board_chat', model: MODEL, error: err, project_id: dump.project_id ?? undefined, brain_dump_id }).catch(() => {}))
       throw err
     })
 
@@ -177,8 +178,9 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     const { verdict, reasoning } = parseChatRecommendation(content)
     // The chat may change the stored decision only if the card is unchanged since it was read
     // (compare-and-set on updated_at, so a decision saved during the model call, e.g. an override, is never overwritten).
-    // verdict_status: saved | skipped (intentionally left alone) | changed (card changed meanwhile) | not_saved (write failed).
-    let verdict_status: 'saved' | 'skipped' | 'changed' | 'not_saved' = 'skipped'
+    // verdict_status: saved | kept_override (owner override stays) | kept_unclear (unclear reply, card keeps its verdict)
+    // | changed (card changed meanwhile) | not_saved (write failed).
+    let verdict_status: 'saved' | 'kept_override' | 'kept_unclear' | 'changed' | 'not_saved' = overrideInfo(dump) ? 'kept_override' : 'kept_unclear'
     const write = chatVerdictWrite(dump, { verdict, reasoning })
     if (write) {
       const { data: saved, error: saveErr } = await supabase

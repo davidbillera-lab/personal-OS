@@ -70,16 +70,18 @@ Blockers: ${project.blockers ?? 'none'}
 Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
 "${dump.raw_text}"`
   // Temperature is not available (the API rejects sampling parameters), so the board runs twice and a disagreement is "unclear".
-  let results: { text: string }[]
-  try {
-    const call = () => routeTask({
-      prompt, system, complexity_tier: 1, purpose: 'advisory_board',
-      project_id: projectId, brain_dump_id: dumpId, supabase,
-    })
-    results = await Promise.all([call(), call()])
-  } catch (err) {
+  // allSettled, not all: both paid runs finish (and log their cost or failure) before the action returns.
+  const call = () => routeTask({
+    prompt, system, complexity_tier: 1, purpose: 'advisory_board',
+    project_id: projectId, brain_dump_id: dumpId, supabase,
+  })
+  const settled = await Promise.allSettled([call(), call()])
+  const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (failed) {
+    const err = failed.reason
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
+  const results = settled.map(r => (r as PromiseFulfilledResult<{ text: string }>).value)
   const { verdict, reasoning } = combineBoardRuns(parseBoardJson(results[0].text), parseBoardJson(results[1].text))
   // Compare-and-set on the version read before the model call: a decision saved meanwhile (e.g. an owner override) wins.
   // Success is reported only when the saved row comes back, so the card never shows a verdict that was not committed.

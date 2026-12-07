@@ -51,6 +51,17 @@ export async function proxy(request: NextRequest) {
     return NextResponse.redirect(url)
   }
 
+  // Owner boundary: every protected page request must come from the owner (single-operator app, and
+  // dashboard pages read with the service role). Plain 404, not a redirect: /login would loop for a signed-in non-owner.
+  if (user && !isLoginRoute) {
+    const ownerId = process.env.MC_OWNER_USER_ID
+    if (!ownerId) {
+      console.error('[proxy] MC_OWNER_USER_ID is not configured; protected pages return 404')
+      return new NextResponse('Not found', { status: 404 })
+    }
+    if (user.id !== ownerId) return new NextResponse('Not found', { status: 404 })
+  }
+
   // IMPORTANT: return supabaseResponse so any refreshed auth cookies are kept.
   return supabaseResponse
 }
