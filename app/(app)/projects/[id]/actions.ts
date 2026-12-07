@@ -21,10 +21,17 @@ import { repoSlug } from '../../../../scripts/lib/clone-target.mjs'
 import { draftPlanForRequest, defaultPlanDraftDeps } from '@/lib/plan-draft'
 import { MC_PLANNER_ACTOR, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import { revalidatePath } from 'next/cache'
+import { appendOverride, canOverride, effectiveVerdict, overrideInfo, combineBoardRuns, parseBoardJson } from '@/lib/ab-verdict'
 
 // Every export here is a public POST endpoint, and proxy.ts only checks sign-in, so each one refuses non-owners.
 // Never throws on refusal: Next redacts thrown server-action errors in production.
 const NOT_AUTHORIZED = { ok: false as const, error: 'Not authorized' }
+// A dump's project comes from the dump row, not the caller. Global dumps (no project) also live on the inbox.
+function revalidateDumpPaths(dumpProjectId: string | null, callerProjectId: string) {
+  revalidatePath(`/projects/${dumpProjectId ?? callerProjectId}`)
+  if (!dumpProjectId) revalidatePath('/inbox')
+}
+const WRONG_PROJECT = 'That dump belongs to a different project'
 async function isOwner(): Promise<boolean> {
   try {
     await requireOwner()
@@ -39,7 +46,7 @@ export async function runAdvisoryBoard(dumpId: string, projectId: string) {
   const supabase = createAdminSupabaseClient()
   const { data: dump } = await supabase
     .from('brain_dumps')
-    .select('raw_text, classified_type, ai_summary')
+    .select('raw_text, classified_type, ai_summary, project_id, updated_at')
     .eq('id', dumpId)
     .single()
   const { data: project } = await supabase
@@ -48,6 +55,7 @@ export async function runAdvisoryBoard(dumpId: string, projectId: string) {
     .eq('id', projectId)
     .single()
   if (!dump || !project) return { error: 'Dump or project not found' }
+  if (dump.project_id && dump.project_id !== projectId) return { error: WRONG_PROJECT }
   const system = `You are the Advisory Board for a solo AI-native holdco operator. Give honest kill/keep verdicts on ideas — no sugarcoating.
 
 Apply four kill criteria: Functionality (solves a real problem?), Efficiency (right solution?), Scalability (grows without proportional work?), Time-to-revenue (realistic return timeline?).
@@ -61,35 +69,71 @@ Blockers: ${project.blockers ?? 'none'}
 
 Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
 "${dump.raw_text}"`
-  let result: { text: string; model: string; cost_usd: number }
+  // Temperature is not available (the API rejects sampling parameters), so the board runs twice and a disagreement is "unclear".
+  let results: { text: string }[]
   try {
-    result = await routeTask({
+    const call = () => routeTask({
       prompt, system, complexity_tier: 1, purpose: 'advisory_board',
       project_id: projectId, brain_dump_id: dumpId, supabase,
     })
+    results = await Promise.all([call(), call()])
   } catch (err) {
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
-  let verdict: 'keep' | 'kill' = 'keep'
-  let reasoning = ''
-  try {
-    const cleaned = result.text.replace(/^```[a-z]*\n?/m, '').replace(/```$/m, '').trim()
-    const parsed = JSON.parse(cleaned)
-    verdict = (['keep', 'kill'] as const).includes(parsed.verdict) ? parsed.verdict : 'keep'
-    reasoning = parsed.reasoning ?? ''
-  } catch { reasoning = result.text }
-  await supabase.from('brain_dumps').update({ ab_verdict: verdict, ab_reasoning: reasoning }).eq('id', dumpId)
-  revalidatePath(`/projects/${projectId}`)
-  return { verdict, reasoning }
+  const { verdict, reasoning } = combineBoardRuns(parseBoardJson(results[0].text), parseBoardJson(results[1].text))
+  // Compare-and-set on the version read before the model call: a decision saved meanwhile (e.g. an owner override) wins.
+  // Success is reported only when the saved row comes back, so the card never shows a verdict that was not committed.
+  const { data: saved, error: saveErr } = await supabase.from('brain_dumps')
+    .update({ ab_verdict: verdict, ab_reasoning: reasoning })
+    .eq('id', dumpId).eq('updated_at', dump.updated_at).select('updated_at').maybeSingle()
+  if (saveErr) return { error: `Verdict not saved (${saveErr.message}). Run the board again.` }
+  if (!saved) return { error: 'The card changed while the board ran, so this result was not saved. Refresh and run it again if you still want it.' }
+  revalidateDumpPaths(dump.project_id, projectId)
+  return { verdict, reasoning, updated_at: saved.updated_at as string }
+}
+
+// The verdict as downstream prompts should see it: an owner override reads as KEEP, and says so.
+function abVerdictText(d: { ab_verdict: string | null; ab_reasoning: string | null }): string {
+  const v = effectiveVerdict(d)
+  return v === 'none' ? 'none' : `${v}${overrideInfo(d) ? ' (owner override of the board)' : ''}`
+}
+
+// Owner-only: overrule a KILL (or an unreadable board reply). The board's verdict and reasoning stay; one line is appended.
+export async function overrideAbToKeep(input: { dumpId: string; projectId: string; expectedUpdatedAt: string }) {
+  const tool = 'ab_override_keep'
+  const supabase = createAdminSupabaseClient()
+  if (!(await isOwner())) {
+    await recordOwnerAudit(supabase, { tool, ok: false, error: NOT_AUTHORIZED.error, request_id: null, detail: { brain_dump_id: input.dumpId } })
+    return NOT_AUTHORIZED
+  }
+  const refuse = async (error: string) => {
+    await recordOwnerAudit(supabase, { tool, ok: false, error, request_id: null, detail: { brain_dump_id: input.dumpId } })
+    return { ok: false as const, error }
+  }
+  const { data: dump } = await supabase.from('brain_dumps')
+    .select('id, project_id, ab_verdict, ab_reasoning, updated_at').eq('id', input.dumpId).maybeSingle()
+  if (!dump) return refuse('Dump not found')
+  if (dump.project_id && dump.project_id !== input.projectId) return refuse(WRONG_PROJECT)
+  if (dump.updated_at !== input.expectedUpdatedAt) return refuse(CONFLICT_MESSAGE)
+  if (!canOverride(dump)) return refuse('Only a KILL or an unclear board result can be overridden, once')
+  const { data: updated, error } = await supabase.from('brain_dumps')
+    .update({ ab_reasoning: appendOverride(dump.ab_reasoning), updated_at: new Date().toISOString() })
+    .eq('id', dump.id).eq('updated_at', input.expectedUpdatedAt)
+    .select('ab_verdict, ab_reasoning, updated_at').maybeSingle()
+  if (error || !updated) return refuse(error ? `Update failed: ${error.message}` : CONFLICT_MESSAGE)
+  await recordOwnerAudit(supabase, { tool, ok: true, request_id: null, detail: { brain_dump_id: dump.id, original_verdict: dump.ab_verdict } })
+  revalidateDumpPaths(dump.project_id, input.projectId)
+  return { ok: true as const, ab_reasoning: updated.ab_reasoning as string, updated_at: updated.updated_at as string }
 }
 
 export async function generateSpec(dumpId: string, projectId: string, claudeMd: string, decisionsMd: string) {
   if (!(await isOwner())) return NOT_AUTHORIZED
   const supabase = createAdminSupabaseClient()
   const { data: dump } = await supabase.from('brain_dumps')
-    .select('raw_text, classified_type, ai_summary, ab_verdict, ab_reasoning')
+    .select('raw_text, classified_type, ai_summary, ab_verdict, ab_reasoning, project_id')
     .eq('id', dumpId).single()
   if (!dump) return { error: 'Dump not found' }
+  if (dump.project_id && dump.project_id !== projectId) return { error: WRONG_PROJECT }
   const system = `You are a technical spec writer for an AI-native operator. Write a concise, context-loaded implementation spec.
 
 The spec must include:
@@ -101,7 +145,7 @@ The spec must include:
 6. Acceptance criteria (how to know it's done)
 
 Be specific. No fluff. The engineer reading this has zero context about the project.`
-  const prompt = `CLAUDE.md:\n${claudeMd || '(not available)'}\n\ndecisions.md:\n${decisionsMd || '(not available)'}\n\nBrain dump:\n"${dump.raw_text}"\n\nAdvisory Board verdict: ${dump.ab_verdict ?? 'none'} — ${dump.ab_reasoning ?? ''}\n\nGenerate the implementation spec.`
+  const prompt = `CLAUDE.md:\n${claudeMd || '(not available)'}\n\ndecisions.md:\n${decisionsMd || '(not available)'}\n\nBrain dump:\n"${dump.raw_text}"\n\nAdvisory Board verdict: ${abVerdictText(dump)} — ${dump.ab_reasoning ?? ''}\n\nGenerate the implementation spec.`
   let result: { text: string; model: string; cost_usd: number; finish_reason?: string }
   try {
     result = await routeTask({ prompt, system, complexity_tier: 2, max_tokens: 4096, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
@@ -757,9 +801,9 @@ export async function generateSuggestions(projectId: string) {
   if (!project) return { error: 'Project not found', suggestions: null }
   // project.id (from the DB, not the caller) is safe inside the or() filter.
   const { data: recentDumps } = await supabase.from('brain_dumps')
-    .select('raw_text, classified_type, ab_verdict').or(`project_id.eq.${project.id},is_global.eq.true`)
+    .select('raw_text, classified_type, ab_verdict, ab_reasoning').or(`project_id.eq.${project.id},is_global.eq.true`)
     .order('created_at', { ascending: false }).limit(5)
-  const prompt = `Project: ${project.name}\nStage: ${project.stage}\nStatus: ${project.status ?? 'none'}\nNext action: ${project.next_action ?? 'none'}\nBlockers: ${project.blockers ?? 'none'}\n\nRecent brain dumps:\n${(recentDumps ?? []).map(d => `- [${d.classified_type ?? 'unclassified'}${d.ab_verdict ? `, AB: ${d.ab_verdict}` : ''}] ${d.raw_text}`).join('\n')}\n\nGive 3 concrete, actionable suggestions for what the operator should tackle next on this project. Be specific. No fluff.`
+  const prompt = `Project: ${project.name}\nStage: ${project.stage}\nStatus: ${project.status ?? 'none'}\nNext action: ${project.next_action ?? 'none'}\nBlockers: ${project.blockers ?? 'none'}\n\nRecent brain dumps:\n${(recentDumps ?? []).map(d => `- [${d.classified_type ?? 'unclassified'}${effectiveVerdict(d) !== 'none' ? `, AB: ${abVerdictText(d)}` : ''}] ${d.raw_text}`).join('\n')}\n\nGive 3 concrete, actionable suggestions for what the operator should tackle next on this project. Be specific. No fluff.`
   let result: { text: string; model: string; cost_usd: number }
   try {
     result = await routeTask({ prompt, complexity_tier: 2, purpose: 'project_suggestions', project_id: projectId, supabase })

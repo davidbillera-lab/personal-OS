@@ -19,6 +19,7 @@ import * as actions from '../app/(app)/projects/[id]/actions'
 const ID = '0b7c2b1e-4c1a-4f7e-9d2a-1f3e5a7c9b11'
 const calls: Record<string, () => Promise<unknown>> = {
   runAdvisoryBoard: () => actions.runAdvisoryBoard(ID, ID),
+  overrideAbToKeep: () => actions.overrideAbToKeep({ dumpId: ID, projectId: ID, expectedUpdatedAt: 'x' }),
   generateSpec: () => actions.generateSpec(ID, ID, '', ''),
   approveSpec: () => actions.approveSpec(ID, ID),
   sendTaskToAgent: () => actions.sendTaskToAgent(ID, ID, 'codex'),

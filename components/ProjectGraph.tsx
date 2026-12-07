@@ -3,6 +3,7 @@
 import dynamic from 'next/dynamic'
 import { useMemo, useCallback, useRef, useState } from 'react'
 import type { BrainDump, Task, AgentHandoff } from '@/lib/types'
+import { effectiveVerdict, overrideInfo } from '@/lib/ab-verdict'
 
 const ForceGraph2D = dynamic(() => import('react-force-graph-2d'), { ssr: false })
 
@@ -197,7 +198,7 @@ export function ProjectGraph({ brainDumps, tasks, doneTasks, handoffs }: Props) 
         label: node.dump.ai_summary ?? node.dump.raw_text.slice(0, 80),
         sublabel: `${node.dump.classified_type ?? 'unclassified'} · ${timeSince(node.dump.created_at)}`,
         body: node.dump.raw_text,
-        meta: node.dump.ab_verdict ? `Advisory: ${node.dump.ab_verdict}` : undefined,
+        meta: effectiveVerdict(node.dump) !== 'none' ? `Advisory: ${effectiveVerdict(node.dump)}${overrideInfo(node.dump) ? ' (owner override)' : ''}` : undefined,
       })
     } else if (node.task) {
       setSelected({

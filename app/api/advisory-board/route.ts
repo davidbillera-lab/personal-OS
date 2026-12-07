@@ -4,7 +4,10 @@ import { createAdminSupabaseClient } from '@/lib/supabase'
 import { calcCost } from '@/lib/models/pricing'
 import { captureToVault } from '@/lib/vault'
 import { requireUser } from '@/lib/api-auth'
+import { requireOwner } from '@/lib/owner'
 import { cleanEnv } from '@/lib/env-clean'
+import { chatVerdictWrite, parseChatRecommendation } from '@/lib/ab-verdict'
+import { recordModelCallFailure } from '@/lib/model-failure'
 
 const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
 const MODEL = 'claude-sonnet-4-6'
@@ -39,13 +42,24 @@ CRITICAL FORMAT RULES — follow exactly, no deviation:
 **Friend**
 [Friend's response here]
 
-**Agreed Recommendation:** [one sentence verdict — keep, kill, or conditional]
+**Agreed Recommendation:** [one sentence. It MUST start with exactly KEEP or KILL, then any conditions, e.g. "KEEP, but only if ..."]
 
 - Do NOT use ### headers. Do NOT use "Partner:" with a colon on the same line as text. ONLY use **Name** on its own line.
 - Always include all four personas and the Agreed Recommendation in every response.`
 
+async function isOwner(): Promise<boolean> {
+  try {
+    await requireOwner()
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function POST(req: NextRequest) {
   const denied = await requireUser(); if (denied) return denied
+  // Owner-only before any read, model call or write: a signed-in non-owner must not reach private dumps or spend credits.
+  if (!(await isOwner())) return NextResponse.json({ error: 'Owner only' }, { status: 403 })
   try {
     const { brain_dump_id, user_message, rerun } = await req.json() as {
       brain_dump_id: string
@@ -61,7 +75,7 @@ export async function POST(req: NextRequest) {
 
     const { data: dump } = await supabase
       .from('brain_dumps')
-      .select('raw_text, ai_summary, classified_type, project_id')
+      .select('raw_text, ai_summary, classified_type, project_id, ab_verdict, ab_reasoning, updated_at')
       .eq('id', brain_dump_id)
       .single()
 
@@ -104,7 +118,7 @@ export async function POST(req: NextRequest) {
 **Friend**
 [response]
 
-**Agreed Recommendation:** [one sentence]`
+**Agreed Recommendation:** [one sentence that starts with exactly KEEP or KILL, then any conditions]`
 
     const dumpContext = `${FORMAT_REMINDER}
 
@@ -141,6 +155,9 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
       max_tokens: 2048,
       system: SYSTEM_PROMPT,
       messages,
+    }).catch(async (err: unknown) => {
+      await recordModelCallFailure(supabase, { purpose: 'advisory_board_chat', model: MODEL, error: err, project_id: dump.project_id ?? undefined, brain_dump_id })
+      throw err
     })
 
     const content = response.content
@@ -157,13 +174,20 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
     }).select('id').single()
 
     // Parse verdict from "Agreed Recommendation:" line
-    const verdictMatch = content.match(/\*\*Agreed Recommendation:\*\*\s*(.+)/i)
-    const rawVerdict = verdictMatch?.[1]?.toLowerCase() ?? ''
-    const verdict: 'keep' | 'kill' = rawVerdict.includes('kill') ? 'kill' : 'keep'
-    await supabase
-      .from('brain_dumps')
-      .update({ ab_verdict: verdict, ab_reasoning: verdictMatch?.[1] ?? content.slice(0, 500) })
-      .eq('id', brain_dump_id)
+    const { verdict, reasoning } = parseChatRecommendation(content)
+    // The chat may change the stored decision only if the card is unchanged since it was read
+    // (compare-and-set on updated_at, so a decision saved during the model call, e.g. an override, is never overwritten).
+    // verdict_status: saved | skipped (intentionally left alone) | changed (card changed meanwhile) | not_saved (write failed).
+    let verdict_status: 'saved' | 'skipped' | 'changed' | 'not_saved' = 'skipped'
+    const write = chatVerdictWrite(dump, { verdict, reasoning })
+    if (write) {
+      const { data: saved, error: saveErr } = await supabase
+        .from('brain_dumps')
+        .update({ ab_verdict: write.verdict, ab_reasoning: write.reasoning })
+        .eq('id', brain_dump_id).eq('updated_at', dump.updated_at)
+        .select('id').maybeSingle()
+      verdict_status = saveErr ? 'not_saved' : saved ? 'saved' : 'changed'
+    }
 
     // Log cost
     const cost_usd = calcCost(MODEL, response.usage.input_tokens, response.usage.output_tokens)
@@ -197,7 +221,7 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
       metadata: { verdict, run_number: nextRun, brain_dump_id },
     })
 
-    return NextResponse.json({ content, run_number: nextRun })
+    return NextResponse.json({ content, run_number: nextRun, verdict_status })
   } catch (err) {
     console.error('[advisory-board]', err)
     return NextResponse.json(

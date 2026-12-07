@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { buildProjectDigest, type DigestProject } from '@/lib/alerts/digest'
+import { buildModelFailureSection, combineDigest, MODEL_CHECK_FAILED_TEXT, readModelFailures } from '@/lib/model-failure'
 
 export const runtime = 'nodejs'
 
@@ -42,7 +43,11 @@ export async function GET(req: NextRequest) {
   }
 
   // 4. Build; suppress all-clear (send nothing).
-  const message = buildProjectDigest((data ?? []) as unknown as DigestProject[])
+  const projectMessage = buildProjectDigest((data ?? []) as unknown as DigestProject[])
+  // Model-call failures from the last 24h also make the digest worth sending. If they cannot be read, say so: never all-clear.
+  const failures = await readModelFailures(supabase)
+  const failureSection = failures ? buildModelFailureSection(failures) : MODEL_CHECK_FAILED_TEXT
+  const message = combineDigest(projectMessage, failureSection)
   if (message === null) {
     return NextResponse.json({ sent: false, reason: 'all_clear' }, { status: 200 })
   }

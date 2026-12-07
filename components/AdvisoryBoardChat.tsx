@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import type { BrainDump, AbChat, BrainDumpType } from '@/lib/types'
 
 const typeColors: Record<BrainDumpType, string> = {
@@ -105,6 +106,8 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null)
   const initialized = useRef(false)
 
+  const router = useRouter()
+
   async function callBoard(userMessage?: string, rerun?: boolean) {
     setLoading(true)
     setError(null)
@@ -117,7 +120,7 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ brain_dump_id: dump.id, user_message: userMessage, rerun }),
       })
-      const data = await res.json() as { content?: string; run_number?: number; error?: string }
+      const data = await res.json() as { content?: string; run_number?: number; error?: string; verdict_status?: string }
       if (!res.ok || data.error) {
         setError(data.error ?? 'Something went wrong')
         return
@@ -148,6 +151,9 @@ export function AdvisoryBoardChat({ dump, chats: initialChats }: Props) {
           created_at: new Date().toISOString(),
         },
       ])
+      if (data.verdict_status === 'saved') router.refresh() // the card picks up the new verdict and version
+      else if (data.verdict_status === 'not_saved') setError('Verdict not saved. The reply is shown above; run the board again to save a verdict.')
+      else if (data.verdict_status === 'changed') setError('The card changed while the board replied, so its verdict was left as it is.')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Network error')
     } finally {
