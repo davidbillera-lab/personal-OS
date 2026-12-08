@@ -242,13 +242,14 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: 'mc_browse_vault',
-    description: 'Enumerate vault items in reverse-chronological order (most recent first). Unlike mc_get_vault_context (semantic search), this is a plain listing for browsing what exists. Optionally filter by type. Returns id, type, title, tags, and created_at. Never returns encrypted or personal items.',
+    description: 'Enumerate vault items in reverse-chronological order (most recent first). Unlike mc_get_vault_context (semantic search), this is a plain listing for browsing what exists. Optionally filter by type and/or tag. Pass tag "brain-trust" for the Brain Trust: reviewed repos and tools, Advisory Board verdicts and past solutions worth checking before solving a problem from scratch. Returns id, type, title, tags, and created_at. Never returns encrypted or personal items.',
     scope: 'read',
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         type:   { type: 'string', description: 'Optional vault item type to filter by (e.g. agent_session, build_spec, decision_log, brain_dump_mirror, knowledge)' },
+        tag:    { type: 'string', description: 'Optional tag to filter by (e.g. brain-trust)' },
         limit:  { type: 'number', description: 'Max items to return (default 25, max 100)' },
         offset: { type: 'number', description: 'Number of items to skip, for paging (default 0)' },
       },
@@ -981,7 +982,7 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
   }
 
   if (name === 'mc_browse_vault') {
-    const { type, limit, offset } = args
+    const { type, tag, limit, offset } = args
     const parsedLimit = limit ? Math.min(Math.max(parseInt(limit, 10), 1), 100) : 25
     const parsedOffset = offset ? Math.max(parseInt(offset, 10), 0) : 0
 
@@ -996,6 +997,7 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
       .range(parsedOffset, parsedOffset + parsedLimit - 1)
 
     if (type) q = q.eq('type', type)
+    if (tag) q = q.contains('tags', [tag])
 
     const { data, error } = await q
     if (error) throw new Error(error.message)
