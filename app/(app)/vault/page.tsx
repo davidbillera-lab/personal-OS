@@ -3,11 +3,15 @@
 import { useEffect, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { listVaultItems, listCredentials, listProjectNames, createVaultItem, revealCredential, updateCredential, deleteCredential, type VaultItemListItem, type CredentialListItem } from './actions'
-import { VaultList } from '@/components/VaultList'
+import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
 import type { VaultItemType } from '@/lib/types'
 
-const TYPE_OPTIONS: { value: VaultItemType; label: string }[] = [
+// 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
+type NewItemOption = VaultItemType | 'brain_trust'
+
+const TYPE_OPTIONS: { value: NewItemOption; label: string }[] = [
+  { value: 'brain_trust', label: 'Brain Trust (reviewed tool, repo or verdict)' },
   { value: 'skill',      label: 'Skill' },
   { value: 'agent',      label: 'Agent Role' },
   { value: 'knowledge',  label: 'Knowledge' },
@@ -16,7 +20,7 @@ const TYPE_OPTIONS: { value: VaultItemType; label: string }[] = [
 ]
 
 function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
-  const [type, setType] = useState<VaultItemType>('knowledge')
+  const [type, setType] = useState<NewItemOption>('knowledge')
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
   const [tags, setTags] = useState('')
@@ -31,7 +35,13 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       setError('')
       if (!title.trim() || !content.trim()) { setError('Title and content are required'); return }
       const parsedTags = tags.split(',').map(t => t.trim()).filter(Boolean)
-      const res = await createVaultItem({ type, title, content, tags: parsedTags, is_mcp_accessible: isEncrypted ? false : isMcp })
+      const isBrainTrust = type === 'brain_trust'
+      if (isBrainTrust && !parsedTags.includes(BRAIN_TRUST_TAG)) parsedTags.unshift(BRAIN_TRUST_TAG)
+      const res = await createVaultItem({
+        type: isBrainTrust ? 'knowledge' : type,
+        title, content, tags: parsedTags,
+        is_mcp_accessible: isEncrypted ? false : isMcp,
+      })
       if (res.error) { setError(res.error); return }
       onSaved()
     })
@@ -44,7 +54,11 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       <div className="bg-gray-900 border border-white/10 rounded-xl w-full max-w-lg p-6 shadow-2xl">
         <h2 className="text-lg font-semibold text-white mb-4">New Vault Item</h2>
         <div className="flex flex-col gap-3">
-          <select className={inputCls} style={{ colorScheme: 'dark' }} value={type} onChange={e => setType(e.target.value as VaultItemType)}>
+          <select className={inputCls} style={{ colorScheme: 'dark' }} value={type} onChange={e => {
+            const next = e.target.value as NewItemOption
+            setType(next)
+            if (next === 'brain_trust') setIsMcp(true)
+          }}>
             {TYPE_OPTIONS.map(t => (
               <option key={t.value} value={t.value} style={{ backgroundColor: '#111827', color: 'white' }}>{t.label}</option>
             ))}
@@ -52,7 +66,11 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
           <input className={inputCls} placeholder="Title" value={title} onChange={e => setTitle(e.target.value)} />
           <textarea
             className={`${inputCls} resize-y`}
-            placeholder={isEncrypted ? 'Value (will be encrypted at rest)' : 'Content'}
+            placeholder={isEncrypted
+              ? 'Value (will be encrypted at rest)'
+              : type === 'brain_trust'
+                ? 'What it is, link, what it is good for, verdict, date reviewed, caveats. No secrets.'
+                : 'Content'}
             value={content}
             onChange={e => setContent(e.target.value)}
             rows={5}
@@ -271,7 +289,7 @@ export default function VaultPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
-  const [typeFilter, setTypeFilter] = useState<VaultItemType | 'all'>('all')
+  const [typeFilter, setTypeFilter] = useState<VaultFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
   const [, startLoad] = useTransition()

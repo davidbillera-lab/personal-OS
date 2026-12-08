@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 const { admin, calls } = vi.hoisted(() => {
   const calls: unknown[][] = []
   const b: Record<string, unknown> = {}
-  for (const m of ['select', 'eq', 'not', 'order', 'range']) {
+  for (const m of ['select', 'eq', 'not', 'order', 'range', 'contains']) {
     b[m] = (...a: unknown[]) => { calls.push([m, ...a]); return b }
   }
   b.then = (res: (v: unknown) => unknown) => Promise.resolve({ data: [], error: null }).then(res)
@@ -24,10 +24,18 @@ describe('mc_browse_vault hides items not marked MCP-accessible', () => {
     expect(calls).toContainEqual(['eq', 'is_mcp_accessible', true])
   })
 
+  it('tag filter narrows to items carrying that tag (Brain Trust)', async () => {
+    calls.length = 0
+    await callTool('mc_browse_vault', { tag: 'brain-trust' })
+    expect(calls).toContainEqual(['contains', 'tags', ['brain-trust']])
+    expect(calls).toContainEqual(['eq', 'is_mcp_accessible', true])
+  })
+
   // mcp-server.mjs starts a stdio server on import, so check its source instead of running it.
   it('mcp-server.mjs applies the same filter', () => {
     const src = readFileSync(new URL('../mcp-server.mjs', import.meta.url), 'utf8')
     const block = src.split("if (name === 'mc_browse_vault')")[1]?.split('if (name ===')[0] ?? ''
     expect(block).toContain(".eq('is_mcp_accessible', true)")
+    expect(block).toContain(".contains('tags', [tag])")
   })
 })

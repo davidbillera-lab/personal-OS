@@ -19,8 +19,14 @@ const TYPE_BADGE: Record<VaultItemType, string> = {
   mcp_event:        'bg-slate-500/15 text-slate-300 ring-slate-500/30',
 }
 
-const FILTER_CHIPS: { value: VaultItemType | 'all'; label: string }[] = [
+// Brain Trust is a tag, not a type: any item tagged BRAIN_TRUST_TAG (reviewed repos/tools,
+// advisory verdicts, past solutions) shows under it, whatever its type.
+export const BRAIN_TRUST_TAG = 'brain-trust'
+export type VaultFilter = VaultItemType | 'all' | 'brain_trust'
+
+const FILTER_CHIPS: { value: VaultFilter; label: string }[] = [
   { value: 'all',               label: 'All' },
+  { value: 'brain_trust',       label: 'Brain Trust' },
   { value: 'credential',        label: 'Credentials' },
   { value: 'skill',             label: 'Skills' },
   { value: 'agent',             label: 'Agents' },
@@ -35,10 +41,10 @@ const FILTER_CHIPS: { value: VaultItemType | 'all'; label: string }[] = [
 interface Props {
   items: VaultItemListItem[]
   search: string
-  typeFilter: VaultItemType | 'all'
+  typeFilter: VaultFilter
   selectedId: string | null
   onSearch: (q: string) => void
-  onTypeFilter: (t: VaultItemType | 'all') => void
+  onTypeFilter: (t: VaultFilter) => void
   onSelect: (item: VaultItemListItem) => void
 }
 
@@ -47,7 +53,8 @@ export function VaultList({
   onSearch, onTypeFilter, onSelect,
 }: Props) {
   const filtered = items.filter(item => {
-    const matchesType = typeFilter === 'all' || item.type === typeFilter
+    const matchesType = typeFilter === 'all' ||
+      (typeFilter === 'brain_trust' ? item.tags.includes(BRAIN_TRUST_TAG) : item.type === typeFilter)
     const matchesSearch = !search || item.title.toLowerCase().includes(search.toLowerCase()) ||
       item.tags.some(t => t.toLowerCase().includes(search.toLowerCase()))
     return matchesType && matchesSearch

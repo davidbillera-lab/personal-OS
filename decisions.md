@@ -1125,3 +1125,15 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** a non-owner login sees 404 everywhere, with no explanation.
 
 **Made by:** PR #79 review, built by Claude.
+
+## 2026-12-08 Brain Trust is a vault tag, not a new type
+
+**Decision:** The Brain Trust (reviewed repos and tools, Advisory Board verdicts, past solutions) is every `vault_items` row tagged `brain-trust`, whatever its type. The vault page gets a "Brain Trust" filter chip and a "Brain Trust" option in "+ New Item" (saves as `knowledge` with the tag, MCP-accessible by default). `mc_browse_vault` gains an optional `tag` filter in both servers so agents can list it with `tag: "brain-trust"`.
+
+**Reasoning:**
+- A new `type` needs a migration on the `vault_items_type_check` constraint; a tag needs none, and the Brain Trust project (36d957a3) already told agents to tag items `brain-trust`.
+- Tagging lets existing items (REA, advisory verdicts) join without duplicating them.
+
+**Trade-off:** rows inserted outside `captureToVault`/the vault UI have no embedding until `scripts/backfill-vault-embeddings.mjs` runs, so semantic search can miss them; the tag listing never does.
+
+**Made by:** David asked for a Brain Trust card in the vault; built by Claude.

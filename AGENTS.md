@@ -144,7 +144,7 @@ Mission Control exposes these main MCP capabilities when configured:
 - `mc_claim_task`: claim a task and create handoff state.
 - `mc_complete_task`: mark work complete and record outcome/commit URL.
 - `mc_get_vault_context`: semantic vault search with short previews.
-- `mc_browse_vault`: browse recent vault items, optionally by type.
+- `mc_browse_vault`: browse recent vault items, optionally by type or tag. `tag: "brain-trust"` lists the Brain Trust (reviewed repos/tools, advisory verdicts, past solutions); check it before solving a recurring problem from scratch.
 - `mc_get_vault_item`: fetch one full non-encrypted vault item by id.
 - `mc_list_skills` / `mc_get_skill`: discover and fetch operator workflow skills stored in vault.
 - `mc_list_agents` / `mc_get_agent`: discover and fetch reusable subagent definitions.
