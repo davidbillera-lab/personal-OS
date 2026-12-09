@@ -32,6 +32,7 @@ import {
   type TaskRoute,
 } from '@/lib/task-request'
 import { cloudCardView, fixRoundNote } from '@/lib/cloud-card'
+import type { OrphanRequest } from '@/lib/cloud-card-data'
 import { qcReportMeta, type QcVerdict } from '@/lib/qc-verdict'
 import { canOverride, effectiveVerdict, overrideInfo } from '@/lib/ab-verdict'
 import { ProjectChat } from '@/components/ProjectChat'
@@ -96,6 +97,8 @@ interface Props {
   health: ProjectHealth | null
   killCriteriaChecks: KillCriteriaCheck[]
   linkedRequests: Record<string, LinkedRequest>
+  // Open requests with no task (voice, Rio, agents); shown on In Flight.
+  orphanRequests?: OrphanRequest[]
   // Computed server-side from env; the client only ever sees this boolean.
   cloudReady: boolean
   // Set when linked-request or cost reads failed or may be incomplete; shown instead of silently empty cards.
@@ -1325,6 +1328,7 @@ export function ProjectWorkspaceTabs({
   health,
   killCriteriaChecks,
   linkedRequests,
+  orphanRequests = [],
   cloudReady,
   cloudNote,
 }: Props) {
@@ -1381,7 +1385,7 @@ export function ProjectWorkspaceTabs({
   // Derived counts for badges
   const unreviewedDumps = brainDumps.filter(d => d.status === 'inbox' || d.status === 'reviewed').length
   const specReviewTasks = tasks.filter(t => t.status === 'pending' && t.generated_spec != null).length
-  const inFlightTasks = tasks.filter(t => t.status === 'in_progress' || t.status === 'review').length
+  const inFlightTasks = tasks.filter(t => t.status === 'in_progress' || t.status === 'review').length + orphanRequests.length
   const doneCount = doneTasks.length
 
   const PIPELINE_STAGES: { key: ActiveStage; label: string; count: number }[] = [
@@ -1533,7 +1537,18 @@ export function ProjectWorkspaceTabs({
                   No tasks in flight.
                 </p>
               ) : (
-                tasks
+                <>
+                {orphanRequests.map(req => (
+                  <div key={req.id} className="rounded-lg border border-white/10 bg-white/5 p-3 flex flex-col gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="text-sm font-medium text-white">{req.title ?? 'Untitled request'}</p>
+                      <span className="ml-auto text-[10px] text-gray-600">{timeSince(req.created_at)}</span>
+                    </div>
+                    <p className="text-[10px] text-gray-500">no task: came in from {req.source ?? 'outside the dashboard'}</p>
+                    <LinkedRequestPanel request={req} projectId={project.id} />
+                  </div>
+                ))}
+                {tasks
                   .filter(t => t.status === 'in_progress' || t.status === 'review')
                   .map(task => {
                     const relatedHandoff = handoffs.find(h => h.task_id === task.id)
@@ -1591,7 +1606,8 @@ export function ProjectWorkspaceTabs({
                         )}
                       </div>
                     )
-                  })
+                  })}
+                </>
               )}
             </div>
           )}

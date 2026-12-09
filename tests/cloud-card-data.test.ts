@@ -10,12 +10,16 @@ function fake(tables: Record<string, { rows?: Row[]; error?: string }>, calls: {
       const t = tables[table]
       const q: Record<string, unknown> = {}
       let cols = ''
+      const filters: ((r: Row) => boolean)[] = [] // eq/is/not narrow rows; in() stays unfiltered (as before)
       q.select = (c: string) => { cols = c; return q }
       q.in = () => q
+      q.eq = (col: string, v: unknown) => { filters.push(r => r[col] === v); return q }
+      q.is = (col: string, v: unknown) => { filters.push(r => (r[col] ?? null) === v); return q }
+      q.not = (col: string, _op: string, list: string) => { const out = list.replace(/[()]/g, '').split(','); filters.push(r => !out.includes(r[col] as string)); return q }
       q.order = () => q
       q.limit = (n: number) => {
         calls.push({ table, cols, limit: n })
-        return Promise.resolve(t.error ? { data: null, error: { message: t.error } } : { data: (t.rows ?? []).slice(0, n), error: null })
+        return Promise.resolve(t.error ? { data: null, error: { message: t.error } } : { data: (t.rows ?? []).filter(r => filters.every(f => f(r))).slice(0, n), error: null })
       }
       return q
     },
@@ -76,5 +80,13 @@ describe('loadLinkedRequests', () => {
     expect(linked.t1.cloud_cost_unavailable).toBe(true)
     expect(cloudCardView(linked.t1 as never)!.cost).toMatch(/^unavailable/)
     expect(console.error).toHaveBeenCalledWith('[project p2] cloud_sessions read failed', 'down')
+  })
+
+  it('returns open task-less requests for this project only (no finished ones, no other project)', async () => {
+    const o = (id: string, extra: Row = {}) => ({ id, task_id: null, project_id: 'p1', status: 'submitted', assigned_to: 'hermes', updated_at: 'x', ...extra })
+    const rows = [o('open'), o('done', { status: 'completed' }), o('other', { project_id: 'p2' }), req(7, { project_id: 'p1' })]
+    const { orphans, linked } = await loadLinkedRequests(fake({ mc_requests: { rows }, cloud_sessions: { rows: [] } }), 'p1', ['t7'], [])
+    expect(orphans.map(r => r.id)).toEqual(['open'])
+    expect(Object.keys(linked)).toEqual(['t7'])
   })
 })
