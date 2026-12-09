@@ -18,7 +18,7 @@ const ROUTES: Record<TaskRoute, { status: 'submitted' | 'queued'; worker: 'herme
 
 export type LinkedRequest = {
   id: string
-  task_id: string
+  task_id: string | null // null for requests that came in outside the dashboard (voice, Rio, agents)
   status: string
   phase: string | null
   assigned_to: string | null

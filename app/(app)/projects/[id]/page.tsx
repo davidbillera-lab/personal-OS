@@ -43,7 +43,7 @@ export default async function ProjectWorkspacePage({ params }: Props) {
 
   // Newest linked agent request per open task, plus the most recent done tasks (a shipped cloud build moves its task to
   // done and its PR link must stay visible). Bounded and loud about failures: see lib/cloud-card-data.ts.
-  const { linked: linkedRequests, note: cloudNote } = await loadLinkedRequests(
+  const { linked: linkedRequests, orphans: orphanRequests, note: cloudNote } = await loadLinkedRequests(
     supabase, id, (tasks ?? []).map(t => t.id), (doneTasks ?? []).map(t => t.id),
   )
 
@@ -79,6 +79,7 @@ export default async function ProjectWorkspacePage({ params }: Props) {
       health={health}
       killCriteriaChecks={(killChecks ?? []) as KillCriteriaCheck[]}
       linkedRequests={linkedRequests}
+      orphanRequests={orphanRequests}
       cloudReady={cloudBuildReadyNow()}
       cloudNote={cloudNote}
     />
