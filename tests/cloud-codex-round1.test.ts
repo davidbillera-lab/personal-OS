@@ -21,7 +21,7 @@ const ledger = (r: Rig, sid: string) => r.tables.cloud_sessions.find(l => l.sess
 const setHead = (r: Rig, entries: any[]) => r.g.trees.set(HEAD, { entries, truncated: false })
 const lastQc = (r: Rig) => r.qc.calls[r.qc.calls.length - 1]
 const sha256 = (t: string) => createHash('sha256').update(t, 'utf8').digest('hex')
-const PATHS = [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644' }]
+const PATHS = [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644', new_size: 2, old_size: 2 }]
 // Pinned, paths checked, waiting only for the reviewer.
 const reviewReady = (r: Rig, k = 1, over: Record<string, unknown> = {}) =>
   r.seedBuild(k, { cloud_head_sha: HEAD, cloud_base_sha: BASE, cloud_paths_checked_at: iso(T0 - 5000), cloud_paths: PATHS, ...over })
