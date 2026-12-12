@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyHunks, EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, type ReviewChange } from '@/lib/review-diff'
+import { applyHunks, EMPTY_BLOB_SHA, gitBlobSha, verifyReviewInput, MAX_TEXT_PROOF_BYTES, type ReviewChange } from '@/lib/review-diff'
 
 const sha = (t: string) => gitBlobSha(Buffer.from(t, 'utf8'))
 const lines = (n: number, tag = 'l') => Array.from({ length: n }, (_, i) => `${tag}${i + 1}`)
@@ -164,5 +164,65 @@ describe('applyHunks', () => {
   it('rejects hunks that overlap or run backwards', () => {
     const h = (oldStart: number) => ({ oldStart, oldCount: 1, lines: [{ op: ' ' as const, text: 'l1', noNl: false }] })
     expect(applyHunks(text(lines(3)), [h(2), h(1)])).toMatchObject({ ok: false })
+  })
+})
+
+describe('verifyReviewInput: every text-proof read is bounded by size before it and by length after it', () => {
+  const CAP = MAX_TEXT_PROOF_BYTES
+  const spy = (inner: (s: string) => Promise<Buffer>) => { const calls: string[] = []; return { calls, read: async (s: string) => { calls.push(s); return inner(s) } } }
+  const diff = header('lib/a.ts') + hunk1 + hunk2
+  const change = mod('lib/a.ts', base20, head20)
+
+  it('an over-cap base blob is refused unread, naming the file, as a block', async () => {
+    const s = spy(store(base20))
+    const res = await verifyReviewInput(diff, [change], s.read, { sizes: new Map([[change.old_sha!, CAP + 1], [change.new_sha!, 10]]) })
+    expect(res).toEqual({ ok: false, reason: "File lib/a.ts is 5.1 MB; the pipeline reads at most 5 MB of a text file to prove what the reviewer sees. Split or shrink it, or keep it out of the change, so the reviewer can't check it" })
+    expect(s.calls).toEqual([])
+  })
+
+  it('a base blob with no recorded size is refused unread, never treated as proven text', async () => {
+    const s = spy(store(base20))
+    const res = await verifyReviewInput(diff, [change], s.read, { sizes: new Map() })
+    expect(res).toMatchObject({ ok: false, reason: expect.stringMatching(/has no recorded size, so it was not downloaded/) })
+    expect(s.calls).toEqual([])
+  })
+
+  it('an over-cap non-allowlisted head blob is refused unread when the proof has to read it', async () => {
+    // GitHub's diff shows U+FFFD; the applied result does not hash to the pushed blob, so the head blob is read to name the cause.
+    const latin1 = Buffer.from('caf\xe9\n', 'latin1')
+    const headSha = gitBlobSha(latin1)
+    const c: ReviewChange = { path: 'docs/n.txt', old_sha: null, new_sha: headSha, old_mode: null, new_mode: '100644' }
+    const d = `${addHeader('docs/n.txt')}@@ -0,0 +1 @@\n+caf�\n`
+    const s = spy(async () => latin1)
+    const res = await verifyReviewInput(d, [c], s.read, { sizes: new Map([[headSha, CAP + 1]]) })
+    expect(res).toMatchObject({ ok: false, reason: expect.stringMatching(/is 5\.1 MB; the pipeline reads at most 5 MB/) })
+    expect(s.calls).toEqual([])
+    const under = await verifyReviewInput(d, [c], s.read, { sizes: new Map([[headSha, latin1.length]]) })
+    expect(under).toMatchObject({ ok: false, reason: expect.stringMatching(/not UTF-8 text/) }) // under the cap it is read and named as before
+    expect(s.calls).toEqual([headSha])
+  })
+
+  it('a blob whose recorded size was wrong (or absent) is caught by the length after the read', async () => {
+    const big = Buffer.alloc(CAP + 1, 0x61)
+    const oldSha = gitBlobSha(big)
+    const c: ReviewChange = { path: 'lib/a.ts', old_sha: oldSha, new_sha: sha('x\n'), old_mode: '100644', new_mode: '100644' }
+    const d = header('lib/a.ts') + '@@ -1 +1 @@\n-a\n+x\n'
+    const lied = spy(async () => big)
+    expect(await verifyReviewInput(d, [c], lied.read, { sizes: new Map([[oldSha, 10]]) })).toMatchObject({ ok: false, reason: expect.stringMatching(/is 5\.1 MB; the pipeline reads at most 5 MB/) })
+    expect(lied.calls).toEqual([oldSha]) // it was read (the size was wrong), then refused
+    // no size map at all (a caller that has no sizes): the same backstop
+    expect(await verifyReviewInput(d, [c], lied.read)).toMatchObject({ ok: false, reason: expect.stringMatching(/at most 5 MB/) })
+  })
+
+  it('an under-cap text file still passes with sizes supplied', async () => {
+    const s = spy(store(base20))
+    const res = await verifyReviewInput(diff, [change], s.read, { sizes: new Map([[change.old_sha!, Buffer.byteLength(base20)], [change.new_sha!, Buffer.byteLength(head20)]]) })
+    expect(res).toEqual({ ok: true })
+    expect(s.calls).toEqual([change.old_sha])
+  })
+
+  it('a read that throws still rejects (the caller defers or blocks by the error), it is never read as a pass', async () => {
+    const boom = new Error('github down')
+    await expect(verifyReviewInput(diff, [change], async () => { throw boom }, { sizes: new Map([[change.old_sha!, 10]]) })).rejects.toBe(boom)
   })
 })

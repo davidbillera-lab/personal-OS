@@ -299,6 +299,41 @@ Binary files /dev/null and b/public/big.png differ
     expect(none.r.g.calls.blobs).toEqual([])
   })
 
+  // The text proof's own reads: base blobs (and non-allowlisted head blobs) are sized from the trees before any download.
+  const textRow = (baseSize: number | null, saved: boolean) => {
+    const r = rig()
+    r.g.trees.set(BASE, { entries: [ent('lib/a.ts', A1, '100644', 'blob', baseSize), ent('package.json', 'p1'), ent('vercel.json', 'v1')], truncated: false })
+    r.seedBuild(1, saved ? {
+      cloud_head_sha: HEAD, cloud_base_sha: BASE, cloud_paths_checked_at: iso(T0 - 5000),
+      cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644', new_size: 2 }], // no old_size: saved before the field
+    } : {})
+    return r
+  }
+  it('a base blob over the text cap by the base tree is refused unread: blocked, no blob read, reviewer not paid for', async () => {
+    const r = textRow(5 * 1024 * 1024 + 1, true)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe("File lib/a.ts is 5.1 MB; the pipeline reads at most 5 MB of a text file to prove what the reviewer sees. Split or shrink it, or keep it out of the change, so the reviewer can't check it")
+    expect(r.g.calls.blobs).toEqual([])
+    expect(r.qc.calls).toEqual([])
+  })
+  it('a saved path with no old_size is sized from the base tree and then proven as usual; a base the tree cannot size is refused unread', async () => {
+    const ok = textRow(2, true)
+    expect(await fin(ok)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(ok.g.calls.blobs).toContain(A1)
+    const none = textRow(null, true)
+    expect(await fin(none)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(none.row(ID).cloud_outcome.reason).toMatch(/File lib\/a\.ts has no recorded size, so it was not downloaded/)
+    expect(none.g.calls.blobs).toEqual([])
+  })
+  it('a base blob read that fails defers the run; it never blocks and is never read as proven text', async () => {
+    const r = textRow(2, true)
+    const blob = r.github.blob
+    r.github.blob = async (repo: string, s: string, t: number) => { if (s === A1) throw new Error('github down'); return blob(repo, s, t) }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    expect(r.row(ID).cloud_outcome).toBeNull()
+    expect(r.qc.calls).toEqual([])
+  })
+
   it('a re-entry after a deferred run reuses the saved check: no binary is read again and the notes are the same', async () => {
     const r = rig()
     r.seedBuild()
