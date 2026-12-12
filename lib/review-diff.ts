@@ -434,18 +434,16 @@ class OverCap extends Error {}
 const textOverReason = (p: string, bytes: number) => cant(`File ${show(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the pipeline reads at most ${MAX_TEXT_PROOF_BYTES / 1_048_576} MB of a text file to prove what the reviewer sees. Split or shrink it, or keep it out of the change`)
 
 // readBlob returns the exact bytes of a git blob by sha. A rejection propagates (the caller decides defer vs block).
-// opts.sizes (blob sha -> bytes, from the git trees) bounds every read BEFORE it: over the cap, or a sha with no size, is refused
-// unread. The length of what was read is checked after as a backstop (also when sizes is absent).
+// opts.sizes (required; blob sha -> bytes, from the git trees) bounds every read BEFORE it: over the cap, or a sha with no size, is refused
+// unread. The length of what was read is checked after as a backstop.
 export async function verifyReviewInput(
-  diff: string, changes: ReviewChange[], rawRead: (sha: string) => Promise<Buffer>, opts: { concurrency?: number; sizes?: ReadonlyMap<string, number> } = {},
+  diff: string, changes: ReviewChange[], rawRead: (sha: string) => Promise<Buffer>, opts: { concurrency?: number; sizes: ReadonlyMap<string, number> },
 ): Promise<{ ok: true } | Fail> {
   const incomplete = (reason: string): Fail => ({ ok: false, reason })
   const readBlob = async (sha: string, path: string): Promise<Buffer> => {
-    if (opts.sizes) {
-      const n = opts.sizes.get(sha)
-      if (n === undefined) throw new OverCap(cant(`File ${show(path)} has no recorded size, so it was not downloaded. Start a new request`))
-      if (n > MAX_TEXT_PROOF_BYTES) throw new OverCap(textOverReason(path, n))
-    }
+    const n = opts.sizes.get(sha)
+    if (n === undefined) throw new OverCap(cant(`File ${show(path)} has no recorded size, so it was not downloaded. Start a new request`))
+    if (n > MAX_TEXT_PROOF_BYTES) throw new OverCap(textOverReason(path, n))
     const bytes = await rawRead(sha)
     if (bytes.length > MAX_TEXT_PROOF_BYTES) throw new OverCap(textOverReason(path, bytes.length))
     return bytes
