@@ -99,6 +99,8 @@ interface Props {
   linkedRequests: Record<string, LinkedRequest>
   // Open requests with no task (voice, Rio, agents); shown on In Flight.
   orphanRequests?: OrphanRequest[]
+  // Finished task-less requests that ran a cloud build; shown on Done so their PR stays reachable.
+  finishedOrphanRequests?: OrphanRequest[]
   // Computed server-side from env; the client only ever sees this boolean.
   cloudReady: boolean
   // Set when linked-request or cost reads failed or may be incomplete; shown instead of silently empty cards.
@@ -1188,11 +1190,13 @@ function DonePanel({
   doneTasks,
   handoffs,
   linkedRequests,
+  finishedOrphans,
 }: {
   project: Project
   doneTasks: Task[]
   handoffs: AgentHandoff[]
   linkedRequests: Record<string, LinkedRequest>
+  finishedOrphans: OrphanRequest[]
 }) {
   const [archiveState, setArchiveState] = useState<'idle' | 'confirm' | 'loading' | 'done'>('idle')
   const [isPending, startTransition] = useTransition()
@@ -1263,13 +1267,23 @@ function DonePanel({
       </div>
 
       {/* Task list */}
-      {doneTasks.length === 0 ? (
+      {doneTasks.length === 0 && finishedOrphans.length === 0 ? (
         <div className="py-12 text-center">
           <p className="text-sm text-gray-500">No completed tasks yet.</p>
           <p className="mt-1 text-xs text-gray-700">Completed tasks from In Flight will appear here.</p>
         </div>
       ) : (
         <div className="flex flex-col gap-2">
+          {finishedOrphans.map(req => (
+            <div key={req.id} className="rounded-lg border border-white/10 bg-white/5 p-3 flex flex-col gap-2">
+              <div className="flex items-start gap-2">
+                <p className="flex-1 text-sm font-medium text-white leading-snug">{req.title ?? 'Untitled request'}</p>
+                <span className="shrink-0 text-[10px] text-gray-600 mt-0.5">{timeSince(req.updated_at)}</span>
+              </div>
+              <p className="text-[10px] text-gray-500">no task: came in from {req.source ?? 'outside the dashboard'} ({req.status})</p>
+              <CloudBuildInfo request={req} />
+            </div>
+          ))}
           {doneTasks.map(task => {
             const commitUrl = task.id ? commitsByTask.get(task.id) : undefined
             return (
@@ -1329,6 +1343,7 @@ export function ProjectWorkspaceTabs({
   killCriteriaChecks,
   linkedRequests,
   orphanRequests = [],
+  finishedOrphanRequests = [],
   cloudReady,
   cloudNote,
 }: Props) {
@@ -1386,7 +1401,7 @@ export function ProjectWorkspaceTabs({
   const unreviewedDumps = brainDumps.filter(d => d.status === 'inbox' || d.status === 'reviewed').length
   const specReviewTasks = tasks.filter(t => t.status === 'pending' && t.generated_spec != null).length
   const inFlightTasks = tasks.filter(t => t.status === 'in_progress' || t.status === 'review').length + orphanRequests.length
-  const doneCount = doneTasks.length
+  const doneCount = doneTasks.length + finishedOrphanRequests.length
 
   const PIPELINE_STAGES: { key: ActiveStage; label: string; count: number }[] = [
     { key: 'dumps',       label: 'Dumps',       count: unreviewedDumps },
@@ -1619,6 +1634,7 @@ export function ProjectWorkspaceTabs({
               doneTasks={doneTasks}
               handoffs={handoffs}
               linkedRequests={linkedRequests}
+              finishedOrphans={finishedOrphanRequests}
             />
           )}
 

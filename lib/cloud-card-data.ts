@@ -14,6 +14,7 @@ export const DONE_REQUEST_COLUMNS = 'id, task_id, status, updated_at, cloud_star
 
 // A task-less request (voice, Rio, agents) shown on the In Flight tab; title/source/created_at feed its card.
 export const ORPHAN_REQUEST_COLUMNS = `${OPEN_REQUEST_COLUMNS}, title, source, created_at`
+export const FINISHED_ORPHAN_COLUMNS = `${DONE_REQUEST_COLUMNS}, title, source, created_at`
 export type OrphanRequest = LinkedRequest & { title: string | null; source: string | null; created_at: string }
 
 export const LOAD_NOTE = "Some build history didn't load. Cloud build details below may be missing; refresh to retry."
@@ -23,7 +24,7 @@ type SessionRow = { request_id: string; cost_cents: number | null; cost_recorded
 
 export async function loadLinkedRequests(
   sb: Sb, projectId: string, openTaskIds: string[], doneTaskIdsNewestFirst: string[],
-): Promise<{ linked: Record<string, LinkedRequest>; orphans: OrphanRequest[]; note: string | null }> {
+): Promise<{ linked: Record<string, LinkedRequest>; orphans: OrphanRequest[]; finishedOrphans: OrphanRequest[]; note: string | null }> {
   const linked: Record<string, LinkedRequest> = {}
   let note: string | null = null
   const fail = (what: string, detail: unknown) => {
@@ -51,10 +52,19 @@ export async function loadLinkedRequests(
     orphans = (data ?? []) as OrphanRequest[]
     if (orphans.length >= REQUEST_ROW_LIMIT) fail('mc_requests orphan read hit its row limit', REQUEST_ROW_LIMIT)
   }
-  await Promise.all([read(openTaskIds, OPEN_REQUEST_COLUMNS), read(doneIds, DONE_REQUEST_COLUMNS), readOrphans()])
+  // Finished task-less requests that ran a cloud build keep their PR/verdict visible on the Done tab, like a done task's.
+  // Same recency scope as done tasks (DONE_CARD_LIMIT, newest finish first); ones that never built have no PR and stay out.
+  let finishedOrphans: OrphanRequest[] = []
+  const readFinishedOrphans = async () => {
+    const { data, error } = await sb.from('mc_requests').select(FINISHED_ORPHAN_COLUMNS).eq('project_id', projectId).is('task_id', null)
+      .in('status', [...FINISHED_STATUSES]).not('cloud_start_claimed_at', 'is', null).order('updated_at', { ascending: false }).limit(DONE_CARD_LIMIT)
+    if (error) return fail('mc_requests finished orphan read failed', error.message ?? error)
+    finishedOrphans = (data ?? []) as OrphanRequest[]
+  }
+  await Promise.all([read(openTaskIds, OPEN_REQUEST_COLUMNS), read(doneIds, DONE_REQUEST_COLUMNS), readOrphans(), readFinishedOrphans()])
 
   // Cost lives on the session ledger. Open row = a session still being closed out.
-  const cloud = [...Object.values(linked), ...orphans].filter(r => r.cloud_start_claimed_at)
+  const cloud = [...Object.values(linked), ...orphans, ...finishedOrphans].filter(r => r.cloud_start_claimed_at)
   if (cloud.length > 0) {
     const { data, error } = await sb.from('cloud_sessions').select('request_id, cost_cents, cost_recorded_at')
       .in('request_id', cloud.map(r => r.id)).limit(LEDGER_ROW_LIMIT)
@@ -75,5 +85,5 @@ export async function loadLinkedRequests(
       if (e) { r.cloud_cost_cents = e.cents; r.cloud_cost_open = e.open }
     }
   }
-  return { linked, orphans, note }
+  return { linked, orphans, finishedOrphans, note }
 }
