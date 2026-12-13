@@ -10,16 +10,23 @@ function fake(tables: Record<string, { rows?: Row[]; error?: string }>, calls: {
       const t = tables[table]
       const q: Record<string, unknown> = {}
       let cols = ''
-      const filters: ((r: Row) => boolean)[] = [] // eq/is/not narrow rows; in() stays unfiltered (as before)
+      const filters: ((r: Row) => boolean)[] = [] // eq/is/in/not narrow rows like PostgREST
+      let sort: { col: string; asc: boolean } | null = null
       q.select = (c: string) => { cols = c; return q }
-      q.in = () => q
+      q.in = (col: string, list: unknown[]) => { filters.push(r => list.includes(r[col])); return q }
       q.eq = (col: string, v: unknown) => { filters.push(r => r[col] === v); return q }
       q.is = (col: string, v: unknown) => { filters.push(r => (r[col] ?? null) === v); return q }
-      q.not = (col: string, _op: string, list: string) => { const out = list.replace(/[()]/g, '').split(','); filters.push(r => !out.includes(r[col] as string)); return q }
-      q.order = () => q
+      q.not = (col: string, op: string, v: unknown) => {
+        if (op === 'is') filters.push(r => (r[col] ?? null) !== v)
+        else { const out = String(v).replace(/[()]/g, '').split(','); filters.push(r => !out.includes(r[col] as string)) }
+        return q
+      }
+      q.order = (col: string, o?: { ascending?: boolean }) => { sort = { col, asc: o?.ascending !== false }; return q }
       q.limit = (n: number) => {
         calls.push({ table, cols, limit: n })
-        return Promise.resolve(t.error ? { data: null, error: { message: t.error } } : { data: (t.rows ?? []).filter(r => filters.every(f => f(r))).slice(0, n), error: null })
+        let rows = (t.rows ?? []).filter(r => filters.every(f => f(r)))
+        if (sort) { const s = sort; rows = [...rows].sort((a, b) => (String(a[s.col]) < String(b[s.col]) ? -1 : String(a[s.col]) > String(b[s.col]) ? 1 : 0) * (s.asc ? 1 : -1)) }
+        return Promise.resolve(t.error ? { data: null, error: { message: t.error } } : { data: rows.slice(0, n), error: null })
       }
       return q
     },
@@ -88,5 +95,36 @@ describe('loadLinkedRequests', () => {
     const { orphans, linked } = await loadLinkedRequests(fake({ mc_requests: { rows }, cloud_sessions: { rows: [] } }), 'p1', ['t7'], [])
     expect(orphans.map(r => r.id)).toEqual(['open'])
     expect(Object.keys(linked)).toEqual(['t7'])
+  })
+
+  it('finished task-less requests: only built ones, this project only, newest finish first, with cost', async () => {
+    const f = (id: string, extra: Row = {}) => ({ id, task_id: null, project_id: 'p1', status: 'completed', updated_at: '2026-12-01', cloud_start_claimed_at: 'c', cloud_pr_url: `https://github.com/o/r/pull/${id.length}`, ...extra })
+    const rows = [
+      f('old', { updated_at: '2026-11-01' }), f('new', { updated_at: '2026-12-09' }), f('mid', { status: 'failed', updated_at: '2026-12-05' }),
+      f('never-built', { cloud_start_claimed_at: null, status: 'cancelled' }), f('other-project', { project_id: 'p2' }),
+      f('still-open', { status: 'in_progress' }), f('task-linked', { task_id: 't9' }),
+    ]
+    const sessions = [{ request_id: 'new', cost_cents: 250, cost_recorded_at: 't' }]
+    const { finishedOrphans, orphans, note } = await loadLinkedRequests(fake({ mc_requests: { rows }, cloud_sessions: { rows: sessions } }), 'p1', [], [])
+    expect(finishedOrphans.map(r => r.id)).toEqual(['new', 'mid', 'old'])
+    expect(finishedOrphans[0].cloud_pr_url).toContain('/pull/')
+    expect(finishedOrphans[0].cloud_cost_cents).toBe(250)
+    expect(orphans.map(r => r.id)).toEqual(['still-open'])
+    expect(note).toBeNull()
+  })
+
+  it('finished orphans are capped at the done-card limit, newest kept', async () => {
+    const rows = Array.from({ length: DONE_CARD_LIMIT + 5 }, (_, i) => ({ id: `f${i}`, task_id: null, project_id: 'p1', status: 'completed', updated_at: `2026-12-${String(i + 1).padStart(2, '0')}`, cloud_start_claimed_at: 'c' }))
+    const { finishedOrphans } = await loadLinkedRequests(fake({ mc_requests: { rows }, cloud_sessions: { rows: [] } }), 'p1', [], [])
+    expect(finishedOrphans).toHaveLength(DONE_CARD_LIMIT)
+    expect(finishedOrphans[0].id).toBe(`f${DONE_CARD_LIMIT + 4}`)
+  })
+
+  it('finished orphan read error: note + log, not an empty Done tab', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { finishedOrphans, note } = await loadLinkedRequests(fake({ mc_requests: { error: 'boom' } }), 'p5', [], [])
+    expect(note).toBe(LOAD_NOTE)
+    expect(finishedOrphans).toEqual([])
+    expect(console.error).toHaveBeenCalledWith('[project p5] mc_requests finished orphan read failed', 'boom')
   })
 })
