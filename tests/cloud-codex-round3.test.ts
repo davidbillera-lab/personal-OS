@@ -29,7 +29,7 @@ const sha256 = (t: string) => createHash('sha256').update(t, 'utf8').digest('hex
 const SHIP_REPORT = '# Codex QC Review — SHIP\n**Verdict:** SHIP ✅\n'
 const FIX_REPORT = '# Codex QC Review — FIX-FIRST\n**Verdict:** FIX-FIRST ⚠️\n'
 const boardCalls = () => h.route.mock.calls.filter(c => (c[0] as any).purpose === 'ship_advisory_board')
-const PATHS = [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644' }]
+const PATHS = [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644', new_size: 2, old_size: 2 }]
 const checkpoint = (over: Record<string, unknown> = {}) => ({ repo: REPO, base_sha: BASE, head_sha: HEAD, diff_sha256: sha256(diffOf(['lib/a.ts'])), verified_at: iso(T0), ...over })
 // Pinned, paths checked, waiting only for the reviewer.
 const reviewReady = (r: Rig, over: Record<string, unknown> = {}) =>

@@ -428,11 +428,26 @@ export function inspectBinary(path: string, bytes: Buffer): BinaryInspection {
   return { ok: true, kind, width: s[0], height: s[1], bytes: bytes.length }
 }
 
+// The text proof rebuilds each file from its WHOLE base blob, so a text blob over this is refused, not read in part.
+export const MAX_TEXT_PROOF_BYTES = 5 * 1024 * 1024
+class OverCap extends Error {}
+const textOverReason = (p: string, bytes: number) => cant(`File ${show(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the pipeline reads at most ${MAX_TEXT_PROOF_BYTES / 1_048_576} MB of a text file to prove what the reviewer sees. Split or shrink it, or keep it out of the change`)
+
 // readBlob returns the exact bytes of a git blob by sha. A rejection propagates (the caller decides defer vs block).
+// opts.sizes (required; blob sha -> bytes, from the git trees) bounds every read BEFORE it: over the cap, or a sha with no size, is refused
+// unread. The length of what was read is checked after as a backstop.
 export async function verifyReviewInput(
-  diff: string, changes: ReviewChange[], readBlob: (sha: string) => Promise<Buffer>, opts: { concurrency?: number } = {},
+  diff: string, changes: ReviewChange[], rawRead: (sha: string) => Promise<Buffer>, opts: { concurrency?: number; sizes: ReadonlyMap<string, number> },
 ): Promise<{ ok: true } | Fail> {
   const incomplete = (reason: string): Fail => ({ ok: false, reason })
+  const readBlob = async (sha: string, path: string): Promise<Buffer> => {
+    const n = opts.sizes.get(sha)
+    if (n === undefined) throw new OverCap(cant(`File ${show(path)} has no recorded size, so it was not downloaded. Start a new request`))
+    if (n > MAX_TEXT_PROOF_BYTES) throw new OverCap(textOverReason(path, n))
+    const bytes = await rawRead(sha)
+    if (bytes.length > MAX_TEXT_PROOF_BYTES) throw new OverCap(textOverReason(path, bytes.length))
+    return bytes
+  }
   const blocks = splitBlocks(diff)
   if (!blocks) return incomplete(unreadableDiffReason(changes.map(c => c.path), "GitHub's diff of this change couldn't be read, so the reviewer can't check it"))
   const byPath = new Map(changes.map(c => [c.path, c]))
@@ -479,7 +494,7 @@ export async function verifyReviewInput(
     // pushed blob itself is confirmed not to be UTF-8. Any other mismatch keeps the generic reason.
     const mismatch = async (generic: string): Promise<Fail> => {
       if (j.headSha && j.headSha !== EMPTY_BLOB_SHA && blk.body.some(l => l.includes('\uFFFD'))) {
-        try { if (strictUtf8(await readBlob(j.headSha)) === null) return incomplete(notUtf8(blk.b)) } catch { /* the generic reason says it */ }
+        try { if (strictUtf8(await readBlob(j.headSha, blk.b)) === null) return incomplete(notUtf8(blk.b)) } catch (e) { if (e instanceof OverCap) return incomplete(e.message) /* else the generic reason says it */ }
       }
       return incomplete(generic)
     }
@@ -489,7 +504,8 @@ export async function verifyReviewInput(
         // No hunk: content is unchanged (exact rename, mode-only change), so the blob id must not change.
         return j.headSha === j.baseSha ? null : incomplete(cant(`GitHub's diff shows no changes for ${show(blk.b)} although it changed (usually a file too large for the diff)`))
       }
-      const text = strictUtf8(await readBlob(j.baseSha))
+      let text: string | null
+      try { text = strictUtf8(await readBlob(j.baseSha, blk.a)) } catch (e) { if (e instanceof OverCap) return incomplete(e.message); throw e }
       if (text === null) return incomplete(notUtf8(blk.b))
       base = text
     }

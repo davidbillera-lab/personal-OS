@@ -20,6 +20,7 @@ import { GitHubHttpError } from '@/lib/github'
 import { gifBytes, pngBytes } from './helpers/binary-bytes'
 import { A1, A2, BASE, baseTree, ENV, HEAD, REPO, T0, headTree, diffOf, ent, iso, rig, summaryText, uid, type Rig } from './helpers/cloud-rig'
 
+const proof = (d: string, c: ReviewChange[], r: (s: string) => Promise<Buffer>) => verifyReviewInput(d, c, r, { sizes: new Map(c.flatMap(x => [x.old_sha, x.new_sha]).filter((x): x is string => !!x).map(x => [x, 10] as const)) }) // a small size for every blob
 const ID = uid(1)
 const HOUR = 3_600_000
 const fin = (r: Rig, deps = r.deps(), deadline = makeDeadline(r.clock.t)) => finishCloudBuild(ID, { deadline, deps })
@@ -299,6 +300,41 @@ Binary files /dev/null and b/public/big.png differ
     expect(none.r.g.calls.blobs).toEqual([])
   })
 
+  // The text proof's own reads: base blobs (and non-allowlisted head blobs) are sized from the trees before any download.
+  const textRow = (baseSize: number | null, saved: boolean) => {
+    const r = rig()
+    r.g.trees.set(BASE, { entries: [ent('lib/a.ts', A1, '100644', 'blob', baseSize), ent('package.json', 'p1'), ent('vercel.json', 'v1')], truncated: false })
+    r.seedBuild(1, saved ? {
+      cloud_head_sha: HEAD, cloud_base_sha: BASE, cloud_paths_checked_at: iso(T0 - 5000),
+      cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644', new_size: 2 }], // no old_size: saved before the field
+    } : {})
+    return r
+  }
+  it('a base blob over the text cap by the base tree is refused unread: blocked, no blob read, reviewer not paid for', async () => {
+    const r = textRow(5 * 1024 * 1024 + 1, true)
+    expect(await fin(r)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(r.row(ID).cloud_outcome.reason).toBe("File lib/a.ts is 5.1 MB; the pipeline reads at most 5 MB of a text file to prove what the reviewer sees. Split or shrink it, or keep it out of the change, so the reviewer can't check it")
+    expect(r.g.calls.blobs).toEqual([])
+    expect(r.qc.calls).toEqual([])
+  })
+  it('a saved path with no old_size is sized from the base tree and then proven as usual; a base the tree cannot size is refused unread', async () => {
+    const ok = textRow(2, true)
+    expect(await fin(ok)).toEqual({ state: 'finished', status: 'awaiting_approval' })
+    expect(ok.g.calls.blobs).toContain(A1)
+    const none = textRow(null, true)
+    expect(await fin(none)).toEqual({ state: 'finished', status: 'blocked' })
+    expect(none.row(ID).cloud_outcome.reason).toMatch(/File lib\/a\.ts has no recorded size, so it was not downloaded/)
+    expect(none.g.calls.blobs).toEqual([])
+  })
+  it('a base blob read that fails defers the run; it never blocks and is never read as proven text', async () => {
+    const r = textRow(2, true)
+    const blob = r.github.blob
+    r.github.blob = async (repo: string, s: string, t: number) => { if (s === A1) throw new Error('github down'); return blob(repo, s, t) }
+    expect(await fin(r)).toMatchObject({ state: 'deferred' })
+    expect(r.row(ID).cloud_outcome).toBeNull()
+    expect(r.qc.calls).toEqual([])
+  })
+
   it('a re-entry after a deferred run reuses the saved check: no binary is read again and the notes are the same', async () => {
     const r = rig()
     r.seedBuild()
@@ -575,31 +611,31 @@ ${String.fromCharCode(92)} No newline at end of file
 
     it('an allowlisted binary passes on its blob id and mode alone (no blob read); a wrong blob id, a wrong mode or an extra extension does not', async () => {
       const c = add('a/i.PNG', PNG)
-      expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [c], noRead)).toEqual({ ok: true })
-      expect(await verifyReviewInput(blk('a/i.PNG', 'f'.repeat(40)), [c], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/blob ids do not match/) })
+      expect(await proof(blk('a/i.PNG', c.new_sha!), [c], noRead)).toEqual({ ok: true })
+      expect(await proof(blk('a/i.PNG', 'f'.repeat(40)), [c], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/blob ids do not match/) })
       // a tree mode that differs from the diff's header is a mismatch (consistency; the policy test is below)
       const exec = { ...c, new_mode: '100755' }
-      expect(await verifyReviewInput(blk('a/i.PNG', c.new_sha!), [exec], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode in the diff does not match/) })
+      expect(await proof(blk('a/i.PNG', c.new_sha!), [exec], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode in the diff does not match/) })
       const jar = add('a/x.jar', PNG)
-      expect(await verifyReviewInput(blk('a/x.jar', jar.new_sha!), [jar], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file \(\.jar\)/) })
+      expect(await proof(blk('a/x.jar', jar.new_sha!), [jar], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file \(\.jar\)/) })
       const noExt = add('a/Makefile2', PNG)
-      expect(await verifyReviewInput(blk('a/Makefile2', noExt.new_sha!), [noExt], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file and only images/) })
+      expect(await proof(blk('a/Makefile2', noExt.new_sha!), [noExt], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/binary file and only images/) })
     })
 
     it('policy, not just consistency: diff and tree agreeing on 100755, 120000 or 160000 is still refused; so is an old side that is not regular', async () => {
       for (const mode of ['100755', '120000', '160000', '100664']) {
         const c = { ...add('a/i.png', PNG), new_mode: mode }
         const diff = blk('a/i.png', c.new_sha!).replace('new file mode 100644', `new file mode ${mode}`)
-        expect(await verifyReviewInput(diff, [c], noRead)).toEqual({ ok: false, reason: `File a/i.png is a binary file with file mode ${mode}, and only regular non-executable files (mode 100644) are let through, so the reviewer can't check it` })
+        expect(await proof(diff, [c], noRead)).toEqual({ ok: false, reason: `File a/i.png is a binary file with file mode ${mode}, and only regular non-executable files (mode 100644) are let through, so the reviewer can't check it` })
       }
       // a binary removed from an executable mode (old side) is refused too
       const old = Buffer.from('old')
       const gone: ReviewChange = { path: 'a/g.png', old_sha: gitBlobSha(old), new_sha: null, old_mode: '100755', new_mode: null }
       const delDiff = `diff --git a/a/g.png b/a/g.png\ndeleted file mode 100755\nindex ${gone.old_sha!.slice(0, 7)}..0000000\nBinary files a/a/g.png and /dev/null differ\n`
-      expect(await verifyReviewInput(delDiff, [gone], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode 100755/) })
+      expect(await proof(delDiff, [gone], noRead)).toMatchObject({ ok: false, reason: expect.stringMatching(/file mode 100755/) })
       // the regular case still passes, as a delete too
       const ok = { ...gone, old_mode: '100644' }
-      expect(await verifyReviewInput(delDiff.replace('100755', '100644'), [ok], noRead)).toEqual({ ok: true })
+      expect(await proof(delDiff.replace('100755', '100644'), [ok], noRead)).toEqual({ ok: true })
     })
 
     it('the cheap pre-filter applies the same policy', () => {
@@ -614,15 +650,15 @@ ${String.fromCharCode(92)} No newline at end of file
       const newB = Buffer.from('new-bytes-\x00')
       const c: ReviewChange = { path: 'f/x.woff2', old_sha: gitBlobSha(oldB), new_sha: gitBlobSha(newB), old_mode: '100644', new_mode: '100644' }
       const diff = `diff --git a/f/x.woff2 b/f/x.woff2\nindex ${c.old_sha!.slice(0, 7)}..${c.new_sha!.slice(0, 7)} 100644\nBinary files a/f/x.woff2 and b/f/x.woff2 differ\n`
-      expect(await verifyReviewInput(diff, [c], noRead)).toEqual({ ok: true })
-      expect(await verifyReviewInput(diff.replace(c.old_sha!.slice(0, 7), '1234567'), [c], noRead)).toMatchObject({ ok: false })
+      expect(await proof(diff, [c], noRead)).toEqual({ ok: true })
+      expect(await proof(diff.replace(c.old_sha!.slice(0, 7), '1234567'), [c], noRead)).toMatchObject({ ok: false })
     })
 
     it('a non-UTF-8 base file is named as that', async () => {
       const base = Buffer.from('caf\xe9\n', 'latin1')
       const c: ReviewChange = { path: 't.txt', old_sha: gitBlobSha(base), new_sha: gitBlobSha(Buffer.from('x\n')), old_mode: '100644', new_mode: '100644' }
       const diff = 'diff --git a/t.txt b/t.txt\nindex 1..2 100644\n--- a/t.txt\n+++ b/t.txt\n@@ -1 +1 @@\n-caf\uFFFD\n+x\n'
-      expect(await verifyReviewInput(diff, [c], async () => base)).toEqual({ ok: false, reason: "File t.txt is not UTF-8 text, so the reviewer can't check it" })
+      expect(await proof(diff, [c], async () => base)).toEqual({ ok: false, reason: "File t.txt is not UTF-8 text, so the reviewer can't check it" })
     })
   })
 })

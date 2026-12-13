@@ -170,7 +170,7 @@ describe('Handle-during item 1: a review-ready request reaches its reviewer', ()
         id: uid(n), title: `R${n}`, project_id: 'p1', task_id: `t${n}`, status: 'in_progress', cloud_start_claimed_at: iso(T0 - 3_600_000),
         cloud_session_id: `sess_${n}`, cloud_repo: 'davidbillera-lab/personal-OS', cloud_branch: `mc-build-${uid(n)}`, cloud_head_sha: HEAD, cloud_base_sha: BASE,
         cloud_finish_requested_at: iso(T0 - 600_000), cloud_finish_lease_id: null, cloud_finish_lease_at: null,
-        cloud_paths_checked_at: iso(T0 - 500_000), cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644' }],
+        cloud_paths_checked_at: iso(T0 - 500_000), cloud_paths: [{ path: 'lib/a.ts', status: 'modified', old_sha: A1, new_sha: A2, old_mode: '100644', new_mode: '100644', new_size: 2, old_size: 2 }],
         cloud_qc: null, cloud_pr_url: null, cloud_notified_at: null, cloud_outcome: null,
       })
       w.sessions.set(`sess_${n}`, { id: `sess_${n}`, status: 'idle', archived_at: null, usage: { list_cost: { amount: '125', currency: 'USD' } }, final: summary } as any)

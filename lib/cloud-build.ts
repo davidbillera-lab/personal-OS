@@ -428,6 +428,7 @@ export type PathChange = {
   old_sha: string | null; new_sha: string | null
   old_mode: string | null; new_mode: string | null
   new_size?: number // bytes of the head blob, from the tree (absent on a path saved before this field)
+  old_size?: number // bytes of the base blob, from the base tree (absent on a path saved before this field)
 }
 
 // Complete change set from two full recursive trees, by path, blob sha and mode. A rename is a removed path plus an
@@ -437,13 +438,14 @@ export function diffTrees(base: GitTreeEntry[], head: GitTreeEntry[]): PathChang
   const b = new Map(base.filter(leaf).map(e => [e.path, e]))
   const h = new Map(head.filter(leaf).map(e => [e.path, e]))
   const sz = (e: GitTreeEntry) => (typeof e.size === 'number' ? { new_size: e.size } : {})
+  const osz = (e: GitTreeEntry) => (typeof e.size === 'number' ? { old_size: e.size } : {})
   const out: PathChange[] = []
   for (const [path, e] of h) {
     const o = b.get(path)
     if (!o) out.push({ path, status: 'added', old_sha: null, new_sha: e.sha, old_mode: null, new_mode: e.mode, ...sz(e) })
-    else if (o.sha !== e.sha || o.mode !== e.mode) out.push({ path, status: 'modified', old_sha: o.sha, new_sha: e.sha, old_mode: o.mode, new_mode: e.mode, ...sz(e) })
+    else if (o.sha !== e.sha || o.mode !== e.mode) out.push({ path, status: 'modified', old_sha: o.sha, new_sha: e.sha, old_mode: o.mode, new_mode: e.mode, ...sz(e), ...osz(o) })
   }
-  for (const [path, o] of b) if (!h.has(path)) out.push({ path, status: 'removed', old_sha: o.sha, new_sha: null, old_mode: o.mode, new_mode: null })
+  for (const [path, o] of b) if (!h.has(path)) out.push({ path, status: 'removed', old_sha: o.sha, new_sha: null, old_mode: o.mode, new_mode: null, ...osz(o) })
   return out.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0))
 }
 
@@ -1117,9 +1119,9 @@ const checkable = (paths: PathChange[]): PathChange[] => paths.filter(c => c.new
 const overReason = (p: string, bytes: number) => `File ${shownPath(p)} is ${(Math.ceil((bytes / 1_048_576) * 10) / 10).toFixed(1)} MB; the limit is 5 MB per file. Compress or resize it, or keep it out of the repo.`
 // The limits that need no download: the number of files and each file's size from the tree. decide() applies them BEFORE any
 // blob is read (the text proof reads allowlisted paths too); checkBinaries applies them again as a backstop.
-// Invariant (allowlisted binary head blobs only): such a blob is not downloaded without its size known and under the cap. The text
-// proof's reads (base blobs, non-allowlisted head blobs) are not size-bounded. A path saved before the tree size was recorded
-// (new_size absent) is sized from the head tree by sizeFromTree before anything is read; one still unsized here is refused.
+// Invariant (allowlisted binary head blobs): such a blob is not downloaded without its size known and under the cap. A path saved
+// before the tree size was recorded (new_size absent) is sized from the head tree by sizeFromTree before anything is read; one
+// still unsized here is refused. The text proof's reads have their own cap (textProofSizes, MAX_TEXT_PROOF_BYTES in review-diff.ts).
 export function binaryLimitReason(paths: PathChange[]): string | null {
   const todo = checkable(paths)
   if (todo.length > MAX_CHECKED_BINARIES) return `This change adds or changes ${todo.length} binary files; the pipeline checks at most ${MAX_CHECKED_BINARIES}. Split it into smaller requests.`
@@ -1132,6 +1134,20 @@ export function binaryLimitReason(paths: PathChange[]): string | null {
 export const sizeFromTree = (paths: PathChange[], entries: GitTreeEntry[]): PathChange[] => {
   const at = new Map(entries.map(e => [e.path, e]))
   return paths.map(c => { const e = at.get(c.path); return typeof c.new_size !== 'number' && c.new_sha && e?.sha === c.new_sha && typeof e.size === 'number' ? { ...c, new_size: e.size } : c })
+}
+// Same for the base side: old_size from the base tree, only where the tree entry has the same blob id.
+export const oldSizeFromTree = (paths: PathChange[], entries: GitTreeEntry[]): PathChange[] => {
+  const at = new Map(entries.map(e => [e.path, e]))
+  return paths.map(c => { const e = at.get(c.path); return typeof c.old_size !== 'number' && c.old_sha && e?.sha === c.old_sha && typeof e.size === 'number' ? { ...c, old_size: e.size } : c })
+}
+// sha -> bytes for every blob the text proof may read. A sha missing here is refused unread by verifyReviewInput.
+export const textProofSizes = (paths: PathChange[]): Map<string, number> => {
+  const m = new Map<string, number>()
+  for (const c of paths) {
+    if (c.old_sha && typeof c.old_size === 'number') m.set(c.old_sha, c.old_size)
+    if (c.new_sha && typeof c.new_size === 'number') m.set(c.new_sha, c.new_size)
+  }
+  return m
 }
 export async function checkBinaries(
   paths: PathChange[], binaries: BinaryNote[], read: (sha: string) => Promise<Buffer>, prior: unknown = undefined,
@@ -1315,10 +1331,16 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
     if (paths.length > MAX_VERIFY_PATHS) return block(`This change has ${paths.length} files and the reviewer checks at most ${MAX_VERIFY_PATHS}, so it is too many to verify; split it into smaller requests`, kept)
     // The binary count and size limits come before any download, including the text proof's reads below. A path saved before
     // sizes were recorded is sized from the head tree first.
-    if (checkable(paths).some(c => typeof c.new_size !== 'number')) {
+    // The same holds for every blob the text proof reads (base blobs, and head blobs of non-allowlisted paths): sized from the trees first.
+    if (paths.some(c => c.new_sha && typeof c.new_size !== 'number')) {
       const t = await gh.tree(repo, headSha, budget(deps, deadline))
       if (t.truncated) return block('change set too large to verify', kept)
       paths = sizeFromTree(paths, t.entries)
+    }
+    if (paths.some(c => c.old_sha && typeof c.old_size !== 'number')) {
+      const t = await gh.tree(repo, baseSha, budget(deps, deadline))
+      if (t.truncated) return block('change set too large to verify', kept)
+      paths = oldSizeFromTree(paths, t.entries)
     }
     const overLimit = binaryLimitReason(paths)
     if (overLimit) return block(overLimit, kept)
@@ -1348,7 +1370,7 @@ async function decide(row: CloudRow, lease: string, deps: FinishDeps, deadline: 
       const proofBy: Deadline = { ...deadline, at: deadline.at - (deadline.capMs ?? CAP_API_MS) }
       let proof: Awaited<ReturnType<typeof verifyReviewInput>>
       try {
-        proof = await verifyReviewInput(diff, paths, sha => gh.blob(repo, sha, budget(deps, proofBy)))
+        proof = await verifyReviewInput(diff, paths, sha => gh.blob(repo, sha, budget(deps, proofBy)), { sizes: textProofSizes(paths) })
       } catch (err) {
         if (definite(err, [403, 404, 422])) return block("A file from the base commit could not be read from GitHub, so the reviewer can't check this change", kept)
         throw err

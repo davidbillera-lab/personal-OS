@@ -106,6 +106,9 @@ Done (PR #77):
 - Saved `cloud_paths` entries without `new_size` are sized from the head tree before any read of an allowlisted binary head blob; an unsizable one is refused unread.
 - Refusals show a recognizable path (`shownPath`: non-ASCII kept, bidi and zero-width removed, long paths elided in the middle).
 
+Done (text-proof bound):
+- Text-proof reads (`verifyReviewInput`: base blobs, and the non-allowlisted head blob it reads to name a non-UTF-8 cause) are bounded by tree size before the read and by length after it. Cap: 5 MB (`MAX_TEXT_PROOF_BYTES`), refused whole rather than read in part, because the proof rebuilds the file from the whole base blob. Sizes come from the head tree (`new_size`) and the base tree (`old_size`, new field on `PathChange`); a saved path without them is sized from the trees first, and a blob with no size is refused unread. Over the cap or unsized is a block, and so is a definite GitHub 403, 404 or 422 on the blob read; any other read error (timeout, 5xx, rate limit) defers. `opts.sizes` is required on `verifyReviewInput`. The after-read length check catches a wrong or missing size only after the download. The check bounds what the pipeline hands to the proof, not the memory GitHub's response uses while it is downloaded. `lib/plan-draft.ts` also reads blobs; it is the plan drafter, not this check, and is not covered.
+
 Remaining:
+- A PR that modifies or deletes a base text file over 5 MB (for example a huge lockfile) is blocked; there is no per-file exception.
 - Real-encoder samples for WOFF, WOFF2, TTF and OTF: no font encoder is available offline on the build machine; those formats still rely on hand-built samples.
-- Text-proof reads (base blobs and non-allowlisted head blobs) are not size-bounded.
