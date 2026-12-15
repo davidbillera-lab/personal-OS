@@ -10,7 +10,7 @@ import { chatVerdictWrite, overrideInfo, parseChatRecommendation } from '@/lib/a
 import { recordModelCallFailure } from '@/lib/model-failure'
 
 const anthropic = new Anthropic({ apiKey: cleanEnv(process.env.ANTHROPIC_API_KEY) })
-const MODEL = 'claude-sonnet-4-6'
+const MODEL = 'claude-sonnet-5-5'
 
 const SYSTEM_PROMPT = `You are the Advisory Board for a solo AI-native holdco operator. Four personas respond together to every message.
 
@@ -152,7 +152,7 @@ Brain dump (type: ${dump.classified_type ?? 'unclassified'}):
 
     const response = await anthropic.messages.create({
       model: MODEL,
-      max_tokens: 2048,
+      max_tokens: 8192,
       system: SYSTEM_PROMPT,
       messages,
     }).catch((err: unknown) => {

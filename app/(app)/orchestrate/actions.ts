@@ -74,7 +74,7 @@ SCOPE and OFF-LIMITS are required sections. Be explicit — list specific files,
   }
 
   let raw: string | undefined
-  let usedModel = 'claude-sonnet-4-6'
+  let usedModel = 'claude-sonnet-5-5'
 
   try {
     const result = await routeTask({ ...callArgs, complexity_tier: 2 })
@@ -89,7 +89,7 @@ SCOPE and OFF-LIMITS are required sections. Be explicit — list specific files,
     } catch (err2) {
       console.error('[generateSpec] Codex failed, escalating to Opus:', err2)
       try {
-        const result = await routeTask({ ...callArgs, complexity_tier: 3, model: 'claude-opus-4-7' })
+        const result = await routeTask({ ...callArgs, complexity_tier: 3, model: 'claude-opus-5-5' })
         raw = result.text
         usedModel = result.model
       } catch (err3) {

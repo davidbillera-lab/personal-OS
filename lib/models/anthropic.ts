@@ -21,7 +21,7 @@ export async function callAnthropic(
 ): Promise<AdapterResponse> {
   const response = await client().messages.create({
     model,
-    max_tokens: options?.max_tokens ?? 4096,
+    max_tokens: options?.max_tokens ?? 16000,
     system: options?.system,
     messages: [{ role: 'user', content: prompt }],
   }, options?.signal ? { signal: options.signal } : undefined)

@@ -178,7 +178,7 @@ export async function draftPlanForRequest(input: PlanDraftInput, deps: PlanDraft
   ].join('\n\n')
   const draft = await deps.routeTask({
     prompt: planPrompt, system: planSystemPrompt(), complexity_tier: 2, purpose: 'plan_draft',
-    project_id: projectId, max_tokens: 8192, signal,
+    project_id: projectId, max_tokens: 16000, signal,
   })
   if (draft.finish_reason === 'length') return { ok: false, error: 'The plan was cut off; nothing was saved. Try again.' }
 

@@ -10,13 +10,13 @@ export type ComplexityTier = 1 | 2 | 3 | 4
 // Tier → primary model mapping
 const TIER_MODEL: Record<ComplexityTier, string> = {
   1: 'claude-haiku-4-5-20251001',
-  2: 'claude-sonnet-4-6',
-  3: 'claude-opus-4-7',
-  4: 'claude-opus-4-7', // tier 4 callers usually pass an explicit model
+  2: 'claude-sonnet-5-5',
+  3: 'claude-opus-5-5',
+  4: 'claude-opus-5-5', // tier 4 callers usually pass an explicit model
 }
 
 // Anthropic models for tiers 1-3
-const ANTHROPIC_TIERS = new Set(['claude-haiku-4-5-20251001', 'claude-sonnet-4-6', 'claude-opus-4-7'])
+const ANTHROPIC_TIERS = new Set(['claude-haiku-4-5-20251001', 'claude-sonnet-5-5', 'claude-opus-5-5'])
 
 type AdapterResult = { text: string; tokens_in: number; tokens_out: number; finish_reason?: string }
 
@@ -138,7 +138,7 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[], p
   // Tier 3: race Opus vs GPT-4o in parallel
   if (complexity_tier === 3 && !modelOverride) {
     const [opusResult, gptResult] = await Promise.allSettled([
-      callModel(prompt, 'claude-opus-4-7', { system, max_tokens, signal }),
+      callModel(prompt, 'claude-opus-5-5', { system, max_tokens, signal }),
       callModel(prompt, 'gpt-4o', { system, max_tokens, signal }),
     ])
 
@@ -147,7 +147,7 @@ async function routeTaskInner(input: RouteTaskInput, attempts: ModelAttempt[], p
 
     if (opusResult.status === 'fulfilled') {
       winner = opusResult.value
-      winnerModel = 'claude-opus-4-7'
+      winnerModel = 'claude-opus-5-5'
     } else if (gptResult.status === 'fulfilled') {
       winner = gptResult.value
       winnerModel = 'gpt-4o'
