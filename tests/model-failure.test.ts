@@ -34,7 +34,7 @@ describe('model-call failures, per attempt', () => {
     const res = await routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'spec_generation', supabase: d.client })
     expect(res.text).toBe('ok')
     expect(d.audit).toEqual([expect.objectContaining({ tool: 'model_fallback_used', ok: true, error: 'http_5xx' })])
-    expect(detail(d.audit[0])).toMatchObject({ model: 'claude-sonnet-4-6', category: 'http_5xx' })
+    expect(detail(d.audit[0])).toMatchObject({ model: 'claude-sonnet-5-5', category: 'http_5xx' })
   })
 
   it('tier 3 attributes the failure to the model that actually failed, in both directions', async () => {
@@ -42,7 +42,7 @@ describe('model-call failures, per attempt', () => {
     anth.mockRejectedValue(apiErr(401)); oai.mockResolvedValue(ok)
     let d = db()
     await routeTask({ prompt: 'p', complexity_tier: 3, purpose: 'x', supabase: d.client })
-    expect(d.audit.map(r => [r.tool, detail(r).model, detail(r).category])).toEqual([['model_fallback_used', 'claude-opus-4-7', 'auth']])
+    expect(d.audit.map(r => [r.tool, detail(r).model, detail(r).category])).toEqual([['model_fallback_used', 'claude-opus-5-5', 'auth']])
     anth.mockReset(); anth.mockResolvedValue(ok); oai.mockReset(); oai.mockRejectedValue(apiErr(503))
     d = db()
     await routeTask({ prompt: 'p', complexity_tier: 3, purpose: 'x', supabase: d.client })
@@ -50,7 +50,7 @@ describe('model-call failures, per attempt', () => {
     anth.mockReset(); anth.mockRejectedValue(apiErr(500)); oai.mockReset(); oai.mockRejectedValue(apiErr(500))
     d = db()
     await expect(routeTask({ prompt: 'p', complexity_tier: 3, purpose: 'x', supabase: d.client })).rejects.toThrow()
-    expect(d.audit.map(r => [r.tool, detail(r).model]).sort()).toEqual([['model_call_failed', 'claude-opus-4-7'], ['model_call_failed', 'gpt-4o']])
+    expect(d.audit.map(r => [r.tool, detail(r).model]).sort()).toEqual([['model_call_failed', 'claude-opus-5-5'], ['model_call_failed', 'gpt-4o']])
   })
 
   it('a caller-initiated abort is not recorded, on the failed or the rescued path', async () => {
@@ -71,7 +71,7 @@ describe('model-call failures, per attempt', () => {
     anth.mockRejectedValueOnce(apiErr(429)).mockImplementationOnce(async () => { ac.abort(); throw new Error('aborted') })
     const d = db()
     await expect(routeTask({ prompt: 'p', complexity_tier: 2, purpose: 'x', signal: ac.signal, supabase: d.client })).rejects.toThrow()
-    expect(d.audit.map(r => [r.tool, detail(r).model, detail(r).category])).toEqual([['model_call_failed', 'claude-sonnet-4-6', 'rate_limit']])
+    expect(d.audit.map(r => [r.tool, detail(r).model, detail(r).category])).toEqual([['model_call_failed', 'claude-sonnet-5-5', 'rate_limit']])
   })
 
   it('a hung audit write does not hold up a rescued answer', async () => {

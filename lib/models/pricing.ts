@@ -1,6 +1,8 @@
 // Prices are per 1M tokens (USD). Update when provider pricing changes.
 export const PRICING: Record<string, { in: number; out: number }> = {
   'claude-haiku-4-5-20251001': { in: 0.80,  out: 4.00  },
+  'claude-sonnet-5-5':         { in: 2.00,  out: 10.00 },
+  'claude-opus-5-5':           { in: 4.00,  out: 20.00 },
   'claude-sonnet-4-6':         { in: 3.00,  out: 15.00 },
   'claude-opus-4-7':           { in: 15.00, out: 75.00 },
   'gpt-4o-mini':               { in: 0.15,  out: 0.60  },

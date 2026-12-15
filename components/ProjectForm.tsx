@@ -7,8 +7,8 @@ const TIERS: { value: ProjectTier; label: string }[] = [
   { value: 3, label: 'Tier 3 — Personal / Family' },
 ]
 const LEAD_MODELS = [
-  'claude-sonnet-4-6',
-  'claude-opus-4-7',
+  'claude-sonnet-5-5',
+  'claude-opus-5-5',
   'claude-haiku-4-5-20251001',
   'codex-mini-latest',
 ]
@@ -149,7 +149,7 @@ export function ProjectForm({ action, project, submitLabel = 'Save' }: Props) {
 
       {/* Lead Model */}
       <Field label="Lead Model">
-        <select name="lead_model" defaultValue={project?.lead_model ?? 'claude-sonnet-4-6'} className={selectCls}>
+        <select name="lead_model" defaultValue={project?.lead_model ?? 'claude-sonnet-5-5'} className={selectCls}>
           {LEAD_MODELS.map(m => (
             <option key={m} value={m}>{m}</option>
           ))}
