@@ -151,7 +151,7 @@ Do not add holds, prerequisites or "don't build until..." conditions unless the 
   const prompt = `CLAUDE.md:\n${claudeMd || '(not available)'}\n\ndecisions.md:\n${decisionsMd || '(not available)'}\n\nBrain dump:\n"${dump.raw_text}"\n\nAdvisory Board verdict: ${abVerdictText(dump)} — ${dump.ab_reasoning ?? ''}\n\nGenerate the implementation spec.`
   let result: { text: string; model: string; cost_usd: number; finish_reason?: string }
   try {
-    result = await routeTask({ prompt, system, complexity_tier: 2, max_tokens: 4096, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
+    result = await routeTask({ prompt, system, complexity_tier: 2, max_tokens: 16000, purpose: 'spec_generation', project_id: projectId, brain_dump_id: dumpId, supabase })
   } catch (err) {
     return { error: `Model call failed: ${err instanceof Error ? err.message : String(err)}` }
   }
