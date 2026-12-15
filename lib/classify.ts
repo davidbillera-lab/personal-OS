@@ -111,8 +111,12 @@ export async function classifyBrainDump(
   await supabase.from('brain_dumps').update({
     classified_type: finalType,
     classification_confidence: finalConfidence,
-    project_id: resolvedProjectId,
     ai_summary: primary.summary,
     status: 'reviewed',
   }).eq('id', id)
+
+  // The classifier may FILL a missing project but never clear or change an existing one.
+  if (resolvedProjectId) {
+    await supabase.from('brain_dumps').update({ project_id: resolvedProjectId }).eq('id', id).is('project_id', null)
+  }
 }
