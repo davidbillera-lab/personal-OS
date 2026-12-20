@@ -85,6 +85,11 @@ Missing/wrong token → `401 {"error":"Unauthorized"}`.
 - `avgPrice` / `medianPrice` — **trimmed** (top/bottom 10% dropped) over the sample.
 - `count` — total sold listings found (before the 5-item `listings` preview cap).
 - `listings` — up to 5 sample sold listings.
+- `candidates` (v14, 2026-12-19) — every real sale found (up to `limit`), same row shape as
+  `listings`, BEFORE the word and price filters. `null` on rows cached before v14. Search hits
+  include parts, other models and bundles, so a caller that knows the item should pick the
+  matching sales and price from those (FlipRadar `server/services/comps-judge.ts`). `count` can
+  be 0 while `candidates` is not empty.
 - `dataSource` — always `"ebay_sold"`.
 - `cached` — `true` if served from the 7-day cache, `false` if freshly scraped.
 

@@ -58,6 +58,10 @@ const FALLBACK_COST_PER_LISTING_USD = 0.003;
 // morning runs got no prices.
 const DAILY_BUDGET_USD = Number(Deno.env.get("EBAY_COMPS_DAILY_BUDGET_USD") ?? "5");
 const BUDGET_TZ = "America/Denver";
+// v14 (2026-12-19): also returns `candidates`, every real sale found before the
+// word and price filters. Those filters can't tell a band saw from its bearings
+// (and drop the saw as the price outlier when parts outnumber it), so a caller
+// that knows the item picks the matching sales itself. Other fields unchanged.
 // Midnight in BUDGET_TZ, as a UTC instant.
 function budgetDayStart(now = new Date()) {
   const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
@@ -208,8 +212,10 @@ async function fetchSoldListings(apiToken, query, limit) {
       url: r.canonicalUrl,
       soldDate: r.soldDate
     }));
+  const trusted = rows.filter(isPlausibleSold).slice(0, limit);
   return {
-    rows: rows.filter(isPlausibleSold).slice(0, limit),
+    rows: trusted,
+    candidates: trusted,
     billed: items.length
   };
 }
@@ -255,22 +261,24 @@ async function fetchSoldListingsFallback(apiToken, query, limit) {
   // _searchMeta marks a free "no exact sold matches" row, not a sale.
   const listings = items.filter((r)=>r && r.type !== "sold-price-summary" && !r._analytics && !r._searchMeta);
   // Only a row the actor marks as an exact match skips our own word check.
-  const rows = listings.filter((r)=>r.fewerWordsMatch === false || sharesQueryWords(query, String(r.title ?? ""))).map((r)=>({
+  const candidates = listings.map((r)=>({
+      exact: r.fewerWordsMatch === false,
       title: r.title,
       price: parsePrice(r.priceValue ?? r.soldPrice ?? r.price),
       currency: r.currency ?? r.priceCurrency,
       condition: r.condition,
       url: r.url ?? r.itemUrl ?? (r.itemId ? `https://www.ebay.com/itm/${r.itemId}` : undefined),
       soldDate: r.soldDate ?? r.soldAt ?? r.endDate
-    }));
-  const trusted = rows.filter(isPlausibleSold).slice(0, limit);
+    })).filter(isPlausibleSold).slice(0, limit);
+  const trusted = candidates.filter((r)=>r.exact || sharesQueryWords(query, String(r.title)));
   // Field names were taken from the actor's README; if rows arrive but none
   // pass, log one row's keys so a renamed field is visible in the function logs.
-  if (listings.length && !trusted.length) {
+  if (listings.length && !candidates.length) {
     console.warn(`[ebay-sold-comps] fallback rows unusable; first row keys: ${Object.keys(listings[0]).join(",")}`);
   }
   return {
     rows: trusted,
+    candidates,
     billed: listings.length
   };
 }
@@ -293,16 +301,19 @@ function itemIdFromUrl(url, idx) {
   const m = url?.match(/\/itm\/(\d+)/);
   return m ? m[1] : `sold-${idx}`;
 }
+function toListing(r, i) {
+  return {
+    itemId: itemIdFromUrl(r.url, i),
+    title: r.title,
+    price: Number(r.price),
+    currency: r.currency ?? "USD",
+    condition: r.condition,
+    itemWebUrl: r.url ?? "",
+    soldDate: r.soldDate
+  };
+}
 function aggregate(query, raw) {
-  const listings = comparable(raw).map((r, i)=>({
-      itemId: itemIdFromUrl(r.url, i),
-      title: r.title,
-      price: Number(r.price),
-      currency: r.currency ?? "USD",
-      condition: r.condition,
-      itemWebUrl: r.url ?? "",
-      soldDate: r.soldDate
-    }));
+  const listings = comparable(raw).map(toListing);
   if (listings.length === 0) {
     return {
       query,
@@ -374,7 +385,7 @@ Deno.serve(async (req)=>{
   }, 400);
   const qn = normQuery(query);
   // Cache read.
-  const { data: cached } = await admin.from("ebay_sold_comps").select("avg_price, median_price, sample_count, listings, scraped_at").eq("query_norm", qn).eq("data_source", DATA_SOURCE).maybeSingle();
+  const { data: cached } = await admin.from("ebay_sold_comps").select("avg_price, median_price, sample_count, listings, candidates, scraped_at").eq("query_norm", qn).eq("data_source", DATA_SOURCE).maybeSingle();
   if (cached) {
     const ageMs = Date.now() - new Date(cached.scraped_at).getTime();
     if (ageMs < CACHE_TTL_DAYS * 24 * 60 * 60 * 1000) {
@@ -384,6 +395,7 @@ Deno.serve(async (req)=>{
         medianPrice: Number(cached.median_price),
         count: cached.sample_count,
         listings: cached.listings ?? [],
+        candidates: cached.candidates,
         dataSource: "ebay_sold",
         cached: true
       });
@@ -407,14 +419,16 @@ Deno.serve(async (req)=>{
     { actor: FALLBACK_ACTOR, fetch: fetchSoldListingsFallback, perRun: FALLBACK_COST_PER_RUN_USD, perListing: FALLBACK_COST_PER_LISTING_USD }
   ];
   let rows = [];
+  let candidates = [];
   let source = null;
   const errors = [];
   for (const s of SOURCES) {
     try {
       const sold = await s.fetch(secrets.apifyToken, query, limit);
       await logApifyCost(s.actor, s.perRun + sold.billed * s.perListing);
-      if (sold.rows.length) {
+      if (sold.candidates.length) {
         rows = sold.rows;
+        candidates = sold.candidates;
         source = s.actor;
         break;
       }
@@ -430,20 +444,23 @@ Deno.serve(async (req)=>{
       error: `scrape failed: ${errors.join("; ")}`
     }, 502);
   }
-  console.log(`[ebay-sold-comps] "${query}": ${rows.length} sale(s) via ${source ?? "none"}${errors.length ? ` (errors: ${errors.join("; ").slice(0, 160)})` : ""}`);
+  console.log(`[ebay-sold-comps] "${query}": ${rows.length} of ${candidates.length} sale(s) via ${source ?? "none"}${errors.length ? ` (errors: ${errors.join("; ").slice(0, 160)})` : ""}`);
   const result = aggregate(query, rows);
-  result.source = rows.length ? source : null;
+  result.candidates = candidates.map(toListing);
+  result.source = source;
   // Cache write (upsert) — only persist non-empty results.
-  if (result.count > 0) {
-    await admin.from("ebay_sold_comps").upsert({
+  if (candidates.length > 0) {
+    const { error: cacheError } = await admin.from("ebay_sold_comps").upsert({
       query_norm: qn,
       avg_price: result.avgPrice,
       median_price: result.medianPrice,
       sample_count: result.count,
       listings: result.listings,
+      candidates: result.candidates,
       data_source: DATA_SOURCE,
       scraped_at: new Date().toISOString()
     });
+    if (cacheError) console.error(`[ebay-sold-comps] cache write failed: ${cacheError.message}`);
   }
   result.cached = false;
   return json(result);
