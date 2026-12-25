@@ -1,0 +1,270 @@
+// Credential lookup and capture through BOTH servers' real tool handlers: lib/mcp-tools.ts (in process) and
+// mcp-server.mjs (child over stdio). Both talk to one small fake PostgREST on 127.0.0.1. All values are made up.
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const h = vi.hoisted(() => {
+  const throwaway = Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join('')
+  process.env.CREDENTIAL_ENCRYPTION_KEY = throwaway
+  return { throwaway, url: '' }
+})
+
+vi.mock('@/lib/supabase', async () => {
+  const { createClient } = await import('@supabase/supabase-js')
+  return { createAdminSupabaseClient: () => createClient(h.url, 'dummy-key'), createServerSupabaseClient: vi.fn() }
+})
+
+import { decrypt, encrypt } from '@/lib/crypto'
+import { callTool } from '@/lib/mcp-tools'
+
+type Row = Record<string, unknown>
+const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, hideDefaultOnce: false }
+
+function conflicts(row: Row) {
+  const env = (r: Row) => r.environment ?? ''
+  return db.credentials.some(o =>
+    (row.project_id && o.project_id === row.project_id && o.key_name === row.key_name && env(o) === env(row)) ||
+    (row.tier === 'global' && o.tier === 'global' && o.key_name === row.key_name && env(o) === env(row)) ||
+    (row.is_default && o.is_default && o.key_name === row.key_name))
+}
+
+let server: Server
+let child: ChildProcessWithoutNullStreams
+const waiting = new Map<number, (msg: { result: { content: { text: string }[]; isError?: boolean } }) => void>()
+let nextId = 0
+
+beforeAll(async () => {
+  server = createServer((req, res) => {
+    let body = ''
+    req.on('data', c => { body += c })
+    req.on('end', () => {
+      const url = new URL(req.url!, 'http://fake')
+      const table = url.pathname.split('/').pop()
+      const send = (status: number, data?: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(data === undefined ? '' : JSON.stringify(data))
+      }
+      const single = String(req.headers.accept).includes('vnd.pgrst.object')
+      if (db.fail) return send(500, { code: 'XX000', message: 'raw-internal-detail', details: 'raw-internal-detail' })
+      if (table === 'credential_access_log') { db.log.push(JSON.parse(body)); return send(201) }
+      if (req.method === 'POST') {
+        db.inserts++
+        const row = { id: randomUUID(), ...JSON.parse(body) }
+        if (conflicts(row)) return send(409, { code: '23505', message: 'duplicate key value violates unique constraint' })
+        db.credentials.push(row)
+        return send(201, single ? { id: row.id, name: row.name } : [row])
+      }
+      const filters = [...url.searchParams].filter(([k]) => k !== 'select')
+      if (db.hideDefaultOnce && url.searchParams.get('select') === 'is_default,tier') { db.hideDefaultOnce = false; return send(200, []) }
+      const columns = url.searchParams.get('select')!.split(',')
+      send(200, db.credentials
+        .filter(r => filters.every(([k, v]) => `eq.${String(r[k])}` === v))
+        .map(r => Object.fromEntries(columns.map(c => [c, r[c]]))))
+    })
+  })
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+  h.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+  // Explicit minimal environment: nothing from this shell reaches the child.
+  child = spawn(process.execPath, [join(__dirname, '..', 'mcp-server.mjs')], {
+    env: {
+      SystemRoot: process.env.SystemRoot,
+      NEXT_PUBLIC_SUPABASE_URL: h.url,
+      SUPABASE_SERVICE_ROLE_KEY: 'dummy-key',
+      CREDENTIAL_ENCRYPTION_KEY: h.throwaway,
+    } as unknown as NodeJS.ProcessEnv,
+    windowsHide: true,
+  })
+  createInterface({ input: child.stdout }).on('line', line => {
+    const msg = JSON.parse(line)
+    waiting.get(msg.id)?.(msg)
+  })
+}, 30_000)
+
+afterAll(async () => {
+  child?.kill()
+  server?.closeAllConnections()
+  await new Promise(done => server.close(done))
+})
+
+beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, hideDefaultOnce: false }) })
+
+type Args = Record<string, string | undefined>
+type Call = (tool: string, args: Args) => Promise<string>
+
+const viaStdio: Call = (tool, args) => new Promise((resolve, reject) => {
+  const id = ++nextId
+  waiting.set(id, ({ result }) => {
+    waiting.delete(id)
+    const text = result.content[0].text
+    if (result.isError) reject(new Error(text.replace(/^Error: /, '')))
+    else resolve(text)
+  })
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: tool, arguments: args } }) + '\n')
+})
+
+const A = randomUUID()
+const B = randomUUID()
+
+function add(value: string, over: Row = {}) {
+  const pid = (over.project_id ?? null) as string | null
+  const row: Row = {
+    id: randomUUID(), name: 'K', key_name: 'MY_KEY', value: encrypt(value), tier: pid ? 'project' : 'global',
+    project_id: pid, environment: null, is_default: false, is_mcp_accessible: true, ...over,
+  }
+  db.credentials.push(row)
+  return row
+}
+
+const servers: [string, Call][] = [['lib/mcp-tools.ts', (t, a) => callTool(t, a)], ['mcp-server.mjs', viaStdio]]
+
+describe.each(servers)('%s', (_label, call) => {
+  const get = async (args: Args = {}) => JSON.parse(await call('mc_get_credential', { key_name: 'MY_KEY', ...args }))
+  const fails = async (args: Args = {}) => {
+    try { await get(args) } catch (e) { return (e as Error).message }
+    throw new Error('expected the lookup to fail')
+  }
+
+  it('name only returns the default row, unchanged after other projects add the same name', async () => {
+    add('original', { is_default: true })
+    const before = await get()
+    expect(before).toEqual({ key_name: 'MY_KEY', value: 'original', environment: null })
+    add('a-dev', { project_id: A, environment: 'development' })
+    add('b-live', { project_id: B, environment: 'live' })
+    add('global-live', { environment: 'live' })
+    expect(await get()).toEqual(before)
+    expect(await get({ project_id: '', environment: '' })).toEqual(before)
+    expect(db.log.every(l => l.key_name === 'MY_KEY' && Object.keys(l).length === 2)).toBe(true)
+  })
+
+  it('name only takes the default whatever its tier, else the global rows', async () => {
+    const project = add('project-default', { project_id: A, is_default: true })
+    expect((await get()).value).toBe('project-default')
+    project.is_default = false
+    expect(await fails()).toMatch(/^Credential not found: MY_KEY/)
+    add('global')
+    expect((await get()).value).toBe('global')
+  })
+
+  it('project_id: that project, else global, else not found; never another project or an orphan', async () => {
+    add('b-only', { project_id: B, is_default: true })
+    add('orphan', { tier: 'project', environment: 'both' })
+    const message = await fails({ project_id: A })
+    expect(message).toMatch(/^Credential not found: MY_KEY/)
+    expect(message).not.toContain(B)
+    add('global')
+    expect((await get({ project_id: A })).value).toBe('global')
+    add('a-own', { project_id: A })
+    expect((await get({ project_id: A })).value).toBe('a-own')
+    expect((await get({ project_id: A.toUpperCase() })).value).toBe('a-own')
+  })
+
+  it('several project rows and no environment is an error, not a guess or a global fallback', async () => {
+    add('global')
+    add('a-dev', { project_id: A, environment: 'development' })
+    add('a-live', { project_id: A, environment: 'live' })
+    expect(await fails({ project_id: A })).toContain('(development, live)')
+    expect(db.log).toHaveLength(0)
+  })
+
+  it.each([['live', 'development'], ['development', 'live']])('asking for %s never returns %s or an unlabeled row', async (wanted, other) => {
+    add('default', { is_default: true })
+    add('a-other', { project_id: A, environment: other })
+    const message = await fails({ project_id: A, environment: wanted })
+    expect(message).toContain(`No ${wanted} value for MY_KEY`)
+    expect(message).toContain(`Stored there: ${[other, 'unlabeled'].sort().join(', ')}`)
+  })
+
+  it('asking for an environment when only unlabeled exists fails and says unlabeled', async () => {
+    add('default', { is_default: true })
+    expect(await fails({ environment: 'live' })).toContain('Stored there: unlabeled')
+  })
+
+  it('both satisfies either environment, and the exact row wins over it', async () => {
+    add('a-both', { project_id: A, environment: 'both' })
+    expect(await get({ project_id: A, environment: 'live' })).toMatchObject({ value: 'a-both', environment: 'both' })
+    expect(await get({ project_id: A, environment: 'development' })).toMatchObject({ value: 'a-both' })
+    add('a-live', { project_id: A, environment: 'live' })
+    expect((await get({ project_id: A, environment: 'live' })).value).toBe('a-live')
+    add('global-both', { environment: 'both' })
+    expect((await get({ environment: 'development' })).value).toBe('global-both')
+  })
+
+  it('moves to the global rows only when the project has no exact or both row; environment alone is global only', async () => {
+    add('a-dev', { project_id: A, environment: 'development', is_default: true })
+    add('global-live', { environment: 'live' })
+    expect((await get({ project_id: A, environment: 'live' })).value).toBe('global-live')
+    expect((await get({ environment: 'live' })).value).toBe('global-live')
+    expect(await fails({ environment: 'development' })).toContain('No development value for MY_KEY in global')
+  })
+
+  it('refuses a blocked or null-access row without trying another', async () => {
+    add('global-open')
+    const row = add('a-blocked', { project_id: A, is_mcp_accessible: false })
+    expect(await fails({ project_id: A })).toBe('Credential MY_KEY is not MCP-accessible')
+    row.is_mcp_accessible = null
+    expect(await fails({ project_id: A })).toBe('Credential MY_KEY is not MCP-accessible')
+    expect(db.log).toHaveLength(0)
+  })
+
+  it('a database failure is not "not found" and leaks no database text', async () => {
+    db.fail = true
+    const message = await fails()
+    expect(message).toBe('Credential lookup failed for MY_KEY: database error')
+  })
+
+  it('rejects a bad environment or project_id cleanly', async () => {
+    add('default', { is_default: true })
+    expect(await fails({ environment: 'both' })).toBe('environment must be one of: development, live')
+    expect(await fails({ environment: 'preview' })).toBe('environment must be one of: development, live')
+    expect(await fails({ project_id: 'nope' })).toBe('project_id must be a project UUID')
+  })
+
+  const capture = (args: Args = {}) => call('mc_capture_credential', { name: 'my key', value: 'captured', ...args })
+
+  it('capture: first of a name is the default, later ones are not, all with agent access off', async () => {
+    await capture({ project_id: A, environment: 'live' })
+    await capture({ project_id: B })
+    expect(db.credentials.map(r => [r.key_name, r.tier, r.environment, r.is_default, r.is_mcp_accessible])).toEqual([
+      ['MY_KEY', 'project', 'live', true, false],
+      ['MY_KEY', 'project', null, false, false],
+    ])
+    expect(decrypt(db.credentials[0].value as string)).toBe('captured')
+  })
+
+  it('capture: does not take over a name that a global row already answers', async () => {
+    add('imported global')
+    await capture({ project_id: A })
+    expect(db.credentials[1].is_default).toBe(false)
+    expect(await get()).toMatchObject({ value: 'imported global' })
+  })
+
+  it('capture: losing the race for the default retries once as non-default', async () => {
+    add('default', { is_default: true })
+    db.hideDefaultOnce = true
+    await capture({ project_id: A })
+    expect(db.inserts).toBe(2)
+    expect(db.credentials[1].is_default).toBe(false)
+  })
+
+  it('capture: the same project, name and environment twice says it is already stored', async () => {
+    await capture({ project_id: A, environment: 'both' })
+    await expect(capture({ project_id: A, environment: 'both' })).rejects.toThrow('MY_KEY is already stored for this project and environment (both)')
+    await capture()
+    await expect(capture()).rejects.toThrow('already stored for this global scope and environment (unlabeled)')
+    expect(db.credentials).toHaveLength(2)
+  })
+
+  it('capture: bad input writes nothing, and a database failure shows our own text', async () => {
+    await expect(capture({ environment: 'preview' })).rejects.toThrow('environment must be one of: development, live, both')
+    await expect(capture({ project_id: 'nope' })).rejects.toThrow('project_id must be a project UUID')
+    expect(db.inserts).toBe(0)
+    db.fail = true
+    await expect(capture()).rejects.toThrow(/^Could not store MY_KEY: database error$/)
+  })
+})

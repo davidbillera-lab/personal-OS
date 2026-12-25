@@ -3,6 +3,7 @@ import { decrypt, encrypt } from '@/lib/crypto'
 import { fetchGitHubDiff } from '@/lib/github'
 import { runCodexQCCore, rerunCodexQCCore } from '@/lib/codex-qc'
 import { captureToVault } from '@/lib/vault'
+import { captureCredential, resolveCredential } from '@/scripts/lib/credential-lookup.mjs'
 import { buildPlanReadyMessage } from '@/lib/alerts/plan-ready'
 import { MC_SUBMIT_PLAN_MAX_LENGTH, validatePlanArg, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import {
@@ -147,6 +148,8 @@ export const MCP_TOOLS: McpTool[] = [
       type: 'object',
       properties: {
         key_name:   { type: 'string', description: 'The credential key name (e.g. ANTHROPIC_API_KEY)' },
+        project_id: { type: 'string', description: 'Optional project UUID. Uses that project\'s value, else the global one.' },
+        environment: { type: 'string', description: 'Optional: development or live. The other one is never substituted.' },
         agent_name: { type: 'string', description: 'Name of the agent requesting the credential (for audit log)' },
       },
       required: ['key_name'],
@@ -298,6 +301,7 @@ export const MCP_TOOLS: McpTool[] = [
         value:       { type: 'string', description: 'The secret value to encrypt and store' },
         description: { type: 'string', description: 'Optional notes about the credential' },
         project_id:  { type: 'string', description: 'Optional project UUID to associate with this credential' },
+        environment: { type: 'string', description: 'Optional: development, live, or both' },
       },
       required: ['name', 'value'],
     },
@@ -847,25 +851,16 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
   }
 
   if (name === 'mc_get_credential') {
-    const { key_name, agent_name } = args
-    if (!key_name) throw new Error('key_name is required')
-
-    const { data, error } = await supabase
-      .from('credentials')
-      .select('value, is_mcp_accessible')
-      .eq('key_name', key_name)
-      .single()
-
-    if (error || !data) throw new Error(`Credential not found: ${key_name}`)
-    if (!data.is_mcp_accessible) throw new Error(`Credential ${key_name} is not MCP-accessible`)
+    const { key_name, agent_name, project_id, environment } = args
+    const row = await resolveCredential(supabase, { key_name, project_id, environment })
 
     await supabase.from('credential_access_log').insert({
       key_name,
       accessed_by: agent_name ?? 'mcp',
     })
 
-    const value = decrypt(data.value)
-    return JSON.stringify({ key_name, value })
+    const value = decrypt(row.value)
+    return JSON.stringify({ key_name, value, environment: row.environment })
   }
 
   if (name === 'mc_get_vault_context') {
@@ -1102,27 +1097,13 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
   }
 
   if (name === 'mc_capture_credential') {
-    const { name: credName, value, description, project_id } = args
+    const { name: credName, value, description, project_id, environment } = args
     if (!credName || !value) throw new Error('name and value are required')
 
-    const encryptedValue = encrypt(value)
+    const data = await captureCredential(supabase, {
+      name: credName, encryptedValue: encrypt(value), description, project_id, environment,
+    })
 
-    const { data, error } = await supabase
-      .from('credentials')
-      .insert({
-        name: credName,
-        key_name: credName.toUpperCase().replace(/\s+/g, '_'),
-        value: encryptedValue,
-        // DB check constraint allows only 'global' | 'project' — derive from scope.
-        tier: project_id ? 'project' : 'global',
-        project_id: project_id ?? null,
-        is_mcp_accessible: false,
-        notes: description ?? null,
-      })
-      .select('id, name')
-      .single()
-
-    if (error || !data) throw new Error(error?.message ?? 'Insert failed')
     return JSON.stringify({ id: data.id, name: data.name })
   }
 

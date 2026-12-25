@@ -172,6 +172,9 @@ export interface Credential {
   tier: CredentialTier
   project_id: string | null
   is_mcp_accessible: boolean
+  is_default: boolean
+  category: string | null
+  environment: 'development' | 'live' | 'both' | null
   notes: string | null
   created_at: string
   updated_at: string

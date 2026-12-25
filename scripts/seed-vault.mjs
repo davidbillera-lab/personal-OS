@@ -55,26 +55,33 @@ async function upsertCredential(cred) {
     notes: cred.notes ?? null,
   }
 
-  const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/credentials?on_conflict=key_name`,
-    {
-      method: 'POST',
-      headers: {
-        apikey: SERVICE_ROLE_KEY,
-        Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
-        'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates,return=minimal',
-      },
-      body: JSON.stringify(body),
-    }
-  )
-
-  if (!res.ok) {
-    const text = await res.text()
-    console.error(`  ✗ ${cred.key_name} — HTTP ${res.status}: ${text}`)
-    return false
+  // key_name is unique only among default rows (migration 040), and on_conflict cannot target a partial index:
+  // find the default row, then update it by id or insert a new default.
+  const table = `${SUPABASE_URL}/rest/v1/credentials`
+  const headers = {
+    apikey: SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+    'Content-Type': 'application/json',
+    Prefer: 'return=minimal',
   }
-  return true
+  const found = await fetch(
+    `${table}?key_name=eq.${encodeURIComponent(cred.key_name)}&is_default=eq.true&select=id`,
+    { headers }
+  )
+  if (!found.ok) return failed(cred, found)
+  const [existing] = await found.json()
+
+  const res = existing
+    ? await fetch(`${table}?id=eq.${existing.id}`, { method: 'PATCH', headers, body: JSON.stringify(body) })
+    : await fetch(table, { method: 'POST', headers, body: JSON.stringify({ ...body, is_default: true }) })
+  return res.ok || failed(cred, res)
+}
+
+// Name, status and error code only: the response body can include the failing row.
+async function failed(cred, res) {
+  const { code } = await res.json().catch(() => ({}))
+  console.error(`  ✗ ${cred.key_name} — HTTP ${res.status}${code ? ` (${code})` : ''}`)
+  return false
 }
 
 async function main() {

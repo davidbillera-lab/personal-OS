@@ -1166,3 +1166,15 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** rows inserted outside `captureToVault`/the vault UI have no embedding until `scripts/backfill-vault-embeddings.mjs` runs, so semantic search can miss them; the tag listing never does.
 
 **Made by:** David asked for a Brain Trust card in the vault; built by Claude.
+
+## 2026-12-24 MC is the master record for keys, with separate Development and Live values
+
+**Decision:** Mission Control, not Vercel, is the master record for keys. A project can hold separate Development and Live values for the same key name. Existing name-only lookups are pinned by an `is_default` flag, so they return the row they return today. The migration is 040 (`040_per_project_credentials.sql`; the spec says 039, which was taken).
+
+**Reasoning:**
+- One key name is used by many projects, and `key_name` being globally unique could not hold them.
+- One lookup rule for both MCP servers; Development and Live never stand in for each other.
+
+**Trade-off:** there is no automatic push to Vercel, so "change it in MC first" is a habit, not a guarantee.
+
+**Made by:** David, 2026-12-22.

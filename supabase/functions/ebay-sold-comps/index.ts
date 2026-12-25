@@ -143,7 +143,7 @@ function loadSecrets() {
       const { data, error } = await admin.from("credentials").select("key_name, value").in("key_name", [
         "EBAY_COMPS_SERVICE_TOKEN",
         "APIFY_API_TOKEN"
-      ]);
+      ]).eq("is_default", true); // names repeat per project; these two are the default rows
       if (error) throw new Error(`credential load failed: ${error.message}`);
       const map = new Map((data ?? []).map((r)=>[
           r.key_name,

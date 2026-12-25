@@ -1,6 +1,8 @@
 # Paste .env: bulk credential import, sandbox first
 
-Date: 2026-12-22. Status: ready to build. One branch, one commit per piece, PR-only. CodexQC before merge.
+Date: 2026-12-22. Status: pieces 1 to 4 built 2026-12-24. One branch, one commit per piece, PR-only. CodexQC before merge.
+
+**Migration number:** 039 was taken by #92, so this one is 040 (`040_per_project_credentials.sql`). Read "039" below as 040.
 
 ## Goal
 
@@ -137,9 +139,11 @@ After David confirms live, `sandbox:destroy` removes the containers, volume and 
 
 The order is what prevents breakage.
 
-1. Merge after CodexQC. This changes nothing in live data.
-2. Apply migration 039 to live. The old code keeps working because no duplicate names exist yet.
-3. Deploy the MC app, redeploy `ebay-sold-comps`, re-point the pinned `git-main` Vercel alias, restart local MCP servers.
+Corrected 2026-12-24: a merge to `main` deploys the MC app at once (`deploy-prod.yml`), and the new code needs the new columns. So the migration goes first.
+
+1. CodexQC passes. Apply migration 040 to live. The old code keeps working because no duplicate names exist yet. Capture no new keys until step 2 is done.
+2. Merge. This deploys the MC app.
+3. Redeploy `ebay-sold-comps` (before any import into live: the old version could pick up a duplicate name), re-point the pinned `git-main` Vercel alias, restart local MCP servers.
 4. Smoke test: one existing agent key lookup by name, one eBay comps call.
 5. Promotion dry run, review, `--apply`.
 6. Spot-check one key per project in the UI, then destroy the sandbox when ready.
