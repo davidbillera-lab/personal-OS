@@ -5,6 +5,8 @@ import Link from 'next/link'
 import { listVaultItems, listCredentials, listProjectNames, createVaultItem, revealCredential, updateCredential, deleteCredential, type VaultItemListItem, type CredentialListItem } from './actions'
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
+import { CredentialForm, EnvImport, MASKED_STYLE } from '@/components/EnvImport'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, settle, type Environment } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -19,7 +21,7 @@ const TYPE_OPTIONS: { value: NewItemOption; label: string }[] = [
   { value: 'credential', label: 'Credential (encrypted)' },
 ]
 
-function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
+function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; name: string }[]; onClose: () => void; onSaved: () => void }) {
   const [type, setType] = useState<NewItemOption>('knowledge')
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
@@ -27,8 +29,9 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
   const [isMcp, setIsMcp] = useState(false)
   const [error, setError] = useState('')
   const [saving, startSave] = useTransition()
+  const [credentialSaving, setCredentialSaving] = useState(false)
 
-  const isEncrypted = type === 'personal' || type === 'credential'
+  const isEncrypted = type === 'personal'
 
   function save() {
     startSave(async () => {
@@ -38,7 +41,7 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       const isBrainTrust = type === 'brain_trust'
       if (isBrainTrust && !parsedTags.includes(BRAIN_TRUST_TAG)) parsedTags.unshift(BRAIN_TRUST_TAG)
       const res = await createVaultItem({
-        type: isBrainTrust ? 'knowledge' : type,
+        type: isBrainTrust ? 'knowledge' : type as VaultItemType,
         title, content, tags: parsedTags,
         is_mcp_accessible: isEncrypted ? false : isMcp,
       })
@@ -51,10 +54,10 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-gray-900 border border-white/10 rounded-xl w-full max-w-lg p-6 shadow-2xl">
+      <div className="bg-gray-900 border border-white/10 rounded-xl w-full max-w-lg max-h-full overflow-y-auto p-6 shadow-2xl">
         <h2 className="text-lg font-semibold text-white mb-4">New Vault Item</h2>
         <div className="flex flex-col gap-3">
-          <select className={inputCls} style={{ colorScheme: 'dark' }} value={type} onChange={e => {
+          <select className={inputCls} style={{ colorScheme: 'dark' }} value={type} disabled={credentialSaving} onChange={e => {
             const next = e.target.value as NewItemOption
             setType(next)
             if (next === 'brain_trust') setIsMcp(true)
@@ -63,6 +66,9 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
               <option key={t.value} value={t.value} style={{ backgroundColor: '#111827', color: 'white' }}>{t.label}</option>
             ))}
           </select>
+          {type === 'credential' ? (
+            <CredentialForm projects={projects} onClose={onClose} onSaved={onSaved} onBusy={setCredentialSaving} />
+          ) : (<>
           <input className={inputCls} placeholder="Title" value={title} onChange={e => setTitle(e.target.value)} />
           <textarea
             className={`${inputCls} resize-y`}
@@ -84,12 +90,13 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
           )}
           {isEncrypted && (
             <p className="text-xs text-amber-400/80">
-              {type === 'personal' ? 'Personal items' : 'Credential items'} are always encrypted and never accessible to agents.
+              Personal items are always encrypted and never accessible to agents.
             </p>
           )}
           {error && <p className="text-red-400 text-sm">{error}</p>}
+          </>)}
         </div>
-        <div className="flex justify-end gap-3 mt-5">
+        {type !== 'credential' && <div className="flex justify-end gap-3 mt-5">
           <button onClick={onClose} className="px-4 py-2 text-sm text-gray-400 hover:text-white">Cancel</button>
           <button
             onClick={save}
@@ -98,7 +105,7 @@ function AddItemModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
           >
             {saving ? 'Saving…' : 'Save'}
           </button>
-        </div>
+        </div>}
       </div>
     </div>
   )
@@ -110,30 +117,53 @@ const TIER_BADGE: Record<string, string> = {
   personal: 'bg-amber-500/15 text-amber-300 ring-amber-500/30',
 }
 
-function CredentialsSection({ credentials, search, onReload }: { credentials: CredentialListItem[]; search: string; onReload: () => void }) {
+const ENV_BADGE: Record<Environment | 'unlabeled', string> = {
+  development: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
+  live:        'bg-red-500/15 text-red-300 ring-red-500/30',
+  both:        'bg-violet-500/15 text-violet-300 ring-violet-500/30',
+  unlabeled:   'bg-slate-500/15 text-slate-300 ring-slate-500/30',
+}
+
+function CredentialsSection({ credentials, search, projects, projectFilter, onReload }: {
+  credentials: CredentialListItem[]
+  search: string
+  projects: { id: string; name: string }[]
+  projectFilter: string
+  onReload: () => void
+}) {
+  // Keyed by version too: after an import or replace, the old value must not stay on screen as if nothing was saved.
   const [revealed, setRevealed] = useState<Record<string, string>>({})
+  const version = (c: CredentialListItem) => `${c.id} ${c.updated_at}`
   const [revealing, setRevealing] = useState<Record<string, boolean>>({})
   const [revealErrors, setRevealErrors] = useState<Record<string, string>>({})
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editValue, setEditValue] = useState('')
   const [editNotes, setEditNotes] = useState('')
+  const [editEnvironment, setEditEnvironment] = useState<Environment | ''>('')
+  const [envFilter, setEnvFilter] = useState<'all' | Environment | 'unlabeled'>('all')
+  const [deleteError, setDeleteError] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [saveSuccess, setSaveSuccess] = useState(false)
   const [deleting, setDeleting] = useState<Record<string, boolean>>({})
 
-  const filtered = credentials.filter(c =>
-    !search ||
-    c.name.toLowerCase().includes(search.toLowerCase()) ||
-    c.key_name.toLowerCase().includes(search.toLowerCase())
+  const inScope = credentials.filter(c =>
+    (projectFilter === 'all' || (projectFilter === 'none' ? !c.project_id : c.project_id === projectFilter)) &&
+    (!search ||
+      c.name.toLowerCase().includes(search.toLowerCase()) ||
+      c.key_name.toLowerCase().includes(search.toLowerCase()))
   )
+  const filtered = inScope.filter(c => envFilter === 'all' || (c.environment ?? 'unlabeled') === envFilter)
+  const projectLabel = (c: CredentialListItem) =>
+    c.project_id ? projects.find(p => p.id === c.project_id)?.name ?? 'Unknown project' : c.tier === 'global' ? 'Global' : 'No project'
 
-  async function handleReveal(id: string) {
+  async function handleReveal(cred: CredentialListItem) {
+    const { id } = cred
     setRevealing(prev => ({ ...prev, [id]: true }))
     setRevealErrors(prev => ({ ...prev, [id]: '' }))
     try {
       const res = await revealCredential(id)
-      if (res.value) setRevealed(prev => ({ ...prev, [id]: res.value! }))
+      if (res.value) setRevealed(prev => ({ ...prev, [version(cred)]: res.value! }))
       if (res.error) setRevealErrors(prev => ({ ...prev, [id]: res.error! }))
     } catch (err) {
       setRevealErrors(prev => ({ ...prev, [id]: err instanceof Error ? err.message : 'Reveal failed' }))
@@ -146,6 +176,7 @@ function CredentialsSection({ credentials, search, onReload }: { credentials: Cr
     setEditingId(cred.id)
     setEditValue('')
     setEditNotes(cred.notes ?? '')
+    setEditEnvironment(cred.environment ?? '')
     setSaveError('')
     setSaveSuccess(false)
   }
@@ -160,17 +191,19 @@ function CredentialsSection({ credentials, search, onReload }: { credentials: Cr
   async function handleSave(id: string) {
     setSaving(true)
     setSaveError('')
-    const params: { value?: string; notes?: string } = {}
-    if (editValue.trim()) params.value = editValue.trim()
-    params.notes = editNotes.trim() || undefined
-    const res = await updateCredential(id, params)
+    // Blank means keep the stored value.
+    const res = await settle(() => updateCredential(id, {
+      value: editValue || undefined,
+      notes: editNotes.trim() || null,
+      environment: editEnvironment || null,
+    }))
     setSaving(false)
     if (res.error) { setSaveError(res.error); return }
+    setEditValue('')
     setSaveSuccess(true)
     setTimeout(() => {
-      setEditingId(null)
+      setEditingId(current => (current === id ? null : current))
       setSaveSuccess(false)
-      setRevealed(prev => { const n = { ...prev }; delete n[id]; return n })
       onReload()
     }, 800)
   }
@@ -178,11 +211,14 @@ function CredentialsSection({ credentials, search, onReload }: { credentials: Cr
   async function handleDelete(id: string, name: string) {
     if (!confirm(`Delete "${name}"? This cannot be undone.`)) return
     setDeleting(prev => ({ ...prev, [id]: true }))
-    await deleteCredential(id)
+    setDeleteError('')
+    const res = await settle(() => deleteCredential(id))
+    setDeleting(prev => ({ ...prev, [id]: false }))
+    if (res.error) { setDeleteError(res.error); return }
     onReload()
   }
 
-  if (filtered.length === 0) return null
+  if (inScope.length === 0) return null
 
   const inputCls = 'w-full bg-white/5 border border-white/10 rounded px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-violet-500'
 
@@ -191,7 +227,22 @@ function CredentialsSection({ credentials, search, onReload }: { credentials: Cr
       <div className="flex items-center gap-2">
         <span className="text-xs font-medium text-gray-500 uppercase tracking-wide">Credentials ({filtered.length})</span>
         <div className="flex-1 h-px bg-white/5" />
+        <select
+          aria-label="Filter credentials by environment"
+          value={envFilter}
+          onChange={e => setEnvFilter(e.target.value as typeof envFilter)}
+          className="bg-white/5 border border-white/10 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-violet-500"
+          style={{ colorScheme: 'dark' }}
+        >
+          {(['all', ...ENVIRONMENTS, 'unlabeled'] as const).map(v => (
+            <option key={v} value={v} style={{ backgroundColor: '#111827', color: 'white' }}>
+              {v === 'all' ? 'All environments' : v === 'unlabeled' ? 'Unlabeled' : ENVIRONMENT_LABELS[v]}
+            </option>
+          ))}
+        </select>
       </div>
+      {deleteError && <p role="alert" className="text-xs text-red-400">{deleteError}</p>}
+      {filtered.length === 0 && <p className="text-xs text-gray-500">No keys match this filter.</p>}
       {filtered.map(cred => (
         <div key={cred.id} className="rounded-xl border border-white/10 bg-white/3 px-4 py-3">
           {editingId === cred.id ? (
@@ -200,20 +251,34 @@ function CredentialsSection({ credentials, search, onReload }: { credentials: Cr
                 <span className="text-sm font-medium text-white">{cred.name}</span>
                 <span className="text-xs text-gray-500 font-mono">{cred.key_name}</span>
               </div>
-              <input
-                className={inputCls}
-                type="password"
+              {/* A textarea keeps the line breaks of private keys; a password input drops them. */}
+              <textarea
+                {...SECRET_INPUT_PROPS}
+                className={`${inputCls} resize-y`}
+                style={MASKED_STYLE}
+                rows={2}
+                aria-label="New value"
                 placeholder="New value (leave blank to keep existing)"
                 value={editValue}
                 onChange={e => setEditValue(e.target.value)}
               />
+              <select
+                aria-label="Environment"
+                className={inputCls}
+                style={{ colorScheme: 'dark' }}
+                value={editEnvironment}
+                onChange={e => setEditEnvironment(e.target.value as Environment | '')}
+              >
+                <option value="" style={{ backgroundColor: '#111827', color: 'white' }}>Unlabeled</option>
+                {ENVIRONMENTS.map(v => <option key={v} value={v} style={{ backgroundColor: '#111827', color: 'white' }}>{ENVIRONMENT_LABELS[v]}</option>)}
+              </select>
               <input
                 className={inputCls}
                 placeholder="Notes (optional)"
                 value={editNotes}
                 onChange={e => setEditNotes(e.target.value)}
               />
-              {saveError && <p className="text-xs text-red-400">{saveError}</p>}
+              {saveError && <p role="alert" className="text-xs text-red-400">{saveError}</p>}
               <div className="flex gap-2 justify-end">
                 <button onClick={cancelEdit} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded">Cancel</button>
                 <button
@@ -233,26 +298,30 @@ function CredentialsSection({ credentials, search, onReload }: { credentials: Cr
                   <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 shrink-0 ${TIER_BADGE[cred.tier] ?? TIER_BADGE.personal}`}>
                     {cred.tier}
                   </span>
+                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 shrink-0 ${ENV_BADGE[cred.environment ?? 'unlabeled']}`}>
+                    {cred.environment ? ENVIRONMENT_LABELS[cred.environment] : 'Unlabeled'}
+                  </span>
                   <span className="text-[10px] text-gray-500">🔒</span>
                   {cred.is_mcp_accessible && (
                     <span className="rounded-full bg-green-500/15 text-green-300 ring-1 ring-green-500/30 px-1.5 py-0.5 text-[9px] font-medium">MCP</span>
                   )}
                 </div>
                 <p className="text-xs text-gray-500 font-mono truncate">{cred.key_name}</p>
-                {revealed[cred.id] && (
-                  <p className="text-xs text-amber-300 font-mono mt-1 break-all">{revealed[cred.id]}</p>
+                <p className="text-xs text-gray-500">{projectLabel(cred)}{cred.category ? ` · ${cred.category}` : ''}</p>
+                {revealed[version(cred)] && (
+                  <p className="text-xs text-amber-300 font-mono mt-1 break-all">{revealed[version(cred)]}</p>
                 )}
                 {revealErrors[cred.id] && (
                   <p className="text-xs text-red-400 mt-1">{revealErrors[cred.id]}</p>
                 )}
-                {cred.notes && !revealed[cred.id] && (
+                {cred.notes && !revealed[version(cred)] && (
                   <p className="text-xs text-gray-600 mt-1 truncate">{cred.notes}</p>
                 )}
               </div>
               <div className="flex items-center gap-1 shrink-0">
-                {!revealed[cred.id] && (
+                {!revealed[version(cred)] && (
                   <button
-                    onClick={() => handleReveal(cred.id)}
+                    onClick={() => handleReveal(cred)}
                     disabled={revealing[cred.id]}
                     className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors disabled:opacity-40"
                   >
@@ -292,6 +361,7 @@ export default function VaultPage() {
   const [typeFilter, setTypeFilter] = useState<VaultFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const [, startLoad] = useTransition()
 
   async function load() {
@@ -349,12 +419,20 @@ export default function VaultPage() {
             Second brain. Credentials, skills, agents, knowledge, personal info — all searchable and agent-retrievable.
           </p>
         </div>
-        <button
-          onClick={() => setModalOpen(true)}
-          className="px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm rounded-lg"
-        >
-          + New Item
-        </button>
+        <div className="flex gap-2">
+          <button
+            onClick={() => setImportOpen(true)}
+            className="px-4 py-2 border border-violet-500/40 hover:border-violet-400 text-violet-200 text-sm rounded-lg"
+          >
+            Import .env
+          </button>
+          <button
+            onClick={() => setModalOpen(true)}
+            className="px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm rounded-lg"
+          >
+            + New Item
+          </button>
+        </div>
       </div>
 
       {loading ? (
@@ -422,6 +500,8 @@ export default function VaultPage() {
         <CredentialsSection
           credentials={credentials}
           search={search}
+          projects={projects}
+          projectFilter={projectFilter}
           onReload={load}
         />
       )}
@@ -438,9 +518,14 @@ export default function VaultPage() {
 
       {modalOpen && (
         <AddItemModal
+          projects={projects}
           onClose={() => setModalOpen(false)}
           onSaved={() => { setModalOpen(false); load() }}
         />
+      )}
+
+      {importOpen && (
+        <EnvImport projects={projects} onClose={() => setImportOpen(false)} onImported={load} />
       )}
     </div>
   )

@@ -2,10 +2,11 @@
 
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { encrypt, decrypt } from '@/lib/crypto'
-import { Credential, CredentialTier, VaultItem, VaultItemType } from '@/lib/types'
+import { Credential, VaultItem, VaultItemType } from '@/lib/types'
 import { revalidatePath } from 'next/cache'
 import { embedVaultItem } from '@/lib/vault'
 import { requireOwner } from '@/lib/owner'
+import { CONFLICT, editUpdates, isUuid, type CredentialEdit } from '@/lib/credential-write'
 
 export type CredentialListItem = Omit<Credential, 'value'> & { masked_value: string }
 
@@ -14,85 +15,51 @@ export async function listCredentials(): Promise<CredentialListItem[]> {
   const supabase = createAdminSupabaseClient()
   const { data, error } = await supabase
     .from('credentials')
-    .select('id, name, key_name, tier, project_id, is_mcp_accessible, notes, created_at, updated_at')
+    .select('id, name, key_name, tier, project_id, is_mcp_accessible, category, environment, notes, created_at, updated_at')
     .order('tier', { ascending: true })
     .order('name', { ascending: true })
-  if (error) throw new Error(error.message)
+  if (error) throw new Error('Could not load credentials')
   return (data ?? []).map(row => ({ ...row, masked_value: '••••••••' })) as CredentialListItem[]
 }
 
-export async function addCredential(params: {
-  name: string
-  key_name: string
-  value: string
-  tier: CredentialTier
-  project_id?: string | null
-  is_mcp_accessible?: boolean
-  notes?: string | null
-}): Promise<{ error?: string }> {
+export async function updateCredential(id: string, params: CredentialEdit): Promise<{ error?: string }> {
   await requireOwner()
-  const supabase = createAdminSupabaseClient()
-  const encrypted = encrypt(params.value)
-  const { error } = await supabase.from('credentials').insert({
-    name: params.name,
-    key_name: params.key_name,
-    value: encrypted,
-    tier: params.tier,
-    project_id: params.project_id ?? null,
-    is_mcp_accessible: params.is_mcp_accessible ?? true,
-    notes: params.notes ?? null,
-  })
-  if (error) return { error: error.message }
-  revalidatePath('/vault')
-  return {}
-}
-
-export async function updateCredential(
-  id: string,
-  params: {
-    name?: string
-    key_name?: string
-    value?: string
-    tier?: CredentialTier
-    project_id?: string | null
-    is_mcp_accessible?: boolean
-    notes?: string | null
+  if (!isUuid(id)) return { error: 'That key was not found.' }
+  try {
+    const edit = editUpdates(params)
+    if ('error' in edit) return { error: edit.error }
+    const supabase = createAdminSupabaseClient()
+    const { data, error } = await supabase.from('credentials').update(edit.updates).eq('id', id).select('id')
+    if (error) return { error: error.code === '23505' ? CONFLICT : 'Could not save the change.' }
+    // An update that matches no row is not an error to the database.
+    if (!data?.length) return { error: 'That key no longer exists, so nothing was saved. Reload the page.' }
+  } catch {
+    return { error: 'Could not save the change.' }
   }
-): Promise<{ error?: string }> {
-  await requireOwner()
-  // Admin client bypasses RLS — credentials table requires authenticated role,
-  // but this is operator-only data with no multi-user model.
-  const supabase = createAdminSupabaseClient()
-  const updates: Record<string, unknown> = { ...params, updated_at: new Date().toISOString() }
-  if (params.value) {
-    updates.value = encrypt(params.value)
-  } else {
-    delete updates.value
-  }
-  const { error } = await supabase.from('credentials').update(updates).eq('id', id)
-  if (error) return { error: error.message }
   revalidatePath('/vault')
   return {}
 }
 
 export async function deleteCredential(id: string): Promise<{ error?: string }> {
   await requireOwner()
+  if (!isUuid(id)) return { error: 'That key was not found.' }
   const supabase = createAdminSupabaseClient()
   const { error } = await supabase.from('credentials').delete().eq('id', id)
-  if (error) return { error: error.message }
+  if (error) return { error: 'Could not delete the key.' }
   revalidatePath('/vault')
   return {}
 }
 
 export async function revealCredential(id: string): Promise<{ value?: string; error?: string }> {
   await requireOwner()
+  if (!isUuid(id)) return { error: 'That key was not found.' }
   const supabase = createAdminSupabaseClient()
   const { data, error } = await supabase
     .from('credentials')
     .select('value, key_name')
     .eq('id', id)
     .single()
-  if (error || !data) return { error: error?.message ?? 'Not found' }
+  if (error || !data) return { error: 'That key was not found.' }
 
   await supabase.from('credential_access_log').insert({
     key_name: data.key_name,
@@ -143,9 +110,11 @@ export async function createVaultItem(params: {
   metadata?: Record<string, unknown>
 }): Promise<{ id?: string; error?: string }> {
   await requireOwner()
+  // Credentials live in the credentials table only; the form sends them to saveCredential.
+  if (params.type === 'credential') return { error: 'Save credentials with the Credential form.' }
   const supabase = createAdminSupabaseClient()
 
-  const isEncrypted = params.type === 'personal' || params.type === 'credential'
+  const isEncrypted = params.type === 'personal'
   const isMcpAccessible = isEncrypted ? false : (params.is_mcp_accessible ?? false)
 
   let storedContent = params.content
