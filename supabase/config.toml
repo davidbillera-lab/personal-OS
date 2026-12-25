@@ -1,0 +1,62 @@
+# LOCAL SANDBOX ONLY (docs/runbooks/sandbox.md). Never run `supabase config push`: it would apply these settings to the
+# live project. Every checkout of this repo names the same local stack, so `supabase db reset` or `supabase stop --no-backup`
+# in ANY of them erases the sandbox and the keys in it. Ports 44320-44339 are blocked from the network by the Windows Firewall rule MC-Sandbox-Block, because
+# Docker Desktop publishes them on every interface. Keep every port inside that range.
+project_id = "mc-sandbox"
+
+[api]
+enabled = true
+port = 44321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 44322
+shadow_port = 44320
+major_version = 17
+
+[db.pooler]
+enabled = false
+port = 44329
+
+[db.seed]
+enabled = false
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:44330"
+enable_signup = false
+enable_anonymous_sign_ins = false
+
+# This switch turns the whole email provider on or off, login included. Sign-ups stay off through [auth] above.
+[auth.email]
+enable_signup = true
+enable_confirmations = false
+
+# Only scripts/dispatcher.mjs uses realtime, and it never runs against the sandbox. Nothing uses storage.
+[realtime]
+enabled = false
+
+[storage]
+enabled = false
+
+[studio]
+enabled = false
+port = 44323
+
+[local_smtp]
+enabled = false
+port = 44324
+
+[analytics]
+enabled = false
+port = 44327
+
+[edge_runtime]
+enabled = false
+inspector_port = 44328
+
+# Not a sandbox setting: `supabase functions deploy` reads this. The function checks its own bearer token.
+[functions.ebay-sold-comps]
+verify_jwt = false
