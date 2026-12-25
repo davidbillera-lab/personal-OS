@@ -6,6 +6,8 @@ Date: 2026-12-22. Status: ready to build. One branch, one commit per piece, PR-o
 
 David pastes or picks a whole `.env` file in Mission Control, checks a masked preview, and saves every key to the encrypted vault, assigned to a project. It is built and used in a local sandbox with real keys, then everything moves to live MC in one verified step.
 
+**Decision (David, 2026-12-22): MC is the master record for keys, not Vercel.** Each project can hold separate Development and Live values for the same key. Vercel keeps the working copies its apps run on. Log this in `decisions.md` during piece 1.
+
 **Hard rule: no AI anywhere in this feature.** No model calls, no embeddings, no `vault_items` writes, no analytics. Same input, same output, every time.
 
 **What "no cloud" means here.** The sandbox runs entirely on David's PC. Live MC is still a Vercel app with a Supabase database, so after launch the values travel over HTTPS to our own Vercel server to be encrypted, as single-key edits already do.
@@ -33,26 +35,34 @@ Every piece is reviewed against these.
 4. **Nothing is overwritten silently.** Replacing a stored value needs a tick on that row.
 5. **All or nothing.** An import, or a promotion, saves every selected row or none.
 6. **The sandbox cannot reach production.** Only the promotion script knows about both, and only David runs it.
+7. **Development and Live never stand in for each other.** If the requested one is missing, the lookup fails and says so.
 
 ## Piece 1: Per-project keys (migration 039 and lookups)
 
 Migration, additive and idempotent:
 - Add `is_default boolean not null default false` and `category text` (nullable). On first run only, set `is_default = true` on all existing rows. A re-run must not touch rows added later.
+- Add `environment text` (nullable), CHECK in `development`, `live`, `both`. Null means "unlabeled". Existing rows stay unlabeled, because we do not know which they are; David labels them in the UI over time.
 - Drop the global unique constraint on `key_name`. Add three partial unique indexes:
-  - `(project_id, key_name)` where `project_id is not null`
-  - `(key_name)` where `tier = 'global'`
+  - `(project_id, key_name, coalesce(environment, ''))` where `project_id is not null`
+  - `(key_name, coalesce(environment, ''))` where `tier = 'global'`
   - `(key_name)` where `is_default`
 - Drop the `authenticated_full_access` policies on `credentials` and `credential_access_log`. MC uses the service-role client for both; confirm there is no other reader first.
 
 A deleted project leaves `tier='project', project_id=null`. The indexes allow that, so project deletion still works.
 
 Lookup rule, identical in both MCP servers:
-- `project_id` given (new optional argument): that project's row, else the global row, else not found. Never fall through to another project's key.
-- `project_id` absent: the `is_default` row, else the global row, else an error asking for `project_id`.
+- New optional arguments: `project_id` and `environment` (`development` or `live`).
+- Neither given: the `is_default` row. This is today's behavior. If there is no default, use the global rows.
+- `project_id` given: that project's rows, else the global rows, else not found. Never fall through to another project's key.
+- `environment` given without `project_id`: global rows only.
+- Choosing within a set of rows:
+  - `environment` given: the exact match, else `both`, else move to the next set. Never the opposite environment, and never an unlabeled row; if only those exist, the error says which.
+  - `environment` absent: the row, if there is exactly one. If there are several, an error listing the environments available. Never guess.
+- The response adds `environment`, so the caller can see what it received.
 - The `is_mcp_accessible` check applies to the row chosen. If it is blocked, refuse; do not try another row.
 
 Other callers:
-- `mc_capture_credential`: `is_default = true` only if no default exists for that name. If two captures race, the index rejects one; retry it once as non-default.
+- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if no default exists for that name. If two captures race, the index rejects one; retry it once as non-default.
 - `ebay-sold-comps`: add `is_default = true` to its query. Compare the repo copy with the deployed version before redeploying.
 - `seed-vault.mjs`: PostgREST cannot target a partial index with `on_conflict=key_name`. Change it to look up the default row, then update or insert.
 - Imports never set `is_default`. Global imports are found by the global fallback.
@@ -68,6 +78,7 @@ Warnings:
 - Empty value: skipped.
 - Looks like a placeholder (`your-key-here`, `changeme`, `xxx`): unticked.
 - Contains `$NAME`: stored exactly as written, not expanded.
+- Wrong environment: a Stripe test key (`sk_test_`, `rk_test_`, `pk_test_`) being saved as Live, or a live one (`sk_live_`, `rk_live_`, `pk_live_`) as Development. Unticked. Checked in the browser once the environment is chosen.
 
 `lib/env-categories.ts`: an ordered list of name patterns, first match wins. It takes the **name only**; its signature must not accept a value. Categories: Supabase, Stripe, AI models, Google, Vercel, GitHub, Email/SMS, Marketplaces, Database, App settings, Other. `NEXT_PUBLIC_*` keeps its service category and gets a "public" badge.
 
@@ -75,17 +86,19 @@ Warnings:
 
 "Import .env" button on the vault page. Three steps:
 
-1. **Load.** Choose a project or Global, then pick a file or paste. The file picker is listed first because it bypasses Windows clipboard history. Parsing happens in the browser.
-2. **Check.** One row per key: tick, name, category dropdown, status (New / Already stored), warnings. Values show as dots only, with no partial reveal. Only key names go to the server for this step. "Already stored" rows start unticked.
+1. **Load.** Choose a project or Global, choose Development, Live or Both (required, nothing preselected), then pick a file or paste. The file picker is listed first because it bypasses Windows clipboard history. Parsing happens in the browser.
+2. **Check.** One row per key: tick, name, category dropdown, status (New / Already stored), warnings. Values show as dots only, with no partial reveal. Only key names go to the server for this step. "Already stored" means same project, name and environment; those rows start unticked. If only an unlabeled row or the other environment exists, the status is New with a note saying so. The unlabeled row is left alone.
 3. **Save.** Only ticked rows are sent. The result reads "12 added, 2 updated, 1 unchanged". Clear the text, file and parsed values from state on save, cancel and leaving the page.
 
 Server actions, both behind `requireOwner()`:
-- `previewEnvImport({ project_id, key_names })` returns status and suggested category.
-- `saveEnvImport({ project_id, rows })` revalidates everything: key format, max 200 rows, max 64 KB per value, no duplicates, project exists, category in the list. It compares ticked existing rows by decrypting on the server; identical values count as unchanged. It writes with a single upsert on `id`, so the save is atomic. A row that appeared since the preview fails the whole save with "refresh the preview". Errors name the key, never the value or raw database text.
+- `previewEnvImport({ project_id, environment, key_names })` returns status and suggested category.
+- `saveEnvImport({ project_id, environment, rows })` revalidates everything: key format, max 200 rows, max 64 KB per value, no duplicates, project exists, category in the list. It compares ticked existing rows by decrypting on the server; identical values count as unchanged. It writes with a single upsert on `id`, so the save is atomic. A row that appeared since the preview fails the whole save with "refresh the preview". Errors name the key, never the value or raw database text.
 
 Set `logging: { serverFunctions: false }` in `next.config.ts`.
 
-The credentials list also needs a project label and filter, plus the category; otherwise ten rows all read `SUPABASE_SERVICE_ROLE_KEY`. Reveal and edit already work by `id`. Log the import in `credential_access_log` as `ui-import`, names only.
+The credentials list also needs a project label and filter, the category, and a colored Development / Live / Both / Unlabeled badge with a filter; otherwise ten rows all read `SUPABASE_SERVICE_ROLE_KEY`. The edit form can change the environment label. Reveal and edit already work by `id`. Log the import in `credential_access_log` as `ui-import`, names only.
+
+**Adding one at a time stays.** The importer is an extra button; "+ New Item" remains, and every non-credential type works exactly as today. One fix for the Credential type: today it saves to `vault_items`, a different store from the one the importer, the credentials list and agent lookups use. Change it to save to `credentials`, through the same server-side validation as the importer. The form asks for key name, value, project or Global, environment, category (suggested) and optional notes. Agent access is off. If that key already exists for the same project and environment, say so and offer to replace it; never overwrite silently. Existing credential items in `vault_items` are not moved or deleted, and still open, reveal and edit as now.
 
 **Remembered corrections.** The suggested category is: the one last saved for that key name, else the pattern list, else Other. This is a database lookup, not learning.
 
@@ -111,7 +124,7 @@ Residual risk: anyone with access to David's Windows login can read the sandbox 
 `npm run sandbox:promote`, run by David only. Dry run by default; `--apply` writes. The two environments have different encryption keys, so rows are decrypted and re-encrypted in memory; copied ciphertext would be unreadable in live.
 
 1. **Preflight.** Source is loopback; target is not. Migration 039 is live. Every sandbox project id exists in live. Both keys work: decrypt one existing row on each side, report pass or fail.
-2. **Plan.** Match on project and key name. Print names and counts: new, identical, different. "Different" is skipped unless David passes `--overwrite KEY@project`.
+2. **Plan.** Match on project, key name and environment. Print names and counts: new, identical, different. "Different" is skipped unless David passes `--overwrite KEY@project:environment`.
 3. **Backup.** Save affected live rows, still encrypted, to a file outside the repo. A tested `--restore <file>` puts updated rows back and removes the rows this run added, unless they have changed since.
 4. **Write.** One atomic upsert on `id`. New rows keep their sandbox id; updated rows keep their live id, `is_default` and agent access. New rows land with `is_default=false` and agent access off.
 5. **Verify.** Read back, decrypt, compare in memory, report "47 of 47 match". Any mismatch exits with an error and prints the restore command.
@@ -133,6 +146,13 @@ The order is what prevents breakage.
 
 **Rollback.** Before step 5, redeploy the previous version. After step 5, run `--restore` first: the old lookup fails for any name that has duplicates.
 
+## Running MC as the master record
+
+- **Change keys in MC first,** then copy them to Vercel. MC does not push to Vercel or detect differences in this version, so this is a habit, not a guarantee.
+- **Loading Live values the first time:** Vercel does not show variables marked Sensitive after they are saved. Those must come from the original provider, or be replaced with a new key. David does this step.
+- **The encryption key is now critical.** Losing `CREDENTIAL_ENCRYPTION_KEY` makes every stored key unreadable. Before promotion, David confirms a copy exists in a password manager, outside this PC, Vercel and Supabase.
+- **The database needs a backup too.** Before promotion, confirm that live Supabase backups are on and how far back they go. If they are not, schedule an encrypted export first.
+
 ## How iterations work
 
 - **A `.env` changes:** import the same file again. New keys show as New and stored ones start unticked; tick the ones that changed.
@@ -144,6 +164,8 @@ The order is what prevents breakage.
 
 - Parser matches `@next/env` on the fixture set. All fixtures are made-up values.
 - Lookup tests run on both MCP servers: default, project, global fallback, blocked row, ambiguous name, and unchanged results for existing names after duplicates are added.
+- Environment tests: asking for Live when only Development or unlabeled exists fails, and the reverse; `both` satisfies either; several rows with no environment given is an error, not a guess.
+- "+ New Item" still saves every type. A single credential lands in `credentials` with the right project and environment, and existing `vault_items` credentials still reveal and edit.
 - Migration applied twice, with a non-default row added in between, leaves that row alone.
 - **Canary leak test:** import a unique fake value, including forced parse, validation and database failures. Then search app logs, container logs, browser storage, `vault_items` and `credential_access_log`. Zero hits.
 - With one bad row in a batch, nothing is saved. Same for promotion.
@@ -160,6 +182,6 @@ Kill check: if pieces 1 to 4 drag past a few focused sessions, ship pieces 1 to 
 
 ## Not included
 
-- Pushing keys out to Vercel, Supabase or project folders.
-- Separate dev and production values for one key in one project. One project holds one value per name. This would need an `environment` column and new indexes; say so now if wanted, since it is cheaper before launch.
+- Pushing keys out to Vercel, Supabase or project folders, or checking them for differences. This is the natural next version now that MC is the master record.
+- Environments beyond Development and Live (Vercel Preview uses Development values).
 - Key rotation, bulk agent access, or a chat interface.
