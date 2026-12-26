@@ -1180,5 +1180,10 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Migrations:** 040 adds columns and indexes; 041 adds versioned saves, the default move and audit columns; 042 alone lets a name repeat.
 042 waits until the app, `ebay-sold-comps`, the `git-main` alias and local MCP servers run the new code; after that, no rollback to old code.
 Deleting a project leaves its keys, and a default stays the default ("Project deleted"), so name-only lookups do not break.
+Until 042, a row written by old code is a default (column default true from 040; 042 sets it false).
+
+**Writing rules:** a value is stored exactly as sent; the forms offer a ticked "remove spaces or line breaks at the start and end".
+MCP capture and the seed script refuse the same key names and sizes as the vault page. The seed script changes only rows with its entry's own tier and project.
+Make default is refused if the current default is no longer the one the dialog named.
 
 **Made by:** David, 2026-12-22.

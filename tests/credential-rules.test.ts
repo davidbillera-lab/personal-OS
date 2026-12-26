@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { parseEnv } from '../lib/env-parse'
 import {
   buildCandidates, buildImportRows, isKeyName, noteText, resultText, toSaveRows, tooBigToSend,
+  copyValue, dropFlight, landFlight, newFlight, startFlight, valueToSend,
   deleteText, makeDefaultText, mergeRefresh, selectAllNew, MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
 } from '../lib/credential-rules'
 
@@ -67,17 +68,59 @@ describe('ticks', () => {
   })
 
   it('a refresh keeps ticks and categories, and unticks only what changed', () => {
-    const before = rowsFor('A=1\nB=2\nC=3\n', ['B', 'C']).map(r => ({ ...r, ticked: true, category: 'Database' as const }))
+    const before = rowsFor('A=1\nB=2\nC=3\n', ['B', 'C']).map(r => ({ ...r, ticked: true, category: 'Database' as const, picked: true }))
     const after = mergeRefresh(before, rowsFor('A=1\nB=2\nC=3\n', ['A', 'B', 'C']).map(r => (r.key === 'C' ? { ...r, stored: { id: 'i', updated_at: 'v2' } } : r)))
     expect(after.map(r => [r.key, r.ticked, r.category, !!r.changed])).toEqual([
       ['A', false, 'Database', true], ['B', true, 'Database', false], ['C', false, 'Database', true],
     ])
   })
 
+  it('a row stored since the last preview shows its own category unless one was picked by hand', () => {
+    const before = rowsFor('A=1\nB=2\n').map(r => (r.key === 'B' ? { ...r, category: 'Database' as const, picked: true } : { ...r, category: 'Google' as const }))
+    const next = rowsFor('A=1\nB=2\n', ['A', 'B']).map(r => ({ ...r, category: 'Stripe' as const }))
+    expect(mergeRefresh(before, next).map(r => r.category)).toEqual(['Stripe', 'Database'])
+  })
+
   it('keeps only what the screen needs from a huge paste, and counts the rest', () => {
     const text = Array.from({ length: 5000 }, (_, i) => `K${i}=v`).join('\n') + '\n' + 'junk line\n'.repeat(5000) + 'a.b=1\n'.repeat(1) + 'E=\n'.repeat(5000)
     const { candidates, total, problems, problemCount } = buildCandidates(parseEnv(text), 'live')
     expect([candidates.length, total, problems.length, problemCount]).toEqual([MAX_ROWS, 5000, MAX_EXAMPLES, 5002])
+  })
+})
+
+describe('a typed value', () => {
+  it('is trimmed only when ticked, and a blank one is never turned into "keep the old value"', () => {
+    expect(valueToSend(' a\nb \n', true)).toBe('a\nb')
+    expect(valueToSend(' a\nb \n', false)).toBe(' a\nb \n')
+    expect(valueToSend(' \n ', true)).toBe(' \n ')
+  })
+
+  it('is copied exactly, and a refused clipboard is said', async () => {
+    let got = ''
+    expect(await copyValue(' x\n', async t => { got = t })).toBe('Copied')
+    expect(got).toBe(' x\n')
+    expect(await copyValue('x', async () => { throw new Error('denied') })).toBe('Could not copy')
+  })
+})
+
+describe('requests in flight', () => {
+  it('runs one at a time, so a second Save does nothing', () => {
+    const flight = newFlight()
+    const first = startFlight(flight, 'save')!
+    expect(startFlight(flight, 'save')).toBeNull()
+    expect(landFlight(flight, first)).toBe(true)
+    expect(startFlight(flight, 'save')).not.toBeNull()
+  })
+
+  it('cannot be closed while saving; closing over a preview drops its late answer', () => {
+    const saving = newFlight()
+    const save = startFlight(saving, 'save')!
+    expect(dropFlight(saving)).toBe(false)
+    expect(landFlight(saving, save)).toBe(true)
+    const checking = newFlight()
+    const preview = startFlight(checking, 'preview')!
+    expect(dropFlight(checking)).toBe(true)
+    expect(landFlight(checking, preview)).toBe(false)
   })
 })
 

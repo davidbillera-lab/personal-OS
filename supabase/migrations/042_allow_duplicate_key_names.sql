@@ -4,12 +4,16 @@
 -- Vercel alias and the local MCP servers. Older code cannot be put back once duplicate names exist: its
 -- name-only lookups fail or pick the wrong row.
 --
--- Safe to run again, and does nothing where the old rule is already gone.
+-- Also turns off the is_default column default that 040 set for old writers.
+-- Safe to run again.
 
 DO $$
 DECLARE
   r record;
 BEGIN
+  -- Every reader and writer is new code from here, and names is_default itself.
+  ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT false;
+
   -- The live database has drifted before: find the unique constraint or index on exactly (key_name), whatever its name.
   FOR r IN
     SELECT i.indexrelid::regclass::text AS index_name, c.conname

@@ -7,11 +7,12 @@ import { encrypt, decrypt } from './crypto'
 import { CATEGORIES, suggestCategory, type Category } from './env-categories'
 import { fetchAllRows } from './paginate'
 import {
-  ENVIRONMENTS, MAX_NOTES, MAX_ROWS, MAX_VALUE_BYTES, byteLength, isKeyName, tooBigToSend,
+  ENVIRONMENTS, MAX_NOTES, MAX_ROWS, isKeyName, tooBigToSend,
   type Environment, type PreviewRow, type SaveCounts, type StoredVersion,
 } from './credential-rules'
 import type { Credential } from './types'
 import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
+import { valueProblem } from '@/scripts/lib/credential-rules.mjs'
 
 type Db = ReturnType<typeof createAdminSupabaseClient>
 // stale: the stored rows are not what the user approved. `current` is the row that appeared.
@@ -33,6 +34,7 @@ const REFRESH = 'The stored keys changed since the preview. Refresh the preview 
 export const CONFLICT = 'A key with this name and environment is already stored there.'
 export const EDIT_STALE = 'That key has changed or is gone, so nothing was saved. Reload the page.'
 export const DELETE_STALE = 'That key has changed or is gone, so nothing was deleted. Reload the page.'
+export const DEFAULT_STALE = 'That key or the current default has changed or is gone, so nothing was changed. Reload the page.'
 const secondCopy = (name: string) =>
   `${name} is already stored under another project or environment, and the database cannot hold a second copy of a name until its upgrade is finished. Nothing was saved.`
 
@@ -48,12 +50,6 @@ function parseTarget(input: unknown): Target | Failure {
   if (project_id !== null && !isUuid(project_id)) return { error: 'Choose a project or Global.' }
   if (!isEnvironment(environment)) return { error: 'Choose Development, Live or Both.' }
   return { project_id: project_id === null ? null : project_id.toLowerCase(), environment }
-}
-
-function valueProblem(value: unknown): string | null {
-  if (typeof value !== 'string' || value === '') return 'the value is empty'
-  if (byteLength(value) > MAX_VALUE_BYTES) return 'the value is larger than 64 KB'
-  return null
 }
 
 function parseNames(names: unknown): string[] | Failure {
@@ -129,17 +125,19 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
   const missing = await projectExists(db, target.project_id)
   if (missing) return missing
 
-  const stored = await storedRows(db, target.project_id, names)
+  const stored = await storedRows<Meta & { category: string | null }>(db, target.project_id, names, `${META}, category`)
   const remembered = await rememberedCategories(db, names)
   return {
     rows: names.map(key_name => {
       const mine = stored.filter(r => r.key_name === key_name)
+      const own = mine.find(r => r.environment === target.environment)
       return {
         key_name,
-        status: mine.some(r => r.environment === target.environment) ? 'existing' as const : 'new' as const,
-        category: remembered.get(key_name) ?? suggestCategory(key_name),
+        status: own ? 'existing' as const : 'new' as const,
+        // A stored row keeps its own category; the one remembered from elsewhere is only for new rows.
+        category: isCategory(own?.category) ? own.category : remembered.get(key_name) ?? suggestCategory(key_name),
         others: mine.filter(r => r.environment !== target.environment).map(r => r.environment),
-        stored: versionOf(mine.find(r => r.environment === target.environment)),
+        stored: versionOf(own),
       }
     }),
   }
@@ -268,7 +266,7 @@ export function editUpdates(params: unknown): { updates: Partial<Credential> } |
     if (typeof value !== 'string' || !value.trim()) return { error: 'The new value is empty.' }
     const problem = valueProblem(value)
     if (problem) return { error: `Not saved: ${problem}.` }
-    updates.value = encrypt(value.trim()) // a stray space or line break at the ends breaks a pasted key
+    updates.value = encrypt(value) // exactly as sent: the form decides about stray spaces
   }
   if (notes !== undefined) {
     if (notes !== null && (typeof notes !== 'string' || notes.length > MAX_NOTES)) return { error: 'The notes are too long.' }

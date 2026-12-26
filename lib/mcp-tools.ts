@@ -298,7 +298,7 @@ export const MCP_TOOLS: McpTool[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        name:        { type: 'string', description: 'Human-readable credential name (e.g. "FlipRadar OpenAI Key")' },
+        name:        { type: 'string', description: 'Credential name (e.g. "FlipRadar OpenAI Key", stored as FLIPRADAR_OPENAI_KEY): letters, numbers, underscores and spaces only' },
         value:       { type: 'string', description: 'The secret value to encrypt and store' },
         description: { type: 'string', description: 'Optional notes about the credential' },
         project_id:  { type: 'string', description: 'Optional project UUID to associate with this credential' },
@@ -1099,7 +1099,7 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
     if (!credName || !value) throw new Error('name and value are required')
 
     const data = await captureCredential(supabase, {
-      name: credName, encryptedValue: encrypt(value), description, project_id, environment,
+      name: credName, value, encrypt, description, project_id, environment,
     })
     await writeLog(supabase, [logEntry('capture', actor, data, agent_name)])
 

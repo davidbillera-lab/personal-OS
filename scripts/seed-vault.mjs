@@ -10,7 +10,8 @@ import { createCipheriv, randomBytes } from 'crypto'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { logEntry, LOG_FAILED } from './lib/credential-audit.mjs'
-import { pickSeedRow } from './lib/credential-default.mjs'
+import { planSeed } from './lib/credential-default.mjs'
+import { isKeyName, valueProblem } from './lib/credential-rules.mjs'
 
 // Load secrets from an external file (scripts/seed-vault.secrets.json)
 // This file MUST be gitignored. If it's not present, the script will abort.
@@ -46,19 +47,24 @@ const PROJECT_IDS = {
 const credentials = secrets.credentials || []
 
 async function upsertCredential(cred) {
-  const encrypted = encrypt(cred.value)
+  if (!isKeyName(cred.key_name)) {
+    console.error('  ✗ an entry has a key_name that is not allowed (letters, numbers and underscores only)')
+    return false
+  }
+  const problem = valueProblem(cred.value) ?? (cred.value.trim() ? null : 'the value is empty')
+  if (problem) {
+    console.error(`  ✗ ${cred.key_name} — ${problem}`)
+    return false
+  }
   const body = {
     name: cred.name,
     key_name: cred.key_name,
-    value: encrypted,
-    tier: cred.tier,
-    project_id: cred.project_id,
+    value: encrypt(cred.value),
     is_mcp_accessible: cred.is_mcp_accessible,
     notes: cred.notes ?? null,
   }
 
-  // key_name is unique only among default rows (migration 040), and on_conflict cannot target a partial index:
-  // find the default row, then update it by id or insert a new default.
+  // on_conflict cannot target the partial indexes of migration 040: read the rows of the name, then act on one.
   const table = `${SUPABASE_URL}/rest/v1/credentials`
   const headers = {
     apikey: SERVICE_ROLE_KEY,
@@ -67,45 +73,50 @@ async function upsertCredential(cred) {
     Prefer: 'return=minimal',
   }
   const found = await fetch(
-    `${table}?key_name=eq.${encodeURIComponent(cred.key_name)}&is_default=eq.true&select=id`,
+    `${table}?key_name=eq.${encodeURIComponent(cred.key_name)}&select=id,updated_at,tier,project_id,is_default`,
     { headers }
   )
   if (!found.ok) return failed(cred, found)
-  let [existing] = await found.json()
+  const plan = planSeed(await found.json(), cred)
+  if (plan.action === 'ambiguous') {
+    console.error(`  ✗ ${cred.key_name} — several keys have this name and it is not clear which one is meant. Change it on the vault page.`)
+    return false
+  }
 
-  // The log takes names and ids only. A failed entry is reported, not treated as a failed save.
+  // The log takes names and ids only. A failed entry is reported: the key is already saved.
   const log = async (action, row) => {
     const entry = logEntry(action, 'seed-vault', { ...row, key_name: cred.key_name })
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/credential_access_log`, { method: 'POST', headers, body: JSON.stringify(entry) })
-    if (!res.ok) console.error(LOG_FAILED)
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/credential_access_log`, { method: 'POST', headers, body: JSON.stringify(entry) })
+      if (res.ok) return
+    } catch {}
+    console.error(LOG_FAILED)
   }
   const returning = { ...headers, Prefer: 'return=representation' }
   const columns = 'select=id,project_id,environment'
 
-  if (!existing) {
-    const same = await fetch(`${table}?key_name=eq.${encodeURIComponent(cred.key_name)}&select=id,updated_at,tier,project_id`, { headers })
-    if (!same.ok) return failed(cred, same)
-    const row = pickSeedRow(await same.json(), cred)
-    if (row === 'ambiguous') {
-      console.error(`  ✗ ${cred.key_name} — stored without a default and it is not clear which row is meant. Use "Make default" on the vault page.`)
-      return false
-    }
-    if (!row) {
-      const added = await fetch(`${table}?${columns}`, { method: 'POST', headers: returning, body: JSON.stringify({ ...body, is_default: true }) })
-      if (!added.ok) return failed(cred, added)
-      await log('add', (await added.json())[0])
-      return true
-    }
+  if (plan.action === 'add') {
+    const added = await fetch(`${table}?${columns}`, {
+      method: 'POST', headers: returning,
+      body: JSON.stringify({ ...body, tier: cred.tier, project_id: cred.project_id ?? null, is_default: plan.makeDefault }),
+    })
+    if (!added.ok) return failed(cred, added)
+    await log('add', (await added.json())[0])
+    return true
+  }
+
+  const { row } = plan
+  if (plan.makeDefault) {
     const promoted = await fetch(`${SUPABASE_URL}/rest/v1/rpc/make_default_credential`, {
-      method: 'POST', headers, body: JSON.stringify({ p_id: row.id, p_updated_at: row.updated_at }),
+      method: 'POST', headers, body: JSON.stringify({ p_id: row.id, p_updated_at: row.updated_at, p_default_id: null }),
     })
     if (!promoted.ok) return failed(cred, promoted)
     await log('make_default', row)
-    existing = row
   }
 
-  // The changed rows come back: an update that matches no row still answers OK.
-  const res = await fetch(`${table}?id=eq.${existing.id}&${columns}`, { method: 'PATCH', headers: returning, body: JSON.stringify(body) })
+  // tier and project_id are not sent: a row never moves. The changed rows come back, because
+  // an update that matches no row still answers OK.
+  const res = await fetch(`${table}?id=eq.${row.id}&${columns}`, { method: 'PATCH', headers: returning, body: JSON.stringify(body) })
   if (!res.ok) return failed(cred, res)
   const [changed] = await res.json()
   if (!changed) {
@@ -128,7 +139,13 @@ async function main() {
   let ok = 0
   let fail = 0
   for (const cred of credentials) {
-    const success = await upsertCredential(cred)
+    let success = false
+    try {
+      success = await upsertCredential(cred)
+    } catch {
+      // Fixed text: an error from here could quote what was being sent.
+      console.error(`  ✗ ${isKeyName(cred?.key_name) ? cred.key_name : 'an entry'} — the request failed, so it is not confirmed saved`)
+    }
     if (success) {
       console.log(`  ✓ ${cred.key_name}`)
       ok++
@@ -137,6 +154,7 @@ async function main() {
     }
   }
   console.log(`\nDone — ${ok} inserted/updated, ${fail} failed.`)
+  if (fail) process.exitCode = 1
 }
 
-main().catch(err => { console.error(err); process.exit(1) })
+main().catch(() => { console.error('[seed-vault] stopped on an unexpected error'); process.exit(1) })

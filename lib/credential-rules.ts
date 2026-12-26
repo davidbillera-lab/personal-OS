@@ -2,6 +2,9 @@
 
 import { environmentWarning, type EnvProblem, type EnvWarning, type parseEnv } from './env-parse'
 import { isPublicName, type Category } from './env-categories'
+import { MAX_VALUE_BYTES, byteLength, isKeyName } from '@/scripts/lib/credential-rules.mjs'
+
+export { MAX_VALUE_BYTES, byteLength, isKeyName }
 
 export const ENVIRONMENTS = ['development', 'live', 'both'] as const
 export type Environment = (typeof ENVIRONMENTS)[number]
@@ -9,17 +12,10 @@ export const ENVIRONMENT_LABELS: Record<Environment, string> = { development: 'D
 
 export const MAX_ROWS = 200
 export const MAX_EXAMPLES = 20 // rejected lines listed on screen; the rest are counted
-export const MAX_VALUE_BYTES = 64 * 1024
 export const MAX_NOTES = 10_000
 // Under the 1 MB server action body limit (next/dist/docs serverActions.md), leaving room for the request wrapper.
 export const MAX_REQUEST_BYTES = 900_000
 
-// Narrower than what parseEnv reads, on purpose: a broken paste turns pieces of a secret into "names".
-// A run of 40+ letters and digits with no underscore is taken to be such a piece.
-const KEY_NAME = /^(?!.*[A-Za-z0-9]{40})[A-Za-z_][A-Za-z0-9_]{0,99}$/
-export const isKeyName = (name: unknown): name is string => typeof name === 'string' && KEY_NAME.test(name)
-
-export const byteLength = (text: string) => new TextEncoder().encode(text).length
 export const tooBigToSend = (request: unknown) => byteLength(JSON.stringify(request)) > MAX_REQUEST_BYTES
 
 // Asks browsers and extensions not to store the text or send it to a cloud spellchecker. Requests, not guarantees.
@@ -70,6 +66,7 @@ export type ImportRow = Candidate & {
   ticked: boolean
   tooBig: boolean // over the size limit: cannot be ticked, the rest of the batch still saves
   changed?: boolean // differs from the last preview, so its tick was dropped
+  picked?: boolean // the category was chosen by hand
 }
 
 // Only keys returned as candidates may be sent to the server or shown.
@@ -117,14 +114,16 @@ const startsTicked = (status: 'new' | 'existing', warnings: EnvWarning[]) => sta
 // Flagged and already-stored rows are only ever ticked one at a time.
 export const selectAllNew = (rows: ImportRow[]) => rows.map(r => ({ ...r, ticked: r.ticked || startsTicked(r.status, r.warnings) }))
 
-// A refreshed preview keeps the user's ticks and categories, except on rows that are stored differently now.
+// A refreshed preview keeps the user's ticks and categories. A row stored differently now is unticked, and
+// shows its own stored category unless one was picked by hand.
 export function mergeRefresh(previous: ImportRow[], next: ImportRow[]): ImportRow[] {
   const before = new Map(previous.map(r => [r.key, r]))
   return next.map(row => {
     const old = before.get(row.key)
     if (!old) return row
     const changed = old.status !== row.status || old.stored?.id !== row.stored?.id || old.stored?.updated_at !== row.stored?.updated_at
-    return changed ? { ...row, category: old.category, ticked: false, changed: true } : { ...row, category: old.category, ticked: old.ticked }
+    const kept = { ...row, category: changed && row.status === 'existing' && !old.picked ? row.category : old.category, picked: old.picked }
+    return changed ? { ...kept, ticked: false, changed: true } : { ...kept, ticked: old.ticked }
   })
 }
 
@@ -149,6 +148,41 @@ export const toSaveRows = (rows: ImportRow[]) =>
   rows.filter(r => r.ticked && !r.tooBig).map(r => ({ key_name: r.key, value: r.value, category: r.category, stored: r.stored }))
 
 export const resultText = ({ added, updated, unchanged }: SaveCounts) => `${added} added, ${updated} updated, ${unchanged} unchanged`
+
+// What a typed value is stored as. A blank one is left as typed, so it is refused and never read as "keep the old one".
+export const valueToSend = (value: string, trim: boolean) => (trim && value.trim() ? value.trim() : value)
+
+export async function copyValue(value: string, write = (text: string) => navigator.clipboard.writeText(text)) {
+  try {
+    await write(value)
+    return 'Copied'
+  } catch {
+    return 'Could not copy'
+  }
+}
+
+// One screen's requests in flight: one at a time, late answers dropped, and no closing over a save.
+export type Flight = { running: 'preview' | 'save' | null; request: number; file: number }
+export const newFlight = (): Flight => ({ running: null, request: 0, file: 0 })
+/** @returns the request's ticket, or null while another is running */
+export function startFlight(flight: Flight, kind: 'preview' | 'save'): number | null {
+  if (flight.running) return null
+  flight.running = kind
+  return ++flight.request
+}
+/** @returns false for an answer nobody is waiting for any more */
+export function landFlight(flight: Flight, ticket: number): boolean {
+  if (ticket !== flight.request) return false
+  flight.running = null
+  return true
+}
+/** Closing: drops a pending preview. @returns false while a save is in flight, whose result has to be seen */
+export function dropFlight(flight: Flight): boolean {
+  if (flight.running === 'save') return false
+  flight.request++
+  flight.running = null
+  return true
+}
 
 export const REQUEST_FAILED = 'The request failed, so nothing is confirmed saved. Check your connection, reload the page and look before trying again.'
 

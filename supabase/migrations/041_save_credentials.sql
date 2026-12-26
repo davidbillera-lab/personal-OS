@@ -23,6 +23,11 @@ LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   r record;
 BEGIN
+  -- Every row this save touches is locked first, in id order (as make_default_credential does): no deadlock.
+  PERFORM 1 FROM public.credentials c
+    WHERE c.id IN (SELECT (x->>'id')::uuid FROM jsonb_array_elements(p_checks || p_updates) AS x)
+    ORDER BY c.id FOR UPDATE;
+
   FOR r IN SELECT * FROM jsonb_to_recordset(p_checks) AS x(id uuid, updated_at timestamptz) ORDER BY id LOOP
     PERFORM 1 FROM public.credentials c WHERE c.id = r.id AND c.updated_at = r.updated_at FOR SHARE;
     IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = 'MC001'; END IF;
@@ -37,7 +42,8 @@ BEGIN
 
   INSERT INTO public.credentials (id, name, key_name, value, tier, project_id, is_default, is_mcp_accessible, notes, category, environment)
   SELECT id, name, key_name, value, tier, project_id, false, false, notes, category, environment
-  FROM jsonb_populate_recordset(NULL::public.credentials, p_inserts);
+  FROM jsonb_populate_recordset(NULL::public.credentials, p_inserts)
+  ORDER BY key_name; -- two saves adding the same names wait instead of deadlocking
 EXCEPTION WHEN OTHERS THEN
   RAISE EXCEPTION 'credential save refused' USING ERRCODE = SQLSTATE;
 END $$;
@@ -46,7 +52,9 @@ REVOKE ALL ON FUNCTION public.save_credentials(jsonb, jsonb, jsonb) FROM public,
 GRANT EXECUTE ON FUNCTION public.save_credentials(jsonb, jsonb, jsonb) TO service_role;
 
 -- Moves the name-only default to one row, in one transaction. Agent access is not touched.
-CREATE OR REPLACE FUNCTION public.make_default_credential(p_id uuid, p_updated_at timestamptz) RETURNS void
+-- p_default_id: the default the caller was shown, or null for none. A different one now is refused.
+DROP FUNCTION IF EXISTS public.make_default_credential(uuid, timestamptz);
+CREATE OR REPLACE FUNCTION public.make_default_credential(p_id uuid, p_updated_at timestamptz, p_default_id uuid) RETURNS void
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   wanted text;
@@ -56,14 +64,17 @@ BEGIN
   PERFORM 1 FROM public.credentials WHERE key_name = wanted ORDER BY id FOR UPDATE;
   PERFORM 1 FROM public.credentials WHERE id = p_id AND updated_at = p_updated_at;
   IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = 'MC001'; END IF;
+  IF (SELECT id FROM public.credentials WHERE key_name = wanted AND is_default) IS DISTINCT FROM p_default_id THEN
+    RAISE EXCEPTION USING ERRCODE = 'MC001';
+  END IF;
   UPDATE public.credentials SET is_default = false WHERE key_name = wanted AND is_default AND id <> p_id;
   UPDATE public.credentials SET is_default = true WHERE id = p_id;
 EXCEPTION WHEN OTHERS THEN
   RAISE EXCEPTION 'default change refused' USING ERRCODE = SQLSTATE;
 END $$;
 
-REVOKE ALL ON FUNCTION public.make_default_credential(uuid, timestamptz) FROM public, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.make_default_credential(uuid, timestamptz) TO service_role;
+REVOKE ALL ON FUNCTION public.make_default_credential(uuid, timestamptz, uuid) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.make_default_credential(uuid, timestamptz, uuid) TO service_role;
 
 -- The category last saved for each name, in any project.
 CREATE INDEX IF NOT EXISTS credentials_category_recent_idx

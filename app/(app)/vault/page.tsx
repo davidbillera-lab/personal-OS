@@ -6,7 +6,7 @@ import { listVaultItems, listCredentials, listProjectNames, createVaultItem, rev
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
 import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, deleteText, makeDefaultText, settle, type Environment } from '@/lib/credential-rules'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, makeDefaultText, settle, valueToSend, type Environment } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -129,25 +129,27 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
   search: string
   projects: { id: string; name: string }[]
   projectFilter: string
-  onReload: () => void
+  onReload: () => Promise<void>
 }) {
   // Keyed by version too: after an import or replace, the old value must not stay on screen as if nothing was saved.
   const [revealed, setRevealed] = useState<Record<string, string>>({})
   const version = (c: CredentialListItem) => `${c.id} ${c.updated_at}`
   const [revealing, setRevealing] = useState<Record<string, boolean>>({})
   const [revealErrors, setRevealErrors] = useState<Record<string, string>>({})
+  const [copied, setCopied] = useState<Record<string, string>>({})
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editVersion, setEditVersion] = useState('') // as the form was opened, so a later change is not overwritten
   const [editAccess, setEditAccess] = useState(false)
   const [notice, setNotice] = useState('') // something happened, but not everything went well
   const [editValue, setEditValue] = useState('')
+  const [editTrim, setEditTrim] = useState(true)
   const [editNotes, setEditNotes] = useState('')
   const [editEnvironment, setEditEnvironment] = useState<Environment | ''>('')
   const [envFilter, setEnvFilter] = useState<'all' | Environment | 'unlabeled'>('all')
   const [deleteError, setDeleteError] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
-  const [saveSuccess, setSaveSuccess] = useState(false)
+  const [saved, setSaved] = useState('') // shown outside the form, which closes as soon as a save succeeds
   const [deleting, setDeleting] = useState<Record<string, boolean>>({})
 
   const inScope = credentials.filter(c =>
@@ -181,10 +183,11 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setEditVersion(cred.updated_at)
     setEditAccess(cred.is_mcp_accessible)
     setEditValue('')
+    setEditTrim(true)
     setEditNotes(cred.notes ?? '')
     setEditEnvironment(cred.environment ?? '')
     setSaveError('')
-    setSaveSuccess(false)
+    setSaved('')
   }
 
   function cancelEdit() {
@@ -194,26 +197,24 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setSaveError('')
   }
 
-  async function handleSave(id: string) {
+  async function handleSave({ id, name }: CredentialListItem) {
     setSaving(true)
     setSaveError('')
     // Blank means keep the stored value.
     const res = await settle(() => updateCredential(id, editVersion, {
-      value: editValue || undefined,
+      value: editValue ? valueToSend(editValue, editTrim) : undefined,
       notes: editNotes.trim() || null,
       environment: editEnvironment || null,
       is_mcp_accessible: editAccess,
     }))
-    setSaving(false)
-    if (res.error) { setSaveError(res.error); return }
+    if (res.error) { setSaving(false); setSaveError(res.error); return }
     setNotice('warning' in res ? res.warning ?? '' : '')
     setEditValue('')
-    setSaveSuccess(true)
-    setTimeout(() => {
-      setEditingId(current => (current === id ? null : current))
-      setSaveSuccess(false)
-      onReload()
-    }, 800)
+    setEditingId(current => (current === id ? null : current))
+    setSaved(`Saved ${name}.`)
+    // The row buttons stay off until the new version is loaded, so no form opens on the old one.
+    await onReload()
+    setSaving(false)
   }
 
   async function handleDelete(cred: CredentialListItem) {
@@ -222,6 +223,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setDeleting(prev => ({ ...prev, [id]: true }))
     setDeleteError('')
     setNotice('')
+    setSaved('')
     const res = await settle(() => deleteCredential(id, updated_at))
     setDeleting(prev => ({ ...prev, [id]: false }))
     if (res.error) { setDeleteError(res.error); return }
@@ -235,7 +237,8 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setSaving(true)
     setDeleteError('')
     setNotice('')
-    const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at))
+    setSaved('')
+    const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at, current?.id ?? null))
     setSaving(false)
     if (res.error) { setDeleteError(res.error); return }
     setNotice('warning' in res ? res.warning ?? '' : '')
@@ -266,6 +269,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
         </select>
       </div>
       {deleteError && <p role="alert" className="text-xs text-red-400">{deleteError}</p>}
+      {saved && <p role="status" className="text-xs text-green-300">{saved}</p>}
       {notice && <p role="status" className="text-xs text-amber-400">{notice}</p>}
       {filtered.length === 0 && <p className="text-xs text-gray-500">No keys match this filter.</p>}
       {filtered.map(cred => (
@@ -285,9 +289,9 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 aria-label="New value"
                 placeholder="New value (leave blank to keep existing)"
                 value={editValue}
-                onChange={e => setEditValue(e.target.value)}
+                onChange={e => { setEditValue(e.target.value); if (!e.target.value) setEditTrim(true) }}
               />
-              <ValueNotes value={editValue} environment={editEnvironment} />
+              <ValueNotes value={editValue} environment={editEnvironment} trim={editTrim} onTrim={setEditTrim} />
               <label className="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
                 <input type="checkbox" checked={editAccess} onChange={e => setEditAccess(e.target.checked)} />
                 Agents can read this key
@@ -312,11 +316,11 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
               <div className="flex gap-2 justify-end">
                 <button onClick={cancelEdit} disabled={saving} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded disabled:opacity-40">Cancel</button>
                 <button
-                  onClick={() => handleSave(cred.id)}
-                  disabled={saving || saveSuccess}
-                  className={`text-xs px-3 py-1.5 rounded disabled:opacity-40 text-white transition-colors ${saveSuccess ? 'bg-green-600' : 'bg-violet-600 hover:bg-violet-500'}`}
+                  onClick={() => handleSave(cred)}
+                  disabled={saving}
+                  className="text-xs px-3 py-1.5 rounded disabled:opacity-40 text-white transition-colors bg-violet-600 hover:bg-violet-500"
                 >
-                  {saveSuccess ? 'Saved ✓' : saving ? 'Saving…' : 'Save'}
+                  {saving ? 'Saving…' : 'Save'}
                 </button>
               </div>
             </div>
@@ -352,6 +356,18 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 )}
               </div>
               <div className="flex items-center gap-1 shrink-0">
+                {revealed[version(cred)] && (
+                  <button
+                    onClick={async () => {
+                      const outcome = await copyValue(revealed[version(cred)])
+                      setCopied(prev => ({ ...prev, [version(cred)]: outcome }))
+                    }}
+                    title="Copies the exact value. Windows clipboard history (Win+V) keeps a copy."
+                    className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors"
+                  >
+                    <span aria-live="polite">{copied[version(cred)] ?? 'Copy'}</span>
+                  </button>
+                )}
                 {!revealed[version(cred)] && (
                   <button
                     onClick={() => handleReveal(cred)}

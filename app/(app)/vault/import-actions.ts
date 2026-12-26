@@ -64,8 +64,7 @@ export async function saveCredential(input: {
     const result = await writeCredentials(createAdminSupabaseClient(), {
       project_id,
       environment,
-      // A pasted key often brings a stray space or line break at the ends; the form says they are removed.
-      rows: [{ key_name, value: typeof value === 'string' ? value.trim() : value, category, notes, stored: replace ?? null }],
+      rows: [{ key_name, value, category, notes, stored: replace ?? null }],
     }, { actor: `owner:${userId}`, via: 'add' })
     if ('error' in result) {
       if (!result.stale) return { error: result.error }

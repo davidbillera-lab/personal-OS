@@ -6,7 +6,7 @@ import { Credential, VaultItem, VaultItemType } from '@/lib/types'
 import { revalidatePath } from 'next/cache'
 import { embedVaultItem } from '@/lib/vault'
 import { requireOwner } from '@/lib/owner'
-import { CONFLICT, DELETE_STALE, EDIT_STALE, editUpdates, isUuid, isVersion, type CredentialEdit } from '@/lib/credential-write'
+import { CONFLICT, DEFAULT_STALE, DELETE_STALE, EDIT_STALE, editUpdates, isUuid, isVersion, type CredentialEdit } from '@/lib/credential-write'
 import { LOG_FAILED_NOTE } from '@/lib/credential-rules'
 import { fetchAllRows } from '@/lib/paginate'
 import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
@@ -86,14 +86,15 @@ export async function deleteCredential(id: string, version: string): Promise<Cha
 }
 
 // Makes one row the answer to name-only lookups. Agent access is left as it is.
-export async function makeDefaultCredential(id: string, version: string): Promise<Changed> {
+// currentDefault: the default the user was told about, or null for none.
+export async function makeDefaultCredential(id: string, version: string, currentDefault: string | null): Promise<Changed> {
   const { userId } = await requireOwner()
-  if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
+  if (!isUuid(id) || !isVersion(version) || (currentDefault !== null && !isUuid(currentDefault))) return { error: 'That key was not found.' }
   const supabase = createAdminSupabaseClient()
   try {
-    const { error } = await supabase.rpc('make_default_credential', { p_id: id, p_updated_at: version })
+    const { error } = await supabase.rpc('make_default_credential', { p_id: id, p_updated_at: version, p_default_id: currentDefault })
     if (error) {
-      if (error.code === 'MC001' || error.code === '23505') return { error: EDIT_STALE }
+      if (error.code === 'MC001' || error.code === '23505') return { error: DEFAULT_STALE }
       return { error: error.code ? 'Could not change the default.' : unconfirmed('change') }
     }
   } catch {

@@ -1,9 +1,19 @@
 /**
- * Which stored row a seed entry means, when its name has no default.
- * @returns the row to promote, null when the name is not stored at all, or 'ambiguous'.
+ * What a seed entry does to the rows stored under its name. A row belongs to the entry only when tier and
+ * project both match; no other row is ever changed or moved.
+ * @returns {{ action: 'update', row: any, makeDefault: boolean } | { action: 'add', makeDefault: boolean } | { action: 'ambiguous' }}
  */
-export function pickSeedRow(rows, cred) {
-  if (!rows.length) return null
-  const inScope = rows.filter((r) => (cred.project_id ? r.project_id === cred.project_id : r.tier === 'global'))
-  return inScope.length === 1 ? inScope[0] : 'ambiguous'
+export function planSeed(rows, cred) {
+  const project = cred.project_id?.toLowerCase() ?? null
+  const mine = (r) => r.tier === cred.tier && (r.project_id ?? null) === project
+  const current = rows.find((r) => r.is_default)
+  if (current && mine(current)) return { action: 'update', row: current, makeDefault: false }
+
+  // Nothing answers the name yet: no default, and no global row (name-only lookups fall back to it).
+  const unanswered = !current && !rows.some((r) => r.tier === 'global' && !mine(r))
+  const own = rows.filter(mine)
+  if (own.length === 1) return { action: 'update', row: own[0], makeDefault: unanswered }
+  // A project entry without a project_id does not say whose key it is, so it is not copied beside others.
+  if (own.length > 1 || (cred.tier === 'project' && !project && rows.length)) return { action: 'ambiguous' }
+  return { action: 'add', makeDefault: unanswered }
 }

@@ -59,7 +59,8 @@ async function rpc(name: string, args: Record<string, never>) {
   const current = (v: Row) => next.find(r => r.id === v.id && r.updated_at === v.updated_at)
   if (name === 'make_default_credential') {
     const target = current({ id: args.p_id, updated_at: args.p_updated_at })
-    if (!target) return { data: null, error: changed }
+    const now = next.find(r => r.key_name === target?.key_name && r.is_default)?.id ?? null
+    if (!target || now !== args.p_default_id) return { data: null, error: changed }
     for (const r of next) {
       if (r.key_name === target.key_name && r.is_default !== (r === target)) Object.assign(r, { is_default: r === target, updated_at: stamp() })
     }
@@ -186,7 +187,7 @@ describe('owner gate', () => {
       () => single(),
       () => updateCredential(ROW_ID, V0, { notes: 'x' }),
       () => deleteCredential(ROW_ID, V0),
-      () => makeDefaultCredential(ROW_ID, V0),
+      () => makeDefaultCredential(ROW_ID, V0, null),
       () => listCredentials(),
       () => revealCredential(ROW_ID),
       () => createVaultItem({ type: 'knowledge', title: 't', content: 'c' }),
@@ -264,6 +265,21 @@ describe('preview', () => {
     const result = await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY', 'NEW_ONE'] })
     expect(result.rows?.map(r => r.stored)).toEqual([V, null])
     expect(state.selects.filter(s => s.startsWith('credentials:') && /value|\*/.test(s))).toEqual([])
+  })
+
+  it('shows a stored row its own category, and the remembered one only to new rows', async () => {
+    creds().push(
+      stored({ category: 'Stripe' }),
+      stored({ id: OTHER_ID, project_id: PROJECT2, is_default: false, category: 'Database', updated_at: '2026-06-01T00:00:00+00:00' }),
+    )
+    const category = async (project_id: string | null, environment: 'development' | 'live') =>
+      (await previewEnvImport({ project_id, environment, key_names: ['API_KEY'] })).rows?.[0].category
+    expect(await category(PROJECT, 'development')).toBe('Stripe')
+    expect(await category(PROJECT, 'live')).toBe('Database')
+    expect(await category(null, 'development')).toBe('Database')
+    // So saving the same value again changes nothing.
+    expect(await save([{ ...row('API_KEY', 'old-value', true), category: (await category(PROJECT, 'development'))! as 'Other' }]))
+      .toEqual({ added: 0, updated: 0, unchanged: 1 })
   })
 
   it('suggests the newest saved category for a name', async () => {
@@ -391,7 +407,7 @@ describe('save', () => {
     creds().push(stored())
     const note = (done: string) => ({ warning: `${done}, but the activity log entry failed.` })
     expect(await revealCredential(ROW_ID)).toEqual({ value: 'old-value', ...note('Shown') })
-    expect(await makeDefaultCredential(ROW_ID, V0)).toEqual(note('Default changed'))
+    expect(await makeDefaultCredential(ROW_ID, V0, ROW_ID)).toEqual(note('Default changed'))
     expect(await updateCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string, { notes: 'n' })).toEqual(note('Saved'))
     expect(await deleteCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string)).toEqual(note('Deleted'))
     spy.mockRestore()
@@ -404,7 +420,7 @@ describe('save', () => {
     await single({ key_name: 'B' })
     await updateCredential(ROW_ID, V0, { notes: 'n' })
     const version = () => creds().find(r => r.id === ROW_ID)!.updated_at as string
-    await makeDefaultCredential(ROW_ID, version())
+    await makeDefaultCredential(ROW_ID, version(), null)
     await deleteCredential(ROW_ID, version())
     expect(log().map(l => [l.action, l.accessed_by, l.key_name, l.credential_id === ROW_ID])).toEqual([
       ['reveal', 'owner:u1', 'API_KEY', true], ['add', 'owner:u1', 'B', false], ['edit', 'owner:u1', 'API_KEY', true],
@@ -468,9 +484,9 @@ describe('single add', () => {
     expect(creds()[0]).toMatchObject({ category: 'Stripe', notes: 'from Stripe', is_mcp_accessible: false, is_default: false })
   })
 
-  it('trims the ends of a pasted value and keeps inner line breaks', async () => {
+  it('stores exactly the string it is sent, ends included', async () => {
     await single({ value: ' line1\nline2\n' })
-    expect(decrypt(creds()[0].value as string)).toBe('line1\nline2')
+    expect(decrypt(creds()[0].value as string)).toBe(' line1\nline2\n')
   })
 
   it('refuses a value that is only spaces', async () => {
@@ -486,11 +502,16 @@ describe('single add', () => {
 describe('editing a stored credential', () => {
   beforeEach(() => { creds().push(stored()) })
 
-  it('trims the ends of a pasted value, keeps inner line breaks, and can clear the notes', async () => {
+  it('stores exactly the string it is sent, and can clear the notes', async () => {
     expect(await updateCredential(ROW_ID, V0, { value: ' padded\nvalue ', notes: null, environment: null })).toEqual({})
-    expect(decrypt(creds()[0].value as string)).toBe('padded\nvalue')
+    expect(decrypt(creds()[0].value as string)).toBe(' padded\nvalue ')
     expect(creds()[0]).toMatchObject({ notes: null, environment: null })
     expect(creds()[0].updated_at).not.toBe(V0)
+  })
+
+  it('refuses a new value that is only spaces', async () => {
+    expect(await updateCredential(ROW_ID, V0, { value: ' \n ' })).toEqual({ error: 'The new value is empty.' })
+    expect(decrypt(creds()[0].value as string)).toBe('old-value')
   })
 
   it('changes only value, notes, environment and agent access', async () => {
@@ -505,15 +526,25 @@ describe('editing a stored credential', () => {
     creds()[0].updated_at = '2026-04-04T00:00:00+00:00'
     expect((await updateCredential(ROW_ID, V0, { value: 'x' })).error).toMatch(/changed or is gone, so nothing was saved/)
     expect((await deleteCredential(ROW_ID, V0)).error).toMatch(/changed or is gone, so nothing was deleted/)
-    expect((await makeDefaultCredential(ROW_ID, V0)).error).toMatch(/changed or is gone/)
+    expect((await makeDefaultCredential(ROW_ID, V0, ROW_ID)).error).toMatch(/changed or is gone/)
     expect(decrypt(creds()[0].value as string)).toBe('old-value')
     expect(log()).toEqual([])
   })
 
   it('moves the name-only default without touching agent access', async () => {
     creds().push(stored({ id: OTHER_ID, project_id: PROJECT2, is_default: false, is_mcp_accessible: false }))
-    expect(await makeDefaultCredential(OTHER_ID, V0)).toEqual({})
+    expect(await makeDefaultCredential(OTHER_ID, V0, ROW_ID)).toEqual({})
     expect(creds().map(r => [r.is_default, r.is_mcp_accessible])).toEqual([[false, true], [true, false]])
+  })
+
+  it('refuses to move the default when it is not the one the dialog named', async () => {
+    creds().push(stored({ id: OTHER_ID, project_id: PROJECT2, is_default: false }))
+    for (const named of [null, OTHER_ID]) {
+      expect((await makeDefaultCredential(OTHER_ID, V0, named)).error).toMatch(/current default has changed/)
+    }
+    expect((await makeDefaultCredential(OTHER_ID, V0, 'not-an-id')).error).toBe('That key was not found.')
+    expect(creds().map(r => r.is_default)).toEqual([true, false])
+    expect(log()).toEqual([])
   })
 
   it('explains an environment clash in its own words', async () => {

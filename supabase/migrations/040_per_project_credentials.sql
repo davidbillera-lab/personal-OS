@@ -14,6 +14,8 @@ BEGIN
   ) THEN
     ALTER TABLE public.credentials ADD COLUMN is_default boolean NOT NULL DEFAULT false;
     UPDATE public.credentials SET is_default = true;
+    -- Old code does not name the column: until 042, a row it writes still answers its name, as it does today.
+    ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT true;
   END IF;
 
   ALTER TABLE public.credentials ADD COLUMN IF NOT EXISTS category text;

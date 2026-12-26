@@ -2,11 +2,12 @@
 // It builds its own databases: chain up to 039, rows as they exist today, then the new ones. Same two modes as cloud-fix-round-pg:
 //   MC_TEST_PG_URL set  -> CI: a server that must be reachable (never skips). The databases are created beside the main one.
 //   otherwise           -> a throwaway pgvector Docker container. No Docker means SKIPPED (with the reason).
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest'
+import { resolveCredential } from '../scripts/lib/credential-lookup.mjs'
 
 const root = join(__dirname, '..')
 const url = process.env.MC_TEST_PG_URL
@@ -18,7 +19,7 @@ let why = ''
 
 const docker = (args: string[], timeout = 120_000) => spawnSync('docker', args, { encoding: 'utf8', timeout, windowsHide: true })
 
-const psql = (db: string, sql: string): string => {
+const psqlCommand = (db: string) => {
   const flags = ['-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-qAt', '-f', '-']
   let cmd = 'docker'
   let args = ['exec', '-i', name, 'psql', '-U', 'postgres', '-d', db, ...flags]
@@ -28,10 +29,40 @@ const psql = (db: string, sql: string): string => {
     cmd = 'psql'
     args = [u.toString(), ...flags]
   }
+  return [cmd, args] as const
+}
+
+const psql = (db: string, sql: string): string => {
+  const [cmd, args] = psqlCommand(db)
   const r = spawnSync(cmd, args, { input: sql, encoding: 'utf8', timeout: 120_000, windowsHide: true })
   if (r.status !== 0) throw new Error(`psql failed: ${(r.stderr || r.stdout || String(r.error)).slice(0, 600)}`)
   return r.stdout.trim()
 }
+
+// A second connection that stays open: statements are sent as they come and nothing here blocks the test.
+const session = (db: string) => {
+  const [cmd, args] = psqlCommand(db)
+  const child = spawn(cmd, args, { windowsHide: true })
+  let out = ''
+  let err = ''
+  child.stdout.on('data', c => { out += c })
+  child.stderr.on('data', c => { err += c })
+  const closed = new Promise<{ status: number | null; err: string }>(done => child.on('close', status => done({ status, err })))
+  return {
+    send: (sql: string) => { child.stdin.write(`${sql}\n`) },
+    end: () => { child.stdin.end(); return closed },
+    output: () => out,
+  }
+}
+
+const until = async (what: string, ok: () => boolean) => {
+  for (let i = 0; i < 200; i++) {
+    if (ok()) return
+    await new Promise(done => setTimeout(done, 100))
+  }
+  throw new Error(`timed out waiting for ${what}`)
+}
+const waitingOnLocks = (db: string) => Number(psql('postgres', `SELECT count(*) FROM pg_stat_activity WHERE datname = '${db}' AND wait_event_type = 'Lock'`))
 
 const read = (...p: string[]) => readFileSync(join(root, 'supabase', ...p), 'utf8')
 const MIGRATIONS = ['040_per_project_credentials', '041_save_credentials', '042_allow_duplicate_key_names'].map(f => read('migrations', `${f}.sql`))
@@ -99,6 +130,9 @@ const added = (key_name: string, over: object = {}) =>
 // The version exactly as PostgREST would hand it to the app.
 const version = (db: string, key_name: string) =>
   JSON.parse(psql(db, `SELECT json_build_object('id', id, 'updated_at', updated_at) FROM credentials WHERE key_name = '${key_name}' ORDER BY is_default DESC LIMIT 1`)) as { id: string; updated_at: string }
+const defaultId = (db: string, key_name: string) => psql(db, `SELECT id FROM credentials WHERE key_name = '${key_name}' AND is_default`) || null
+const moveSql = (v: { id: string; updated_at: string }, current: string | null) =>
+  `SELECT make_default_credential('${v.id}', '${v.updated_at}', ${lit(current)});`
 const replacing = (v: object) => ({ ...v, value: 'cipher-replaced', category: 'Other', notes: null })
 const values = (db: string) => psql(db, `SELECT string_agg(key_name || '=' || value, ',' ORDER BY key_name, value) FROM credentials`)
 
@@ -186,10 +220,14 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     migrate(db)
     psql(db, insert({ key_name: 'OLD_PROJECT', project_id: P2 }))
     const target = JSON.parse(psql(db, `SELECT json_build_object('id', id, 'updated_at', updated_at) FROM credentials WHERE project_id = '${P2}'`))
-    const move = (v: { id: string; updated_at: string }) => psql(db, `SELECT make_default_credential('${v.id}', '${v.updated_at}');`)
+    const current = defaultId(db, 'OLD_PROJECT')
+    const move = (v: { id: string; updated_at: string }, named = current) => psql(db, moveSql(v, named))
     const defaults = () => psql(db, `SELECT project_id, is_mcp_accessible FROM credentials WHERE key_name = 'OLD_PROJECT' AND is_default`)
     expect(() => move({ ...target, updated_at: '2000-01-01T00:00:00+00:00' })).toThrow('MC001')
     expect(() => move({ ...target, id: randomUUID() })).toThrow('MC001')
+    // The dialog named no default, or a different one.
+    expect(() => move(target, null)).toThrow('MC001')
+    expect(() => move(target, target.id)).toThrow('MC001')
     expect(defaults()).toBe(`${P1}|t`)
     move(target)
     expect(defaults()).toBe(`${P2}|t`)
@@ -206,6 +244,82 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
       INSERT INTO credential_access_log (key_name, accessed_by, credential_id, project_id, environment, action, claimed_name)
       VALUES ('K', 'owner:x', gen_random_uuid(), gen_random_uuid(), 'live', 'delete', NULL);`)
     expect(psql(db, `SELECT count(*) FROM credential_access_log`)).toBe('2')
+  })
+
+  it('a row written by old code before 042 answers its name; after 042 a row that does not say is not the default', async (ctx) => {
+    needPg(ctx)
+    const db = clone('oldcode')
+    apply(db, 0, 1)
+    // The shape old code inserts: no is_default.
+    const oldInsert = (key_name: string) => insert({ key_name, project_id: P1, is_mcp_accessible: true })
+    psql(db, oldInsert('CAPTURED_BY_OLD'))
+    const client = {
+      from: () => {
+        const where: string[] = []
+        const query = {
+          select: () => query,
+          eq: (column: string, value: string | boolean) => { where.push(`${column} = ${lit(value)}`); return query },
+          then: (done: (r: unknown) => unknown) =>
+            done({ data: JSON.parse(psql(db, `SELECT coalesce(json_agg(c), '[]') FROM credentials c WHERE ${where.join(' AND ')}`)), error: null }),
+        }
+        return query
+      },
+    }
+    expect(await resolveCredential(client, { key_name: 'CAPTURED_BY_OLD', project_id: undefined, environment: undefined })).toMatchObject({ is_default: true, project_id: P1 })
+    apply(db, 2)
+    apply(db, 0) // running 040 again must not turn the column default back on
+    psql(db, oldInsert('AFTER_042'))
+    expect(defaultId(db, 'AFTER_042')).toBeNull()
+  })
+
+  // A third session holds a share lock, so both callers are provably inside their functions before either can finish.
+  const race = async (db: string, holdId: string, first: string, second: string) => {
+    const gate = session(db)
+    gate.send(`BEGIN; SELECT 1 FROM credentials WHERE id = '${holdId}' FOR SHARE; SELECT 'held';`)
+    await until('the gate lock', () => gate.output().includes('held'))
+    const a = session(db)
+    a.send(first)
+    const doneA = a.end()
+    await until('the first caller to wait', () => waitingOnLocks(db) === 1)
+    const b = session(db)
+    b.send(second)
+    const doneB = b.end()
+    await until('the second caller to wait', () => waitingOnLocks(db) === 2)
+    gate.send('COMMIT;')
+    await gate.end()
+    return Promise.all([doneA, doneB])
+  }
+
+  const oneWinnerOneStale = (results: { status: number | null; err: string }[]) => {
+    expect(results.map(r => r.status === 0).sort()).toEqual([false, true])
+    const lost = results.find(r => r.status !== 0)!.err
+    expect(lost).toContain('MC001')
+  }
+
+  const pair = (db: string) => {
+    migrate(db)
+    psql(db, insert({ key_name: 'PAIR', project_id: P1, is_default: true }) + insert({ key_name: 'PAIR', project_id: P2 }))
+    return JSON.parse(psql(db, `SELECT json_agg(json_build_object('id', id, 'updated_at', updated_at) ORDER BY id) FROM credentials WHERE key_name = 'PAIR'`)) as { id: string; updated_at: string }[]
+  }
+
+  it('two saves over the same rows in opposite order: no deadlock, one winner, a stale answer for the other', async (ctx) => {
+    needPg(ctx)
+    const db = clone('race_saves')
+    const [low, high] = pair(db)
+    const call = (check: object, update: object) => `SELECT save_credentials('[]', ${json([replacing(update)])}, ${json([check])});`
+    // The gate sits on the lower id. One checks the higher row and updates the lower, the other the reverse.
+    oneWinnerOneStale(await race(db, low.id, call(high, low), call(low, high)))
+  })
+
+  it('a save against a make-default: no deadlock, one winner, a stale answer for the other', async (ctx) => {
+    needPg(ctx)
+    const db = clone('race_default')
+    const [low, high] = pair(db)
+    const current = defaultId(db, 'PAIR')
+    const target = low.id === current ? high : low
+    const other = target === low ? high : low
+    oneWinnerOneStale(await race(db, low.id,
+      `SELECT save_credentials('[]', ${json([replacing(target)])}, ${json([other])});`, moveSql(target, current)))
   })
 
   it('only the server role may call the functions', (ctx) => {

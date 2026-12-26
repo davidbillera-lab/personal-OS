@@ -9,7 +9,8 @@ import { environmentWarning, parseEnv, type EnvProblem } from '@/lib/env-parse'
 import { CATEGORIES, suggestCategory, type Category } from '@/lib/env-categories'
 import {
   ENVIRONMENTS, ENVIRONMENT_LABELS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
-  buildCandidates, buildImportRows, byteLength, isKeyName, mergeRefresh, resultText, selectAllNew, settle, tooBigToSend, toSaveRows,
+  buildCandidates, buildImportRows, byteLength, dropFlight, isKeyName, landFlight, mergeRefresh, newFlight, resultText,
+  selectAllNew, settle, startFlight, tooBigToSend, toSaveRows, valueToSend,
   type Environment, type ImportRow, type StoredVersion,
 } from '@/lib/credential-rules'
 
@@ -23,16 +24,22 @@ export const MASKED_STYLE = { WebkitTextSecurity: 'disc' } as CSSProperties
 
 const projectIdFor = (scope: string) => (scope === 'global' ? null : scope)
 
-// Shown under a typed value: what saving will change, a test/live mix-up, and a browser that cannot mask.
-export function ValueNotes({ value, environment }: { value: string; environment: Environment | '' }) {
+// Shown under a typed value: stray spaces at the ends, a test/live mix-up, and a browser that cannot mask.
+export function ValueNotes({ value, environment, trim, onTrim }: {
+  value: string
+  environment: Environment | ''
+  trim: boolean
+  onTrim: (trim: boolean) => void
+}) {
   if (!value) return null
   const warning = environment ? environmentWarning(value, environment) : null
   return (
     <>
       {value !== value.trim() && (
-        <p className="text-xs text-amber-400">
-          The spaces or line breaks at the start or end will be removed. If the value really needs them, put it in quotes in a .env file and use Import .env.
-        </p>
+        <label className="flex items-center gap-2 text-xs text-amber-400 cursor-pointer">
+          <input type="checkbox" checked={trim} onChange={e => onTrim(e.target.checked)} />
+          Remove the spaces or line breaks at the start and end
+        </label>
       )}
       {warning && <p className="text-xs text-amber-400">{warning.message}</p>}
       {typeof CSS !== 'undefined' && !CSS.supports('-webkit-text-security', 'disc') && (
@@ -86,11 +93,10 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   const [result, setResult] = useState('')
   const dialogRef = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
-  const running = useRef<'preview' | 'save' | null>(null)
-  const latest = useRef({ request: 0, file: 0 }) // bumped to drop answers that arrive too late
+  const flight = useRef(newFlight()) // its counters are bumped to drop answers that arrive too late
 
   function clearSecrets() {
-    latest.current.file++
+    flight.current.file++
     setPasted('')
     setFile(null)
     setRows([])
@@ -101,8 +107,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
 
   // Not while a save is in flight: its result has to be seen.
   function close() {
-    if (running.current === 'save') return
-    latest.current.request++
+    if (!dropFlight(flight.current)) return
     clearSecrets()
     onClose()
   }
@@ -111,7 +116,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   useEffect(() => { closeRef.current = close; clearRef.current = clearSecrets })
 
   useEffect(() => {
-    const counters = latest.current
+    const counters = flight.current
     dialogRef.current?.focus()
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeRef.current() }
     // Leaving the page drops the values even while a save is in flight; its result still shows if the page returns.
@@ -127,20 +132,24 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   }, [])
 
   function start(kind: 'preview' | 'save') {
-    running.current = kind
-    setBusy(kind)
-    setError('')
-    return ++latest.current.request
+    const ticket = startFlight(flight.current, kind)
+    if (ticket !== null) {
+      setBusy(kind)
+      setError('')
+    }
+    return ticket
   }
 
-  function finish() {
-    running.current = null
+  // False: the answer came too late and is ignored.
+  function finish(ticket: number) {
+    if (!landFlight(flight.current, ticket)) return false
     setBusy(null)
+    return true
   }
 
   async function pickFile(picked: File | undefined) {
     if (!picked) return // a cancelled dialog changes nothing
-    const read = ++latest.current.file
+    const read = ++flight.current.file
     // Dropped before reading, so Check keys can never fall back to what was there before this choice.
     setPasted('')
     setFile(null)
@@ -148,15 +157,15 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     if (picked.size > MAX_REQUEST_BYTES) { setError('That file is too large. The limit is about 900 KB.'); return }
     try {
       const text = await picked.text()
-      if (read !== latest.current.file) return
+      if (read !== flight.current.file) return
       setFile({ name: picked.name, text })
     } catch {
-      if (read === latest.current.file) setError('Could not read that file.')
+      if (read === flight.current.file) setError('Could not read that file.')
     }
   }
 
   async function preview() {
-    if (running.current) return
+    if (flight.current.running) return
     if (!scope || !environment) { setError('Choose a project or Global, and Development, Live or Both.'); return }
     const text = file?.text ?? pasted
     if (byteLength(text) > MAX_REQUEST_BYTES) { setError('That is too much text. The limit is about 900 KB.'); return }
@@ -167,9 +176,9 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     if (total > MAX_ROWS) { setError(`That has ${total} keys. The limit is ${MAX_ROWS} at a time.`); return }
 
     const id = start('preview')
+    if (id === null) return
     const res = await settle(() => previewEnvImport({ project_id: projectIdFor(scope), environment, key_names: candidates.map(c => c.key) }))
-    if (id !== latest.current.request) return
-    finish()
+    if (!finish(id)) return
     if (!('rows' in res) || !res.rows) { setError(res.error ?? 'Could not check the keys.'); return }
     const next = buildImportRows(candidates, res.rows, environment)
     setRows(prev => (step === 'check' ? mergeRefresh(prev, next) : next))
@@ -177,15 +186,15 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   }
 
   async function save() {
-    if (running.current || !environment) return
+    if (flight.current.running || !environment) return
     const payload = { project_id: projectIdFor(scope), environment, rows: toSaveRows(rows) }
     if (!payload.rows.length) return
     if (tooBigToSend(payload)) { setError('This is too much to save at once. Untick some keys and save them in a second run.'); return }
 
     const id = start('save')
+    if (id === null) return
     const res = await settle(() => saveEnvImport(payload))
-    if (id !== latest.current.request) return
-    finish()
+    if (!finish(id)) return
     if (res.error !== undefined || !('added' in res)) { setError(res.error ?? 'Could not save.'); return }
     clearSecrets()
     const counts = resultText({ added: res.added ?? 0, updated: res.updated ?? 0, unchanged: res.unchanged ?? 0 })
@@ -228,7 +237,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
                 rows={6}
                 value={pasted}
                 onChange={e => {
-                  latest.current.file++
+                  flight.current.file++
                   setPasted(e.target.value)
                   setFile(null)
                   if (fileInput.current) fileInput.current.value = ''
@@ -265,7 +274,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
                       className="bg-white/5 border border-white/10 rounded px-2 py-1 text-xs text-white"
                       style={{ colorScheme: 'dark' }}
                       value={row.category}
-                      onChange={e => update(row.key, { category: e.target.value as Category })}
+                      onChange={e => update(row.key, { category: e.target.value as Category, picked: true })}
                     >
                       {CATEGORIES.map(c => <option key={c} value={c} style={darkOption}>{c}</option>)}
                     </select>
@@ -319,6 +328,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
 }) {
   const [keyName, setKeyName] = useState('')
   const [value, setValue] = useState('')
+  const [trim, setTrim] = useState(true)
   const [scope, setScope] = useState('')
   const [environment, setEnvironment] = useState<Environment | ''>('')
   const [category, setCategory] = useState<Category | ''>('')
@@ -330,7 +340,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
-  const running = useRef(false)
+  const flight = useRef(newFlight())
   const name = keyName.trim()
   const validName = isKeyName(name)
   const target = `${name}|${scope}|${environment}`
@@ -350,15 +360,16 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   }, [name, validName, scope, environment])
 
   async function save(replace: StoredVersion | null) {
-    if (running.current || !environment || !scope) return
-    const payload = { project_id: projectIdFor(scope), environment, key_name: name, value, category: category || null, notes, replace }
+    if (flight.current.running || !environment || !scope) return
+    const payload = { project_id: projectIdFor(scope), environment, key_name: name, value: valueToSend(value, trim), category: category || null, notes, replace }
     if (tooBigToSend(payload)) { setError('That value is too large.'); return }
-    running.current = true
+    const ticket = startFlight(flight.current, 'save')
+    if (ticket === null) return
     setSaving(true)
     onBusy(true)
     setError('')
     const res = await settle(() => saveCredential(payload))
-    running.current = false
+    landFlight(flight.current, ticket)
     setSaving(false)
     onBusy(false)
     if (res.error !== undefined) {
@@ -369,6 +380,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     }
     if ('exists' in res && res.exists) { setConfirm({ for: target, stored: res.exists }); return }
     setValue('')
+    setTrim(true)
     setConfirm(null)
     if ('result' in res && res.result === 'unchanged') { setMessage('Already stored with the same value. Nothing changed.'); return }
     if ('logFailed' in res && res.logFailed) { setUnlogged(true); setLookup(null); setMessage(`Saved, ${LOG_FAILED_NOTE}`); return }
@@ -387,9 +399,9 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
         {name !== '' && !validName && <p className="text-xs text-amber-400">Use letters, numbers and underscores, not starting with a number.</p>}
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Value (hidden, encrypted when saved)
-          <textarea {...SECRET_INPUT_PROPS} className={`${inputCls} resize-y`} style={MASKED_STYLE} rows={2} value={value} onChange={e => { setValue(e.target.value); setMessage('') }} />
+          <textarea {...SECRET_INPUT_PROPS} className={`${inputCls} resize-y`} style={MASKED_STYLE} rows={2} value={value} onChange={e => { setValue(e.target.value); setMessage(''); if (!e.target.value) setTrim(true) }} />
         </label>
-        <ValueNotes value={value} environment={environment} />
+        <ValueNotes value={value} environment={environment} trim={trim} onTrim={setTrim} />
         <TargetFields projects={projects} scope={scope} environment={environment} onScope={setScope} onEnvironment={setEnvironment} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Category

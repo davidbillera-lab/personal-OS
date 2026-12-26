@@ -1,6 +1,8 @@
 // The one credential lookup and capture rule, shared by lib/mcp-tools.ts and mcp-server.mjs.
 // Every message thrown here is safe to show: no values, no raw database text, no other project.
 
+import { isKeyName, valueProblem } from './credential-rules.mjs'
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const LOOKUP_COLUMNS = 'id, key_name, value, environment, is_mcp_accessible, is_default, tier, project_id'
 
@@ -68,14 +70,21 @@ function choose(rows, key_name, pid, env) {
 }
 
 /**
- * Stores an already-encrypted value with agent access off. It becomes the name-only default only if
+ * Encrypts and stores a value with agent access off. It becomes the name-only default only if
  * nothing answers that name yet: no default, and no global row (which name-only lookups fall back to).
  * @returns {Promise<{ id: string, name: string, key_name: string, project_id: string | null, environment: string | null }>}
  */
-export async function captureCredential(supabase, { name, encryptedValue, description, project_id, environment }) {
+export async function captureCredential(supabase, { name, value, encrypt, description, project_id, environment }) {
   const pid = projectId(project_id) ?? null
   const env = oneOf(environment, ['development', 'live', 'both']) ?? null
-  const key_name = name.toUpperCase().replace(/\s+/g, '_')
+  const key_name = typeof name === 'string' ? name.toUpperCase().replace(/\s+/g, '_') : ''
+  // The name is not quoted back: a secret pasted into the wrong field must not reach the transcript.
+  if (!isKeyName(key_name)) {
+    throw new Error('name may use only letters, numbers, underscores and spaces (spaces become underscores), must not start with a number, is at most 100 characters and has no unbroken run of 40 or more letters and digits')
+  }
+  const problem = valueProblem(value)
+  if (problem) throw new Error(`Could not store ${key_name}: ${problem}`)
+  const encryptedValue = encrypt(value)
 
   const rowsWhere = async (column, value) => {
     const found = await supabase.from('credentials').select('environment').eq('key_name', key_name).eq(column, value)
