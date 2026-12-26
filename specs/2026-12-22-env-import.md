@@ -165,7 +165,7 @@ Before step 1:
 | Answer | Do |
 |---|---|
 | One or more `name rule` rows, no `stored twice`, no `column` or `function` rows | Expected. Go on. |
-| No `name rule` row, no `stored twice` | Live does not have the rule the order relies on. Add it, run the preflight again, then go on: `CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);` (042 removes it later.) |
+| No `name rule` row, no `stored twice`, no `column` rows | Live does not have the rule the order relies on. Add it, run the preflight again, then go on: `CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);` (042 removes it later.) |
 | Any `stored twice` row | Stop. Decide which copy of each name is the right one before applying anything. |
 | Some or all `column` / `function` rows | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
 
@@ -187,21 +187,30 @@ Before step 5:
    - Re-point the pinned alias: `vercel alias set <new deployment url> personal-os-git-main-jsg1.vercel.app`
    - On every machine and agent that runs `mcp-server.mjs`: `git pull` in that checkout, `npm ci` if `package-lock.json` changed, **then** restart it. A restart without the pull keeps running the old code.
 4. Smoke test. Each check must fail on the old code, not just work:
-   - A key saved and revealed in the app.
-   - `mc_get_credential` through the alias, and again through each local MCP server: the answer must contain an `environment` field (`null` for an unlabeled key). Old code answers without it: that reader is still old.
+   - In the app, add a **Global** key `SMOKE_TEST` with the value `made-up-value`, environment Development. Edit it, tick "Agents can read this key", save, and reveal it.
+   - `mc_get_credential` for `SMOKE_TEST`, through the alias and again through each local MCP server. Never use a real key here: the answer puts the value in the agent's transcript. The answer must contain an `environment` field. Old code answers without it: that reader is still old. Delete `SMOKE_TEST` when every reader has passed.
    - `supabase functions list --project-ref <live ref>` shows a higher `VERSION` and a new `UPDATED_AT` for `ebay-sold-comps`, and one eBay comps call returns results.
 5. Only when all of step 4 passed: run the preflight again, then apply 042.
 6. Then imports into live (promotion, once built, or the import screen).
 
 ### Rollback
 
-Before 042, redeploying the previous version is safe. After 042, nothing technically stops someone redeploying old code (a Vercel rollback, an old checkout of an MCP server, an old function deploy). The rule is by hand. Before putting any older version back, run this (names only):
+Before 042, redeploying the previous version is safe. After 042, nothing technically stops someone redeploying old code (a Vercel rollback, an old checkout of an MCP server, an old function deploy), so this is done by hand. Before putting any older version back, put the one-row-per-name rule back. The database refuses if any name is stored twice, and otherwise keeps old code safe from new duplicates:
+
+```sql
+BEGIN;
+CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);
+ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT true; -- for rows old code adds, as in 040
+COMMIT;
+```
+
+To go forward again, start at step 3. If the database refused, this lists the names (names only):
 
 ```sql
 SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
 ```
 
-**Any result means fix forward.** Old code looks keys up by name alone and would fail or pick the wrong one. (Promotion, once built, has its own `--restore`, which removes the rows it added.)
+**Any name stored twice means fix forward.** Old code looks keys up by name alone and would fail or pick the wrong one. (Promotion, once built, has its own `--restore`, which removes the rows it added.)
 
 ## Running MC as the master record
 
@@ -221,7 +230,7 @@ SELECT id, title, project_id, created_at FROM vault_items WHERE type = 'credenti
 Move one by hand, and never delete the only copy:
 
 1. Open the old item and reveal it.
-2. Add it with "+ New Item" > Credential: same project, pick the environment. A value with leading or trailing spaces goes through "Import .env", in quotes.
+2. Add it with "+ New Item" > Credential: same project, pick the environment. If the value has spaces at the start or end that belong to it, untick the box that removes them.
 3. Reveal the new one on the vault page and compare.
 4. Turn on "Agents can read this key" if agents need it.
 5. Only then delete the old item.

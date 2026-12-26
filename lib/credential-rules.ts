@@ -89,6 +89,10 @@ export function buildCandidates(parsed: ReturnType<typeof parseEnv>, environment
       problem(line, 'looks like a broken piece of a longer value, ignored')
       continue
     }
+    if (!value.trim()) {
+      problem(line, 'the value is only spaces, skipped')
+      continue
+    }
     if (++total > MAX_ROWS) continue
     const extra: EnvWarning[] = []
     const wrong = environmentWarning(value, environment)

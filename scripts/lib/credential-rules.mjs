@@ -15,7 +15,7 @@ export const byteLength = (text) => new TextEncoder().encode(text).length
 
 /** Never quotes the value. @param {unknown} value @returns {string | null} */
 export function valueProblem(value) {
-  if (typeof value !== 'string' || value === '') return 'the value is empty'
+  if (typeof value !== 'string' || !value.trim()) return 'the value is empty'
   if (byteLength(value) > MAX_VALUE_BYTES) return 'the value is larger than 64 KB'
   return null
 }

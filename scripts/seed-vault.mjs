@@ -51,7 +51,7 @@ async function upsertCredential(cred) {
     console.error('  ✗ an entry has a key_name that is not allowed (letters, numbers and underscores only)')
     return false
   }
-  const problem = valueProblem(cred.value) ?? (cred.value.trim() ? null : 'the value is empty')
+  const problem = valueProblem(cred.value)
   if (problem) {
     console.error(`  ✗ ${cred.key_name} — ${problem}`)
     return false

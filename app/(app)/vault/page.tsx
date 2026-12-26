@@ -225,10 +225,12 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setNotice('')
     setSaved('')
     const res = await settle(() => deleteCredential(id, updated_at))
+    if (res.error) setDeleteError(res.error)
+    else {
+      setNotice('warning' in res ? res.warning ?? '' : '')
+      await onReload()
+    }
     setDeleting(prev => ({ ...prev, [id]: false }))
-    if (res.error) { setDeleteError(res.error); return }
-    setNotice('warning' in res ? res.warning ?? '' : '')
-    onReload()
   }
 
   async function handleMakeDefault(cred: CredentialListItem) {
@@ -239,10 +241,12 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setNotice('')
     setSaved('')
     const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at, current?.id ?? null))
+    if (res.error) setDeleteError(res.error)
+    else {
+      setNotice('warning' in res ? res.warning ?? '' : '')
+      await onReload()
+    }
     setSaving(false)
-    if (res.error) { setDeleteError(res.error); return }
-    setNotice('warning' in res ? res.warning ?? '' : '')
-    onReload()
   }
 
   if (inScope.length === 0) return null

@@ -5,6 +5,7 @@ import {
   copyValue, dropFlight, landFlight, newFlight, startFlight, valueToSend,
   deleteText, makeDefaultText, mergeRefresh, selectAllNew, MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
 } from '../lib/credential-rules'
+import { valueProblem } from '../scripts/lib/credential-rules.mjs'
 
 const preview = (key_name: string, status: 'new' | 'existing' = 'new'): PreviewRow => ({ key_name, status, category: 'Other', others: [], stored: status === 'existing' ? { id: 'i', updated_at: 'v1' } : null })
 
@@ -25,6 +26,14 @@ describe('import screen rules', () => {
     expect(problems.map(p => p.line)).toEqual([2, 3])
     expect(JSON.stringify(problems)).not.toContain('MIIE')
     expect(JSON.stringify(problems)).not.toContain('abc123')
+  })
+
+  it('skips a value of only spaces instead of letting it fail the whole batch', () => {
+    const { candidates, problems } = buildCandidates(parseEnv('BLANK="   "\nOK=1\n'), 'development')
+    expect(candidates.map(c => c.key)).toEqual(['OK'])
+    expect(problems).toEqual([{ line: 1, reason: 'the value is only spaces, skipped' }])
+    expect(valueProblem(' \n ')).toBe('the value is empty')
+    expect(valueProblem(' a ')).toBeNull()
   })
 
   it('ticks only new keys with nothing wrong, and sends only ticked rows', () => {
