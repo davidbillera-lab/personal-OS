@@ -103,6 +103,14 @@ export function oldStackProblem(containerNames) {
   return `The old sandbox database is still running and holds the ports. Stop it (its data is kept), then run this again:\n\n  supabase stop --project-id ${SANDBOX.oldProjectId}\n`
 }
 
+/** `start` must not create an empty database: after a rename or an erase, setup is what makes one. */
+export function noDatabaseProblem(volumeNames, projectId) {
+  if (volumeNames.split(/\r?\n/).includes(`supabase_db_${projectId}`)) return null
+  return 'This PC has no database for this version of the sandbox yet. Nothing was started. Run this next:\n\n' +
+    '  npm run sandbox:setup "$HOME\\Documents\\mc-projects.json"\n\n' +
+    'If that file does not exist, make it first (step 4 of docs/runbooks/sandbox.md). Your encryption key is kept; you will be asked to choose a password.'
+}
+
 /** Ctrl+C is how the app is meant to be stopped; anything else that is not 0 is a failure. */
 export function appExitProblem(code, signal, interrupted) {
   if (interrupted || code === 0 || code === 130 || code === 0xC000013A || signal === 'SIGINT') return null

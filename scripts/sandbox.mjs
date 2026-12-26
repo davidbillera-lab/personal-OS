@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url'
 import { createClient } from '@supabase/supabase-js'
 import {
   ADD_RULE, FIREWALL_QUERY, OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion,
-  dockerEndpointProblem, envFileText, firewallProblem, oldStackProblem, placeProblem, planProjectImport, projectImportSql, readProjectList,
-  readSettings, sandboxSettings, settingsProblem,
+  dockerEndpointProblem, envFileText, firewallProblem, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport, projectImportSql,
+  readProjectList, readSettings, sandboxSettings, settingsProblem,
 } from './lib/sandbox.mjs'
 
 const MIN_PASSWORD = 10
@@ -198,9 +198,18 @@ export function checkFirewall() {
 const envPath = (root) => join(root, '.env.local')
 const readEnvFile = (root) => (existsSync(envPath(root)) ? readFileSync(envPath(root), 'utf8') : null)
 
+export function readListFile(listPath) {
+  const how = 'Make it first (step 4 of docs/runbooks/sandbox.md), then run: npm run sandbox:setup <path to that file>. Nothing was done.'
+  if (!listPath) throw new Error(`Give the path of the project list. ${how}`)
+  try {
+    return readFileSync(resolve(listPath), 'utf8')
+  } catch {
+    throw new Error(`There is no readable project list at ${resolve(listPath)}. ${how}`)
+  }
+}
+
 async function setup(root, listPath, removeMissing) {
-  if (!listPath) throw new Error('Give the path of the project list: npm run sandbox:setup <path to the .json file>')
-  const list = readProjectList(readFileSync(resolve(listPath), 'utf8'))
+  const list = readProjectList(readListFile(listPath))
   const existing = readEnvFile(root)
   chooseEncryptionKey(existing, 0, () => '') // refuses a file that is not ours before anything starts
 
@@ -237,7 +246,11 @@ async function setup(root, listPath, removeMissing) {
   } catch (err) {
     throw new Error(`${err.message}\n\nSetup did not finish. Already done: ${done.join('; ') || 'nothing'}. The env file was not written. Running setup again is safe.`)
   }
-  console.log(`Setup is done. Sign in as ${OWNER_EMAIL}.\nBack up the encryption key now: see "Back up the encryption key" in docs/runbooks/sandbox.md.`)
+  console.log(`Setup is done. Sign in as ${OWNER_EMAIL}.
+
+BACK UP THE ENCRYPTION KEY before you store anything real (docs/runbooks/sandbox.md, "Back up the encryption key").
+It exists only in this folder's env file. git worktree remove, git clean -fdx or deleting this folder destroys it,
+and every stored key is then unreadable.`)
 }
 
 const portAnswers = (port) => new Promise((done) => {
@@ -267,8 +280,24 @@ async function start(root) {
   const other = ['.env', '.env.production', '.env.production.local'].find((name) => existsSync(join(root, name)))
   if (other) throw new Error(`Remove ${other} from this folder: the sandbox uses only the file that setup writes.`)
 
+  const volumes = run('docker', ['volume', 'ls', '--format', '{{.Name}}'], { timeout: 60_000 })
+  if (volumes.status !== 0) throw new Error('Docker is not running. Start Docker Desktop, then run this again.')
+  const missing = noDatabaseProblem(volumes.stdout, SANDBOX.projectId)
+  if (missing) throw new Error(missing)
+
+  const done = []
+  try {
+    await serve(root, settings, done)
+  } catch (err) {
+    throw new Error(`${err.message}\n\nDone before this: ${done.join('; ') || 'nothing'}. Stored keys are safe. ` +
+      'If the local database is running, npm run sandbox:stop stops it and keeps the data.')
+  }
+}
+
+async function serve(root, settings, done) {
   console.log('Starting the local Supabase.')
   startStack(prepareWorkdir(root))
+  done.push('the local database was started and brought up to date')
   if (ownerId(SANDBOX.projectId) !== settings.MC_OWNER_USER_ID) {
     throw new Error('The env file and the sandbox database do not belong together (the database has no such login). Run npm run sandbox:setup again: it keeps the encryption key.')
   }
@@ -276,7 +305,7 @@ async function start(root) {
     if (!await portAnswers(port)) throw new Error(`The local Supabase does not answer on port ${port}.`)
   }
 
-  const env = childEnv(process.env)
+  const env = { ...childEnv(process.env), MC_SANDBOX_RUNNER: '1' } // next.config.ts refuses the sandbox without it
   const marker = join(root, '.next', 'sandbox-build')
   const id = buildId(root, settings)
   if (!id || !existsSync(marker) || readFileSync(marker, 'utf8') !== id) {
@@ -284,6 +313,7 @@ async function start(root) {
     rmSync(marker, { force: true }) // a build that fails half way must not pass for the old one
     if ((await finished(next(root, ['build'], env))).code !== 0) throw new Error('The build failed.')
     if (id) writeFileSync(marker, id)
+    done.push('the app was built')
   }
 
   console.log(`\nSandbox: http://127.0.0.1:${SANDBOX.appPort}\nPress Ctrl+C to stop the app. Stored keys stay.\n`)

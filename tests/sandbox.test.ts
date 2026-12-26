@@ -2,10 +2,11 @@ import { createCipheriv } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { createAdminSupabaseClient } from '@/lib/supabase'
-import { assertSandboxUrl, isLoopbackUrl } from '../scripts/lib/sandbox-guard.mjs'
+import { readListFile } from '../scripts/sandbox.mjs'
+import { assertSandboxStart, assertSandboxUrl, isLoopbackUrl } from '../scripts/lib/sandbox-guard.mjs'
 import {
   SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
-  firewallProblem, oldStackProblem, placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings,
+  firewallProblem, noDatabaseProblem, oldStackProblem,placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings,
   settingsProblem,
 } from '../scripts/lib/sandbox.mjs'
 
@@ -27,6 +28,11 @@ describe('loopback guard', () => {
   })
   it('does nothing without the flag', () => {
     for (const flag of [undefined, '', '0']) expect(() => assertSandboxUrl(flag, 'https://fake-project.supabase.co')).not.toThrow()
+  })
+  it('refuses a sandbox started or built without the sandbox script', () => {
+    expect(() => assertSandboxStart('1', undefined)).toThrow('npm run sandbox:start')
+    expect(() => assertSandboxStart('1', '1')).not.toThrow()
+    expect(() => assertSandboxStart(undefined, undefined)).not.toThrow()
   })
   it('stops the admin client too', () => {
     vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', 'https://fake-project.supabase.co')
@@ -113,6 +119,14 @@ describe('stack name and stopping', () => {
   it('names the stop command while the old stack is running', () => {
     expect(oldStackProblem('\n')).toBeNull()
     expect(oldStackProblem('supabase_db_mc-sandbox\n')).toContain('supabase stop --project-id mc-sandbox\n')
+  })
+  it('sends start to setup instead of creating an empty database, and names the step for a missing list', () => {
+    expect(noDatabaseProblem(`other\r\nsupabase_db_${SANDBOX.projectId}\r\n`, SANDBOX.projectId)).toBeNull()
+    for (const volumes of ['', `supabase_db_${SANDBOX.oldProjectId}\n`]) {
+      expect(noDatabaseProblem(volumes, SANDBOX.projectId)).toContain('npm run sandbox:setup')
+    }
+    for (const path of [undefined, 'no-such-folder/mc-projects.json']) expect(() => readListFile(path)).toThrow(/step 4 of docs\/runbooks\/sandbox\.md/)
+    expect(() => readListFile('no-such-folder/mc-projects.json')).not.toThrow(/ENOENT/)
   })
   it('treats Ctrl+C as a stop and anything else as a failure', () => {
     for (const [code, signal, interrupted] of [[0, null, false], [1, null, true], [130, null, false], [0xC000013A, null, false], [null, 'SIGINT', false]] as const) {

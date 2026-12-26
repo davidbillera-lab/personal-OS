@@ -47,6 +47,8 @@ enabled = false
 enabled = false
 port = 44323
 
+# Read by CLI 2.117.0 (checked: a wrong value type here makes `supabase status` refuse the config). The CLI accepts an
+# unknown section silently, so after renaming or adding one, check it the same way.
 [local_smtp]
 enabled = false
 port = 44324

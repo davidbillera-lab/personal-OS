@@ -78,8 +78,9 @@ nextinit/
 # Claude Code local settings (machine-specific permissions)
 .claude/
 
-# Supabase CLI temp files
+# Supabase CLI temp files (an untracked one would make the sandbox rebuild on every start)
 supabase/.temp/
+supabase/.branches/
 
 .vercel
 

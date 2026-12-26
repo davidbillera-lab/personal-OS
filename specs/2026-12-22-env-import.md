@@ -117,6 +117,8 @@ A separate worktree at `C:\Users\david\Documents\mc-sandbox` with its own full l
 - **Project list:** made from live MC with a read-only query (see the runbook): `id`, `name`, `slug`, `tier`, `protected`, `stage`, keeping the same ids so rows land on the right project later. Copy no credentials down. Re-running setup keeps projects that are not in the list unless `--remove-missing` is confirmed.
 - **Data survives restarts.** Tests use a separate throwaway database, never this one. Document that `supabase db reset` and `supabase stop --no-backup` erase the sandbox.
 
+- **One way to start it:** with the sandbox env file present, `npm run dev`, `npm start` and `npm run build` refuse; only `sandbox:start` sets the marker `next.config.ts` asks for. `start` also refuses to create a database: after a rename or an erase, `setup` does that.
+
 Commands: `npm run sandbox:setup`, `sandbox:start`, `sandbox:stop`. Any step that reads or writes an env file is run by David.
 
 Residual risk: anyone with access to David's Windows login can read the sandbox key and data. The original `.env.local` files on the same disk have the same exposure, so this adds little. Check that Windows device encryption is on.
@@ -141,14 +143,65 @@ The order is what prevents breakage: until 042 runs, the database itself refuses
 
 Apply each migration file by name (`supabase db query --linked --project-ref <live ref> --file <file>`, or the SQL editor). Do not use `supabase db push`: it would apply 042 early.
 
-1. CodexQC passes. Apply 040, then 041, to live. The old code keeps working.
-2. Merge. This deploys the MC app.
-3. Redeploy `ebay-sold-comps`, keeping JWT checking off as it is today (it checks its own token): `supabase functions deploy ebay-sold-comps --no-verify-jwt --project-ref <live ref>`. Re-point the pinned `git-main` Vercel alias. Restart local MCP servers (every machine and agent that runs `mcp-server.mjs`).
-4. Smoke test each: a key saved and revealed in the app, one eBay comps call, one agent key lookup through the alias, one through a local MCP server.
-5. Only then apply 042.
+### Preflight (read-only, run before step 1 and again before step 5)
+
+It reads names only, never values. Paste it into the SQL editor, or save it as `preflight.sql` outside the repo and run it with `--file preflight.sql` as above.
+
+```sql
+SELECT 'name rule' AS what, i.indexrelid::regclass::text AS detail
+FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+WHERE i.indrelid = 'public.credentials'::regclass AND i.indisunique AND NOT i.indisprimary
+  AND i.indnkeyatts = 1 AND i.indpred IS NULL AND a.attname = 'key_name'
+UNION ALL SELECT 'stored twice', key_name::text FROM public.credentials GROUP BY key_name HAVING count(*) > 1
+UNION ALL SELECT 'column', column_name::text FROM information_schema.columns
+  WHERE table_schema = 'public' AND table_name = 'credentials' AND column_name IN ('is_default', 'category', 'environment')
+UNION ALL SELECT 'function', proname::text FROM pg_proc
+  WHERE pronamespace = 'public'::regnamespace AND proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories')
+ORDER BY 1, 2;
+```
+
+Before step 1:
+
+| Answer | Do |
+|---|---|
+| One or more `name rule` rows, no `stored twice`, no `column` or `function` rows | Expected. Go on. |
+| No `name rule` row, no `stored twice` | Live does not have the rule the order relies on. Add it, run the preflight again, then go on: `CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);` (042 removes it later.) |
+| Any `stored twice` row | Stop. Decide which copy of each name is the right one before applying anything. |
+| Some or all `column` / `function` rows | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
+
+Before step 5:
+
+| Answer | Do |
+|---|---|
+| A `name rule` row, no `stored twice`, three `column` and three `function` rows | Expected. Apply 042. |
+| Fewer than three `column` or `function` rows | Do not apply 042. Apply 040 and 041 again, then repeat the preflight. |
+| Any `stored twice` row | Stop: something removed the rule early. Make sure every reader in step 3 runs the new code before anything else. |
+| No `name rule` row, everything else as expected | 042 has already run. Check the smoke test (step 4) passed; nothing to apply. |
+
+### Steps
+
+1. CodexQC passes. Run the preflight. Apply 040, then 041, to live. The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
+2. Note the eBay function's current `VERSION` and `UPDATED_AT` (`supabase functions list --project-ref <live ref>`; it only reads). Merge: this deploys the MC app.
+3. Move every reader to the new code:
+   - `supabase functions deploy ebay-sold-comps --no-verify-jwt --project-ref <live ref>` (JWT checking stays off as today; the function checks its own token).
+   - Re-point the pinned alias: `vercel alias set <new deployment url> personal-os-git-main-jsg1.vercel.app`
+   - On every machine and agent that runs `mcp-server.mjs`: `git pull` in that checkout, `npm ci` if `package-lock.json` changed, **then** restart it. A restart without the pull keeps running the old code.
+4. Smoke test. Each check must fail on the old code, not just work:
+   - A key saved and revealed in the app.
+   - `mc_get_credential` through the alias, and again through each local MCP server: the answer must contain an `environment` field (`null` for an unlabeled key). Old code answers without it: that reader is still old.
+   - `supabase functions list --project-ref <live ref>` shows a higher `VERSION` and a new `UPDATED_AT` for `ebay-sold-comps`, and one eBay comps call returns results.
+5. Only when all of step 4 passed: run the preflight again, then apply 042.
 6. Then imports into live (promotion, once built, or the import screen).
 
-**Rollback.** Before 042, redeploying the previous version is safe. After 042, once any name exists twice, older code must not be put back: its name-only lookups fail or pick the wrong key. Fix forward. (Promotion, once built, has its own `--restore`, which removes the rows it added.)
+### Rollback
+
+Before 042, redeploying the previous version is safe. After 042, nothing technically stops someone redeploying old code (a Vercel rollback, an old checkout of an MCP server, an old function deploy). The rule is by hand. Before putting any older version back, run this (names only):
+
+```sql
+SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
+```
+
+**Any result means fix forward.** Old code looks keys up by name alone and would fail or pick the wrong one. (Promotion, once built, has its own `--restore`, which removes the rows it added.)
 
 ## Running MC as the master record
 

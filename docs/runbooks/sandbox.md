@@ -13,11 +13,27 @@ Use normal PowerShell for everything except where it says "as administrator". Do
 supabase --version
 ```
 
+To put the tested version on this PC (the CLI here comes from Scoop), run these three. The last one stops `scoop update *` from moving it. Skip all three if the version above already says 2.117.0, apart from the `hold` if you want it.
+
+```powershell
+scoop uninstall supabase
+```
+
+```powershell
+scoop install main/supabase@2.117.0
+```
+
+```powershell
+scoop hold supabase
+```
+
 - **Node.js** and **git**.
 
 ## First time
 
-**1. Make the folder.** Before the branch is merged, use `origin/feat/env-import` instead of `origin/main`.
+**Already have an `mc-sandbox` folder?** Do not start here: see "Upgrading a sandbox made before 2026-12-26".
+
+**1. Make the folder.** Before the branch is merged, use `feat/env-import` (the branch on this PC) instead of `origin/main`, here and everywhere below.
 
 ```powershell
 git -C "$HOME\Documents\personal-os" fetch origin
@@ -25,6 +41,12 @@ git -C "$HOME\Documents\personal-os" fetch origin
 
 ```powershell
 git -C "$HOME\Documents\personal-os" worktree add --detach "$HOME\Documents\mc-sandbox" origin/main
+```
+
+Then lock it, so that `git worktree remove` refuses to delete it (the folder will hold the only copy of your encryption key):
+
+```powershell
+git -C "$HOME\Documents\personal-os" worktree lock "$HOME\Documents\mc-sandbox" --reason "holds the sandbox encryption key"
 ```
 
 **2. Go into it.** All later commands run from here.
@@ -39,7 +61,11 @@ cd "$HOME\Documents\mc-sandbox"
 npm ci
 ```
 
-**4. Make the project list.** Names and ids from live, no secrets. The command only reads. Put your live Supabase project ref (the first part of its URL) in place of `YOUR-PROJECT-REF`; it needs `supabase login` once.
+**4. Make the project list.** Names and ids from live, no secrets. The command only reads. Put your live Supabase project ref (the first part of its URL) in place of `YOUR-PROJECT-REF`; it needs `supabase login` once. The first line stops Windows PowerShell from garbling accented letters and dashes in names.
+
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+```
 
 ```powershell
 supabase db query --linked --project-ref YOUR-PROJECT-REF --agent no -o json 'select id, name, slug, tier, protected, stage from projects order by name' | Set-Content -Encoding utf8 "$HOME\Documents\mc-projects.json"
@@ -72,6 +98,8 @@ notepad .env.local
 ```
 
 Copy what comes after `CREDENTIAL_ENCRYPTION_KEY=` into your password manager. Close Notepad without saving. Windows clipboard history (Win+V) keeps a copy: delete it there.
+
+That file is the only other copy of the key, and it sits inside the `mc-sandbox` folder. Anything that removes or cleans the folder takes the key with it (see "What erases the sandbox").
 
 ## Smoke test
 
@@ -106,9 +134,11 @@ npm run sandbox:stop
 
 Your data is still there next time.
 
+In this folder, `npm run sandbox:start` is the only way to run the app. `npm run dev`, `npm start` and `npm run build` refuse, because they would skip the checks that keep the app on this PC only.
+
 ## After a code update
 
-Before the merge, use `origin/feat/env-import` in place of `origin/main`.
+In the window where the app runs, press Ctrl+C first. Then, in the `mc-sandbox` folder (before the merge, skip the fetch and use `feat/env-import` instead of `origin/main`):
 
 ```powershell
 git fetch origin
@@ -122,12 +152,75 @@ git checkout --detach origin/main
 npm ci
 ```
 
-Then `npm run sandbox:start` as usual. It rebuilds the app and updates the database by itself.
+```powershell
+npm run sandbox:start
+```
 
-**If you set the sandbox up before 2026-12-26:** its database had a different name. Stop the old one (its data is kept), then run setup again (step 5). Your encryption key and password choice carry on, but the new database starts empty, so import your test keys again.
+It rebuilds the app and updates the database by itself.
+
+## Upgrading a sandbox made before 2026-12-26
+
+That sandbox's database had a different name, so this version starts with a new, empty one.
+
+- **Carries over:** the encryption key (your password-manager copy stays right).
+- **Does not carry over:** the stored keys (import your test keys again), the projects (setup loads them again), and the login. Setup asks you to **choose a password** again; the same one as before is fine.
+
+Do these in order.
+
+**1. Stop the app:** press Ctrl+C in the window where it is running. `npm ci` fails while it runs.
+
+**2. Go into the folder.**
+
+```powershell
+cd "$HOME\Documents\mc-sandbox"
+```
+
+**3. Stop the old database.** Its data is kept.
 
 ```powershell
 supabase stop --project-id mc-sandbox
+```
+
+**4. Update the code.** Before the merge:
+
+```powershell
+git checkout --detach feat/env-import
+```
+
+After the merge, run these two instead:
+
+```powershell
+git fetch origin
+```
+
+```powershell
+git checkout --detach origin/main
+```
+
+**5. Lock the folder** against `git worktree remove` (if it says it is already locked, that is fine):
+
+```powershell
+git worktree lock "$HOME\Documents\mc-sandbox" --reason "holds the sandbox encryption key"
+```
+
+**6. Install.**
+
+```powershell
+npm ci
+```
+
+**7. Make the project list** if there is no `mc-projects.json` in your Documents folder yet: step 4 of "First time".
+
+**8. Set up.** It asks you to choose a password.
+
+```powershell
+npm run sandbox:setup "$HOME\Documents\mc-projects.json"
+```
+
+**9. Start.**
+
+```powershell
+npm run sandbox:start
 ```
 
 The old data stays on disk until you delete it yourself. Once you are sure you do not need it:
@@ -154,7 +247,15 @@ A project that stored keys belong to is never deleted. If setup fails, or you st
 
 ## What erases the sandbox
 
-The sandbox's Supabase settings are not where ordinary `supabase` commands look, so `supabase db reset` in a normal copy of this project does not reach it. These do erase it, so do not run them unless you mean to lose everything stored:
+The sandbox's Supabase settings are not where ordinary `supabase` commands look, so `supabase db reset` in a normal copy of this project does not reach it. These do erase it, so do not run them unless you mean to lose everything stored.
+
+**These destroy the encryption key**, which makes every stored key unreadable for good even though the database survives. Back the key up first, and never run them on this folder:
+
+- `git worktree remove` on `mc-sandbox` (git does not count the env file as unsaved work; the lock from setup makes it refuse)
+- `git clean -fdx` (or `-fdX`) inside `mc-sandbox`
+- deleting the `mc-sandbox` folder
+
+**These erase the stored keys and the login:**
 
 - `supabase db reset` or `supabase stop --no-backup` run inside `mc-sandbox\sandbox\work`, or pointed at it with `--workdir`
 - `supabase stop --no-backup --project-id mc-sandbox-local-stack`, or `supabase stop --no-backup --all`, from any folder
