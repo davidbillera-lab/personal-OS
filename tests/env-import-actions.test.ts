@@ -601,6 +601,15 @@ describe('editing a stored credential', () => {
     expect(await choose(PROJECT, ['MINE', 'GLOBAL'])).toEqual(['project', undefined])
   })
 
+  it('says where the default stays, before and after adding a copy, for a project target too', async () => {
+    creds().splice(0, Infinity, stored({ id: OTHER_ID, tier: 'global', project_id: null, environment: null }))
+    const kept = { project_id: null, tier: 'global', environment: null }
+    const preview = await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY', 'BRAND_NEW'] })
+    expect(preview.rows?.map(r => r.kept)).toEqual([kept, undefined])
+    expect(await save([row('API_KEY'), row('BRAND_NEW')])).toEqual({ added: 2, updated: 0, unchanged: 0, kept: [{ key_name: 'API_KEY', ...kept }] })
+    expect(await single({ environment: 'live' })).toEqual({ result: 'added', kept: [{ key_name: 'API_KEY', ...kept }] })
+  })
+
   // The edit form used to await the action with no catch: a rejection left "Saving…" and no message.
   it('turns a rejected action into a visible error', async () => {
     state.owner = false

@@ -6,7 +6,7 @@ import { revalidatePath } from 'next/cache'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { requireOwner } from '@/lib/owner'
 import { previewCredentials, writeCredentials, UNCONFIRMED } from '@/lib/credential-write'
-import type { Environment, PreviewRow, SaveCounts, StoredVersion } from '@/lib/credential-rules'
+import type { Environment, Kept, PreviewRow, SaveCounts, StoredVersion } from '@/lib/credential-rules'
 import type { Category } from '@/lib/env-categories'
 
 const FAILED = 'Something went wrong on the server. Nothing was saved.'
@@ -56,7 +56,7 @@ export async function saveCredential(input: {
   category: Category | null
   notes: string
   replace: StoredVersion | null // what the user was asked about and agreed to replace
-}): Promise<{ result?: 'added' | 'updated' | 'unchanged'; exists?: StoredVersion; stale?: boolean; logFailed?: boolean; error?: string }> {
+}): Promise<{ result?: 'added' | 'updated' | 'unchanged'; exists?: StoredVersion; stale?: boolean; logFailed?: boolean; kept?: Kept[]; error?: string }> {
   const { userId } = await requireOwner()
   try {
     const { project_id, environment, key_name, value, category, notes, replace } = input
@@ -72,7 +72,7 @@ export async function saveCredential(input: {
       return { error: CHANGED, stale: true }
     }
     refreshVault()
-    return { result: result.added ? 'added' : result.updated ? 'updated' : 'unchanged', logFailed: result.logFailed }
+    return { result: result.added ? 'added' : result.updated ? 'updated' : 'unchanged', logFailed: result.logFailed, ...(result.kept ? { kept: result.kept } : {}) }
   } catch {
     return { error: UNCONFIRMED }
   }

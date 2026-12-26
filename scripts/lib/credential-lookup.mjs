@@ -1,7 +1,7 @@
 // The one credential lookup and capture rule, shared by lib/mcp-tools.ts and mcp-server.mjs.
 // Every message thrown here is safe to show: no values, no raw database text, no other project.
 
-import { EBAY_COMPS_KEYS, isKeyName, valueProblem } from './credential-rules.mjs'
+import { EBAY_COMPS_KEYS, KEY_NAME_LIMITS, isKeyName, valueProblem } from './credential-rules.mjs'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 // Never the value: it is fetched only for the row that was chosen and allowed.
@@ -89,7 +89,7 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
   const key_name = typeof name === 'string' ? name.toUpperCase().replace(/\s+/g, '_') : ''
   // The name is not quoted back: a secret pasted into the wrong field must not reach the transcript.
   if (!isKeyName(key_name)) {
-    throw new Error('name may use only letters, numbers, underscores and spaces (spaces become underscores), must not start with a number, is at most 100 characters and has no unbroken run of 40 or more letters and digits')
+    throw new Error(`name may use only letters, numbers, underscores and spaces (spaces become underscores), ${KEY_NAME_LIMITS}`)
   }
   const problem = valueProblem(value)
   if (problem) throw new Error(`Could not store ${key_name}: ${problem}`)
@@ -120,7 +120,8 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
       .single()
 
   const ownerChooses = EBAY_COMPS_KEYS.includes(key_name)
-  const first = !ownerChooses && !(await rowsWhere('is_default', true)).length && !(await rowsWhere('tier', 'global')).length
+  const defaulted = (await rowsWhere('is_default', true)).length > 0 // asked before the insert: nothing may fail after it
+  const first = !ownerChooses && !defaulted && !(await rowsWhere('tier', 'global')).length
   let { data, error } = await insert(first)
   // Another capture may have taken the default between the check and the insert: retry once without it.
   if (first && error?.code === '23505') ({ data, error } = await insert(false))
@@ -134,8 +135,10 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
   }
   if (error?.code === '23503') throw new Error('Project not found')
   if (error || !data) throw new Error(`Could not store ${key_name}: database error`)
-  const note = ownerChooses
-    ? `${key_name} was stored but not made the default. eBay comps will not use it until the owner chooses Make default in the Vault.`
-    : undefined
+  const note = defaulted
+    ? `${key_name} was stored, but requests by key name only${ownerChooses ? ' and eBay comps' : ''} still go to the stored default, not this copy, until the owner edits that row or uses Make default in the Vault.`
+    : ownerChooses
+      ? `${key_name} was stored but not made the default. eBay comps will not use it until the owner chooses Make default in the Vault.`
+      : undefined
   return { ...data, key_name, project_id: pid, environment: env, ...(note ? { note } : {}) }
 }

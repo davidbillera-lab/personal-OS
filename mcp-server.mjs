@@ -700,6 +700,8 @@ async function callTool(name, args) {
       .select('id, title, type')
       .single()
 
+    // PGRST116: no row matched, which here means an unknown id or the refused credential type.
+    if (updateErr?.code === 'PGRST116') throw new Error('Nothing was updated: no vault item has that id, or it is a credential item, which agents cannot change.')
     if (updateErr || !updated) throw new Error(updateErr?.message ?? 'Update failed')
 
     if (content !== undefined) {

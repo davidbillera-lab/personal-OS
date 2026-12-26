@@ -2,9 +2,10 @@
 
 import { environmentWarning, type EnvProblem, type EnvWarning, type parseEnv } from './env-parse'
 import { isPublicName, type Category } from './env-categories'
-import { EBAY_COMPS_KEYS, MAX_VALUE_BYTES, byteLength, isKeyName } from '@/scripts/lib/credential-rules.mjs'
+import type { CredentialTier } from './types'
+import { EBAY_COMPS_KEYS, KEY_NAME_LIMITS, MAX_VALUE_BYTES, byteLength, isKeyName } from '@/scripts/lib/credential-rules.mjs'
 
-export { EBAY_COMPS_KEYS, MAX_VALUE_BYTES, byteLength, isKeyName }
+export { EBAY_COMPS_KEYS, KEY_NAME_LIMITS, MAX_VALUE_BYTES, byteLength, isKeyName }
 
 export const ENVIRONMENTS = ['development', 'live', 'both'] as const
 export type Environment = (typeof ENVIRONMENTS)[number]
@@ -33,10 +34,32 @@ export const SECRET_INPUT_PROPS = {
 export type StoredVersion = { id: string; updated_at: string }
 // choose: who will be asked for development or live once this copy is added (lookup rule in credential-lookup.mjs).
 export type Choose = 'project' | 'global' | 'global_no_default'
-export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null; choose?: Choose }
-export type SaveCounts = { added: number; updated: number; unchanged: number; logFailed?: boolean }
+export type Place = { project_id: string | null; tier: CredentialTier; environment: Environment | null }
+// kept: where the name's default is, for a row that would add another copy of that name.
+export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null; choose?: Choose; kept?: Place }
+// An added copy that requests by name only will not get.
+export type Kept = Place & { key_name: string }
+export type SaveCounts = { added: number; updated: number; unchanged: number; logFailed?: boolean; kept?: Kept[] }
 // What a saved change says at page level, where no filter or closed dialog can hide it.
-export type Saved = { ok: string; warning: string }
+export type Saved = { ok: string; warning: string; kept?: string }
+
+type ProjectName = { id: string; name: string }
+
+export const projectName = (place: Pick<Place, 'project_id' | 'tier'>, projects: ProjectName[]) =>
+  place.project_id ? projects.find(p => p.id === place.project_id)?.name ?? 'Unknown project' : place.tier === 'global' ? 'Global' : 'Project deleted'
+
+export const placeName = (place: Place, projects: ProjectName[]) =>
+  `${projectName(place, projects)}, ${place.environment ? ENVIRONMENT_LABELS[place.environment] : 'unlabeled'}`
+
+const NAMED_KEPT = 5
+
+// The page-level line after a save that added copies of names which already have a default.
+export function keptText(kept: Kept[] | undefined, projects: ProjectName[]): string {
+  if (!kept?.length) return ''
+  const named = kept.slice(0, NAMED_KEPT).map(k => `${k.key_name} (${placeName(k, projects)}${EBAY_COMPS_KEYS.includes(k.key_name) ? '; eBay comps too' : ''})`)
+  const more = kept.length > NAMED_KEPT ? ` and ${kept.length - NAMED_KEPT} more` : ''
+  return `Requests by key name only still go to the stored default, not the new copy, for ${named.join(', ')}${more}. Edit that row or use Make default to change that.`
+}
 
 export const LOG_FAILED_NOTE = 'but the activity log entry failed.'
 
@@ -112,13 +135,22 @@ const CHOOSE_TEXT: Record<Choose, string> = {
   global_no_default: 'Agents that give only the key name, or a project with no copy of its own, without saying development or live, will then be asked to choose one.',
 }
 
-export function noteText(row: Pick<PreviewRow, 'status' | 'others' | 'choose'>, environment: Environment): string {
-  if (row.status !== 'new' || row.others.length === 0) return ''
+export function noteText(
+  row: Pick<PreviewRow, 'status' | 'others' | 'choose' | 'kept'> & { key_name?: string },
+  environment: Environment,
+  projects: ProjectName[] = [],
+): string {
+  if (row.status !== 'new' || (row.others.length === 0 && !row.kept)) return ''
+  const keeps = row.kept
+    ? `; requests by key name only${EBAY_COMPS_KEYS.includes(row.key_name ?? '') ? ' and eBay comps' : ''} still go to the stored default (${placeName(row.kept, projects)}), not this one, until you edit that row or use Make default.`
+    : '.'
+  const adds = `This adds a ${ENVIRONMENT_LABELS[environment]} copy${keeps}${row.choose ? ` ${CHOOSE_TEXT[row.choose]}` : ''}`
+  if (row.others.length === 0) return adds
   const stored = row.others.map(o => (o ? ENVIRONMENT_LABELS[o] : 'unlabeled')).join(' and ')
-  const adds = `This adds a ${ENVIRONMENT_LABELS[environment]} copy.${row.choose ? ` ${CHOOSE_TEXT[row.choose]}` : ''}`
-  if (row.others.length > 1) return `${stored} copies are already stored and are left alone. ${adds}`
+  // With a default to talk about, "left alone" would only repeat it.
+  if (row.others.length > 1) return `${stored} copies are already stored${row.kept ? '' : ' and are left alone'}. ${adds}`
   const article = stored.startsWith('u') ? 'An' : 'A'
-  return `${article} ${stored} copy is already stored and is left alone. ${adds}`
+  return `${article} ${stored} copy is already stored${row.kept ? '' : ' and is left alone'}. ${adds}`
 }
 
 const startsTicked = (status: 'new' | 'existing', warnings: EnvWarning[]) => status === 'new' && !warnings.some(w => w.untick)
@@ -143,7 +175,7 @@ export function mergeRefresh(previous: ImportRow[], next: ImportRow[]): ImportRo
   })
 }
 
-export function buildImportRows(candidates: Candidate[], preview: PreviewRow[], environment: Environment): ImportRow[] {
+export function buildImportRows(candidates: Candidate[], preview: PreviewRow[], environment: Environment, projects: ProjectName[] = []): ImportRow[] {
   const byName = new Map(preview.map(p => [p.key_name, p]))
   return candidates.map(c => {
     const found = byName.get(c.key)!
@@ -152,7 +184,7 @@ export function buildImportRows(candidates: Candidate[], preview: PreviewRow[], 
       status: found.status,
       stored: found.stored,
       category: found.category,
-      note: noteText(found, environment),
+      note: noteText(found, environment, projects),
       isPublic: isPublicName(c.key),
       ticked: startsTicked(found.status, c.warnings),
       tooBig: c.warnings.some(w => w.code === 'too_big'),

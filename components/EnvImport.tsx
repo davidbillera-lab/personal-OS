@@ -8,10 +8,10 @@ import { previewEnvImport, saveEnvImport, saveCredential } from '@/app/(app)/vau
 import { environmentWarning, parseEnv, type EnvProblem } from '@/lib/env-parse'
 import { CATEGORIES, suggestCategory, type Category } from '@/lib/env-categories'
 import {
-  ENVIRONMENTS, ENVIRONMENT_LABELS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
-  buildCandidates, buildImportRows, byteLength, dropFlight, isKeyName, landFlight, mergeRefresh, newFlight, resultText,
+  ENVIRONMENTS, ENVIRONMENT_LABELS, KEY_NAME_LIMITS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
+  buildCandidates, buildImportRows, byteLength, dropFlight, isKeyName, keptText, landFlight, mergeRefresh, newFlight, resultText,
   noteText, selectAllNew, settle, startFlight, tickRow, tooBigToSend, toSaveRows, valueToSend,
-  type Environment, type ImportRow, type Saved, type StoredVersion,
+  type Environment, type ImportRow, type PreviewRow, type Saved, type StoredVersion,
 } from '@/lib/credential-rules'
 
 type Project = { id: string; name: string }
@@ -180,7 +180,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     const res = await settle(() => previewEnvImport({ project_id: projectIdFor(scope), environment, key_names: candidates.map(c => c.key) }))
     if (!finish(id)) return
     if (!('rows' in res) || !res.rows) { setError(res.error ?? 'Could not check the keys.'); return }
-    const next = buildImportRows(candidates, res.rows, environment)
+    const next = buildImportRows(candidates, res.rows, environment, projects)
     setRows(prev => (step === 'check' ? mergeRefresh(prev, next) : next))
     setStep('check')
   }
@@ -201,7 +201,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     const warning = 'logFailed' in res && res.logFailed ? `Saved, ${LOG_FAILED_NOTE}` : ''
     setResult(warning ? `${counts}. ${warning}` : counts)
     setStep('done')
-    onImported({ ok: `Import: ${counts}.`, warning })
+    onImported({ ok: `Import: ${counts}.`, warning, kept: keptText('kept' in res ? res.kept : undefined, projects) })
   }
 
   const update = (key: string, change: Partial<ImportRow>) => setRows(prev => prev.map(r => (r.key === key ? { ...r, ...change } : r)))
@@ -335,7 +335,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const [category, setCategory] = useState<Category | ''>('')
   const [notes, setNotes] = useState('')
   // Both are tagged with the name, project and environment they were answered for, so a change drops them.
-  const [lookup, setLookup] = useState<{ for: string; category: Category; stored: boolean; note: string } | null>(null)
+  const [lookup, setLookup] = useState<{ for: string; row: PreviewRow } | null>(null)
   // Only the server's refusal to overwrite sets this. Also cleared by the three fields, so going back does not revive it.
   const [confirm, setConfirm] = useState<{ for: string; stored: StoredVersion } | null>(null)
   const [saving, setSaving] = useState(false)
@@ -345,7 +345,8 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const name = keyName.trim()
   const validName = isKeyName(name)
   const target = `${name}|${scope}|${environment}`
-  const found = lookup?.for === target ? lookup : null
+  const found = lookup?.for === target ? lookup.row : null
+  const note = found && environment ? noteText(found, environment, projects) : ''
   const confirmed = confirm?.for === target ? confirm.stored : null
 
   // Looks up the category last used for this name, and whether it is already stored.
@@ -355,7 +356,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     const timer = setTimeout(async () => {
       const res = await settle(() => previewEnvImport({ project_id: projectIdFor(scope), environment, key_names: [name] }))
       if (!live || !('rows' in res) || !res.rows) return // the save reports real failures
-      setLookup({ for: `${name}|${scope}|${environment}`, category: res.rows[0].category, stored: res.rows[0].status === 'existing', note: noteText(res.rows[0], environment) })
+      setLookup({ for: `${name}|${scope}|${environment}`, row: res.rows[0] })
     }, 400)
     return () => { live = false; clearTimeout(timer) }
   }, [name, validName, scope, environment])
@@ -385,7 +386,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     setConfirm(null)
     if ('result' in res && res.result === 'unchanged') { setMessage('Already stored with the same value. Nothing changed.'); return }
     // Closes and reloads at once; the page keeps the result and any warning.
-    onSaved({ ok: `Saved ${name}.`, warning: 'logFailed' in res && res.logFailed ? `${name}: Saved, ${LOG_FAILED_NOTE}` : '' })
+    onSaved({ ok: `Saved ${name}.`, warning: 'logFailed' in res && res.logFailed ? `${name}: Saved, ${LOG_FAILED_NOTE}` : '', kept: keptText('kept' in res ? res.kept : undefined, projects) })
   }
 
   const ready = validName && value.trim() !== '' && scope !== '' && environment !== ''
@@ -397,14 +398,14 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
           Key name
           <input {...SECRET_INPUT_PROPS} className={`${inputCls} font-mono`} placeholder="STRIPE_SECRET_KEY" value={keyName} onChange={e => { setKeyName(e.target.value); setConfirm(null) }} />
         </label>
-        {name !== '' && !validName && <p className="text-xs text-amber-400">Use letters, numbers and underscores, not starting with a number.</p>}
+        {name !== '' && !validName && <p className="text-xs text-amber-400">Use letters, numbers and underscores, {KEY_NAME_LIMITS}.</p>}
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Value (hidden, encrypted when saved)
           <textarea {...SECRET_INPUT_PROPS} className={`${inputCls} resize-y`} style={MASKED_STYLE} rows={2} value={value} onChange={e => { setValue(e.target.value); setMessage(''); if (!e.target.value) setTrim(true) }} />
         </label>
         <ValueNotes value={value} environment={environment} trim={trim} onTrim={setTrim} />
         <TargetFields projects={projects} scope={scope} environment={environment} onScope={v => { setScope(v); setConfirm(null) }} onEnvironment={v => { setEnvironment(v); setConfirm(null) }} />
-        {found?.note && <p className="text-xs text-gray-400">{found.note}</p>}
+        {note && <p className="text-xs text-gray-400">{note}</p>}
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Category
           <select className={inputCls} style={{ colorScheme: 'dark' }} value={category} onChange={e => setCategory(e.target.value as Category | '')}>
@@ -417,7 +418,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
           <input className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />
         </label>
         <p className="text-xs text-amber-400/80">Agents cannot read new keys. Replacing a value keeps that key&apos;s current agent access.</p>
-        {(found?.stored || confirmed) && (
+        {(found?.status === 'existing' || confirmed) && (
           <div role="alert" className="flex flex-col items-start gap-2 text-sm text-amber-300">
             <p>This key is already stored for that project and environment.</p>
             {confirmed && (

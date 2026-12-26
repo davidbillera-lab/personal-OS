@@ -11,6 +11,9 @@ export const EBAY_COMPS_KEYS = ['EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN']
 // A run of 40+ letters and digits with no underscore is taken to be such a piece.
 const KEY_NAME = /^(?!.*[A-Za-z0-9]{40})[A-Za-z_][A-Za-z0-9_]{0,99}$/
 
+// The rest of the sentence after "letters, numbers and underscores", for every message about a refused name.
+export const KEY_NAME_LIMITS = 'not starting with a number, at most 100 characters and with no unbroken run of 40 or more letters and digits'
+
 /** @param {unknown} name @returns {name is string} */
 export const isKeyName = (name) => typeof name === 'string' && KEY_NAME.test(name)
 

@@ -46,11 +46,12 @@ interface Props {
   onSearch: (q: string) => void
   onTypeFilter: (t: VaultFilter) => void
   onSelect: (item: VaultItemListItem) => void
+  listedBelow?: number // stored keys, which the page lists under these cards
 }
 
 export function VaultList({
   items, search, typeFilter, selectedId,
-  onSearch, onTypeFilter, onSelect,
+  onSearch, onTypeFilter, onSelect, listedBelow = 0,
 }: Props) {
   const filtered = items.filter(item => {
     const matchesType = typeFilter === 'all' ||
@@ -92,7 +93,8 @@ export function VaultList({
 
       {/* Cards */}
       <div className="flex flex-col gap-2">
-        {filtered.length === 0 && (
+        {/* With the Credentials filter on, the keys below are the answer. */}
+        {filtered.length === 0 && !(typeFilter === 'credential' && listedBelow > 0) && (
           <div className="rounded-xl border border-white/10 bg-white/3 p-8 text-center text-sm text-gray-500">
             {items.length === 0 ? 'No vault items yet. Add your first item.' : 'No items match the current filter.'}
           </div>

@@ -6,7 +6,7 @@ import { listVaultItems, listCredentials, listProjectNames, createVaultItem, rev
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
 import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, makeDefaultText, settle, valueToSend, type Environment, type Saved } from '@/lib/credential-rules'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, makeDefaultText, placeName, projectName, settle, valueToSend, type Environment, type Saved } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -166,9 +166,8 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
       c.key_name.toLowerCase().includes(search.toLowerCase()))
   )
   const filtered = inScope.filter(c => envFilter === 'all' || (c.environment ?? 'unlabeled') === envFilter)
-  const projectLabel = (c: CredentialListItem) =>
-    c.project_id ? projects.find(p => p.id === c.project_id)?.name ?? 'Unknown project' : c.tier === 'global' ? 'Global' : 'Project deleted'
-  const placeLabel = (c: CredentialListItem) => `${projectLabel(c)}, ${c.environment ? ENVIRONMENT_LABELS[c.environment] : 'unlabeled'}`
+  const projectLabel = (c: CredentialListItem) => projectName(c, projects)
+  const placeLabel = (c: CredentialListItem) => placeName(c, projects)
 
   async function handleReveal(cred: CredentialListItem) {
     const { id, updated_at } = cred
@@ -255,6 +254,11 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     else {
       report('ok', `${placeLabel(cred)} is now the default for ${cred.key_name}.`)
       if ('warning' in res && res.warning) report('warning', `${cred.name}: ${res.warning}`)
+      // The old default has a new version now, so a form opened on it could only be refused.
+      if (current && editingId === current.id) {
+        cancelEdit()
+        report('warning', `${current.name}: the edit form was closed without saving, because this change moved the default off that row. Press Edit to open it again.`)
+      }
       await onReload()
     }
     setSaving(false)
@@ -449,8 +453,9 @@ export default function VaultPage() {
   const [, startLoad] = useTransition()
   const [reports, setReports] = useState<{ tone: Tone; text: string }[]>([])
   const report: Report = (tone, text) => setReports(prev => [...prev, { tone, text }].slice(-6))
-  const reportSaved = ({ ok, warning }: Saved) => {
+  const reportSaved = ({ ok, warning, kept }: Saved) => {
     report('ok', ok)
+    if (kept) report('warning', kept)
     if (warning) report('warning', warning)
   }
 
@@ -582,6 +587,7 @@ export default function VaultPage() {
             onSearch={setSearch}
             onTypeFilter={setTypeFilter}
             onSelect={handleSelect}
+            listedBelow={credentials.length}
           />
         </>
       )}
@@ -597,7 +603,7 @@ export default function VaultPage() {
       />
 
       {reports.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-40 max-w-md rounded-xl border border-white/15 bg-gray-900 px-4 py-3 shadow-2xl flex flex-col gap-1">
+        <div className="fixed bottom-10 right-4 z-40 max-w-md rounded-xl border border-white/15 bg-gray-900 px-4 py-3 shadow-2xl flex flex-col gap-1">
           {reports.map((r, i) => <p key={i} role={r.tone === 'error' ? 'alert' : 'status'} className={`text-xs ${TONE[r.tone]}`}>{r.text}</p>)}
           <button type="button" onClick={() => setReports([])} className="self-end text-xs text-gray-400 hover:text-white">Dismiss</button>
         </div>

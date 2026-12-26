@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseEnv } from '../lib/env-parse'
 import {
-  buildCandidates, buildImportRows, isKeyName, noteText, resultText, toSaveRows, tooBigToSend,
+  buildCandidates, buildImportRows, isKeyName, keptText, noteText, resultText,toSaveRows, tooBigToSend,
   copyValue, dropFlight, landFlight, newFlight, startFlight, valueToSend,
   deleteText, makeDefaultText, mergeRefresh, selectAllNew, tickRow,MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
 } from '../lib/credential-rules'
@@ -52,6 +52,17 @@ describe('import screen rules', () => {
     expect(noteText({ status: 'existing', others: ['live'] }, 'development')).toBe('')
     expect(noteText({ status: 'new', others: ['live'], choose: 'project' }, 'development')).toMatch(/This adds a Development copy\. Agents that name this project .* asked to choose one\.$/)
     expect(resultText({ added: 12, updated: 2, unchanged: 1 })).toBe('12 added, 2 updated, 1 unchanged')
+
+    const kept = { project_id: null, tier: 'global' as const, environment: null }
+    expect(noteText({ status: 'new', others: [null], kept, key_name: 'APIFY_API_TOKEN' }, 'live')).toBe(
+      'An unlabeled copy is already stored. This adds a Live copy; requests by key name only and eBay comps still go to the stored default (Global, unlabeled), not this one, until you edit that row or use Make default.')
+    const elsewhere = { project_id: 'p', tier: 'project' as const, environment: 'live' as const }
+    expect(noteText({ status: 'new', others: [], kept: elsewhere, key_name: 'A' }, 'development', [{ id: 'p', name: 'Shop' }])).toBe(
+      'This adds a Development copy; requests by key name only still go to the stored default (Shop, Live), not this one, until you edit that row or use Make default.')
+    expect(noteText({ status: 'existing', others: [], kept }, 'live')).toBe('')
+    expect(keptText(undefined, [])).toBe('')
+    expect(keptText([{ key_name: 'APIFY_API_TOKEN', ...kept }], [])).toContain('for APIFY_API_TOKEN (Global, unlabeled; eBay comps too).')
+    expect(keptText(Array.from({ length: 7 }, (_, i) => ({ key_name: `K${i}`, ...kept })), [])).toContain('K4 (Global, unlabeled) and 2 more.')
   })
 
   it('measures the request size in bytes', () => {

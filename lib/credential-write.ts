@@ -8,7 +8,7 @@ import { CATEGORIES, suggestCategory, type Category } from './env-categories'
 import { fetchAllRows } from './paginate'
 import {
   ENVIRONMENTS, MAX_NOTES, MAX_ROWS, isKeyName, tooBigToSend,
-  type Environment, type PreviewRow, type SaveCounts, type StoredVersion,
+  type Environment, type Place, type PreviewRow, type SaveCounts, type StoredVersion,
 } from './credential-rules'
 import type { Credential } from './types'
 import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
@@ -105,13 +105,15 @@ async function storedRows<T = Meta>(db: Db, project_id: string | null, names: st
   return all
 }
 
-// The names that already have a name-only default, in any project.
-async function namesWithDefault(db: Db, names: string[]): Promise<Set<string>> {
-  const found = new Set<string>()
+// Where the name-only default of each name is, in any project. At most one a name.
+async function defaultPlaces(db: Db, names: string[]): Promise<Map<string, Place>> {
+  const found = new Map<string, Place>()
   for (const batch of batches(names)) {
-    const { data, error } = await db.from('credentials').select('key_name').in('key_name', batch).eq('is_default', true)
+    const { data, error } = await db.from('credentials').select('key_name, project_id, tier, environment').in('key_name', batch).eq('is_default', true)
     if (error) throw new Error('read failed (credential defaults)')
-    for (const row of data ?? []) found.add(row.key_name)
+    for (const { key_name, project_id, tier, environment } of (data ?? []) as (Place & { key_name: string })[]) {
+      found.set(key_name, { project_id, tier, environment })
+    }
   }
   return found
 }
@@ -140,14 +142,15 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
 
   const stored = await storedRows<Meta & { category: string | null }>(db, target.project_id, names, `${META}, category`)
   const remembered = await rememberedCategories(db, names)
-  const defaulted = target.project_id ? null : await namesWithDefault(db, names)
+  const defaults = await defaultPlaces(db, names)
   return {
     rows: names.map(key_name => {
       const mine = stored.filter(r => r.key_name === key_name)
       const own = mine.find(r => r.environment === target.environment)
       const others = mine.filter(r => r.environment !== target.environment).map(r => r.environment)
       // A second copy in the slot makes a lookup without an environment ambiguous; a global default still answers the bare name.
-      const choose = own || !others.length ? undefined : !defaulted ? 'project' as const : defaulted.has(key_name) ? 'global' as const : 'global_no_default' as const
+      const choose = own || !others.length ? undefined : target.project_id ? 'project' as const : defaults.has(key_name) ? 'global' as const : 'global_no_default' as const
+      const kept = own ? undefined : defaults.get(key_name)
       return {
         key_name,
         status: own ? 'existing' as const : 'new' as const,
@@ -156,6 +159,7 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
         others,
         stored: versionOf(own),
         ...(choose ? { choose } : {}),
+        ...(kept ? { kept } : {}),
       }
     }),
   }
@@ -226,6 +230,13 @@ async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'impo
     written.push({ key_name: row.key_name, id: old.id, action: 'replace' })
     updates.push({ ...row.stored!, value: sameValue ? old.value : encrypt(row.value), category, notes: row.notes ?? old.notes })
   }
+  // A new row is never the default, so where one exists name-only requests will not get the new copy.
+  const defaults = await defaultPlaces(db, inserts.map(r => r.key_name!))
+  const kept = inserts.flatMap(({ key_name }) => {
+    const place = defaults.get(key_name!)
+    return place ? [{ key_name: key_name!, ...place }] : []
+  })
+  if (kept.length) counts.kept = kept
   return { counts, inserts, updates, checks, written }
 }
 
