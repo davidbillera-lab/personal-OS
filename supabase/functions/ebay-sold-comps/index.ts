@@ -136,10 +136,17 @@ async function decryptIfNeeded(value) {
   }
 }
 // --- Runtime secret loading (module-cached) -------------------------------
-let secretsPromise = null;
+// Which credential rows loadSecrets() reads, answered on GET. scripts/deploy-ebay-comps.mjs asks for it before
+// migration 042 (duplicate key names) may be applied: change it only together with that script.
+const CREDENTIAL_READER = "default-row-only";
+// A load is reused for at most 5 minutes, so a rotated key or a moved default needs no redeploy.
+const SECRETS_TTL_MS = 5 * 60_000;
+let secretsPromise: Promise<{ serviceToken: string; apifyToken: string }> | null = null;
+let secretsLoadedAt = 0;
 function loadSecrets() {
-  if (!secretsPromise) {
-    secretsPromise = (async ()=>{
+  if (!secretsPromise || Date.now() - secretsLoadedAt >= SECRETS_TTL_MS) {
+    secretsLoadedAt = Date.now();
+    const load = (async ()=>{
       const { data, error } = await admin.from("credentials").select("key_name, value").in("key_name", [
         "EBAY_COMPS_SERVICE_TOKEN",
         "APIFY_API_TOKEN"
@@ -161,6 +168,11 @@ function loadSecrets() {
         apifyToken
       };
     })();
+    secretsPromise = load;
+    // A failed load is not kept: the next request tries again.
+    load.catch(()=>{
+      if (secretsPromise === load) secretsPromise = null;
+    });
   }
   return secretsPromise;
 }
@@ -348,6 +360,13 @@ Deno.serve(async (req)=>{
   if (req.method === "OPTIONS") {
     return new Response("ok", {
       headers: corsHeaders
+    });
+  }
+  // No token, secrets or database: a fixed answer that only this code can give.
+  if (req.method === "GET") {
+    return json({
+      service: "ebay-sold-comps",
+      credentialReader: CREDENTIAL_READER
     });
   }
   if (req.method !== "POST") {

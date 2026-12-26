@@ -21,7 +21,7 @@ David pastes or picks a whole `.env` file in Mission Control, checks a masked pr
   1. `mc_get_credential` in `lib/mcp-tools.ts` (`.eq('key_name').single()`).
   2. The same tool in `mcp-server.mjs` (local stdio server).
   3. `supabase/functions/ebay-sold-comps/index.ts`, which loads two keys by name into a Map. A duplicate name could silently swap its key.
-  4. `scripts/seed-vault.mjs`, which upserts with `on_conflict=key_name`.
+  4. `scripts/seed-vault.mjs`, which upserts with `on_conflict=key_name`. (This branch removes it: a run-once loader that the import screen replaces.)
 - `mc_capture_credential` (both servers) inserts rows with `is_mcp_accessible: false`.
 - **Next 16.2.6 logs Server Function calls in the dev terminal by default** (`logging.serverFunctions: true`). A server action carrying pasted values could print them.
 - The repo has no `supabase/config.toml`. Another local Supabase stack (`jsg-auctions`) already runs on this PC, so default ports are likely taken.
@@ -64,9 +64,9 @@ Lookup rule, identical in both MCP servers:
 - The `is_mcp_accessible` check applies to the row chosen. If it is blocked, refuse; do not try another row.
 
 Other callers:
-- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if no default exists for that name. If two captures race, the index rejects one; retry it once as non-default.
-- `ebay-sold-comps`: add `is_default = true` to its query. Compare the repo copy with the deployed version before redeploying.
-- `seed-vault.mjs`: PostgREST cannot target a partial index with `on_conflict=key_name`. Change it to look up the default row, then update or insert.
+- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if nothing answers that name yet (no default and no global row). If two captures race, the index rejects one; retry it once as non-default. The two eBay names (`EBAY_COMPS_SERVICE_TOKEN`, `APIFY_API_TOKEN`) never become default by capture: the owner chooses with Make default.
+- `ebay-sold-comps`: add `is_default = true` to its query, and answer `GET` with the name of its credential reader (`docs/shared-services/ebay-sold-comps.md`). Compare the repo copy with the deployed version before redeploying.
+- `seed-vault.mjs`: removed. It was a run-once loader; the import screen replaces it.
 - Imports never set `is_default`. Global imports are found by the global fallback.
 
 ## Piece 2: Parser and categories (pure functions)
@@ -98,7 +98,7 @@ Server actions, both behind `requireOwner()`:
 
 Set `logging: { serverFunctions: false }` in `next.config.ts`.
 
-The credentials list also needs a project label and filter, the category, and a colored Development / Live / Both / Unlabeled badge with a filter; otherwise ten rows all read `SUPABASE_SERVICE_ROLE_KEY`. The edit form can change the environment label. Reveal and edit already work by `id`. Log the import in `credential_access_log` as `ui-import`, names only.
+The credentials list also needs a project label and filter, the category, and a colored Development / Live / Both / Unlabeled badge with a filter; otherwise ten rows all read `SUPABASE_SERVICE_ROLE_KEY`. The edit form can change the environment label. Reveal and edit work by `id` and the version on screen: a row that changed since the list was loaded is refused until the page is reloaded. Log the import in `credential_access_log` as `ui-import`, names only.
 
 **Adding one at a time stays.** The importer is an extra button; "+ New Item" remains, and every non-credential type works exactly as today. One fix for the Credential type: today it saves to `vault_items`, a different store from the one the importer, the credentials list and agent lookups use. Change it to save to `credentials`, through the same server-side validation as the importer. The form asks for key name, value, project or Global, environment, category (suggested) and optional notes. Agent access is off. If that key already exists for the same project and environment, say so and offer to replace it; never overwrite silently. Existing credential items in `vault_items` are not moved or deleted, and still open, reveal and edit as now.
 
@@ -119,7 +119,7 @@ A separate worktree at `C:\Users\david\Documents\mc-sandbox` with its own full l
 
 - **One way to start it:** with the sandbox env file present, `npm run dev`, `npm start` and `npm run build` refuse; only `sandbox:start` sets the marker `next.config.ts` asks for. `start` also refuses to create a database: after a rename or an erase, `setup` does that.
 
-Commands: `npm run sandbox:setup`, `sandbox:start`, `sandbox:stop`. Any step that reads or writes an env file is run by David.
+Commands: `npm run sandbox:setup`, `sandbox:start`, `sandbox:stop`. Any step that reads or writes an env file is run by David. `setup` and `start` refuse an encryption key that cannot read what the sandbox already holds; all three refuse a Docker engine that is not on this PC.
 
 Residual risk: anyone with access to David's Windows login can read the sandbox key and data. The original `.env.local` files on the same disk have the same exposure, so this adds little. Check that Windows device encryption is on.
 
@@ -139,9 +139,37 @@ After David confirms live, `sandbox:destroy` (not built yet either) removes the 
 
 ## Launch order
 
-The order is what prevents breakage: until 042 runs, the database itself refuses a second row with the same name, so no writer (import, single add, MCP capture, seed script) can confuse code that still looks keys up by name alone.
+The order is what prevents breakage: until 042 runs, the database itself refuses a second row with the same name, so no writer (import, single add, MCP capture) can confuse code that still looks keys up by name alone.
 
-Apply each migration file by name (`supabase db query --linked --project-ref <live ref> --file <file>`, or the SQL editor). Do not use `supabase db push`: it would apply 042 early.
+Apply each migration file by name (`supabase db query --linked --project-ref <live ref> --file <file>`, or the SQL editor). Do not use `supabase db push`: it would apply 042 early. 041 holds several statements: against a local stack `db query --file` refuses such a file ("cannot insert multiple commands into a prepared statement"). The `--linked` route has not been tried; if it answers the same, paste the file into the SQL editor.
+
+### Migration history
+
+Neither `db query --file` nor the SQL editor records that a migration ran (checked on a local stack). Before step 1, see how live records them (read-only):
+
+```sql
+SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version DESC LIMIT 15;
+```
+
+| Answer | After applying 040 and 041, and again after 042 |
+|---|---|
+| Recent versions are file numbers (`038`, `039`) | Record them with the commands below. |
+| Versions are timestamps (14 digits), as `decisions.md` (2026-09-05) says live has for older ones | Use the same commands: they record under the file numbers, beside the timestamps. `supabase migration list` will show the two styles as unmatched; leave the older rows alone. |
+| The table does not exist | Live keeps no history. Record nothing. |
+
+Run these from the top of an up-to-date checkout (the CLI takes each name from `supabase/migrations/`; it may ask for the database password). After step 1:
+
+```powershell
+supabase migration repair --status applied 040 041 --linked --project-ref <live ref>
+```
+
+After step 5, and only once 042 has really been applied:
+
+```powershell
+supabase migration repair --status applied 042 --linked --project-ref <live ref>
+```
+
+The select above should then list them. This was checked against a local stack, not against live.
 
 ### Preflight (read-only, run before step 1 and again before step 5)
 
@@ -169,33 +197,33 @@ Before step 1:
 | Any `stored twice` row | Stop. Decide which copy of each name is the right one before applying anything. |
 | Some or all `column` / `function` rows | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
 
-Before step 5:
+Before step 5 (the preflight cannot see the eBay function, so run `npm run deploy:ebay-comps -- <live ref> --check` as well; apply 042 only if it passes):
 
 | Answer | Do |
 |---|---|
-| A `name rule` row, no `stored twice`, three `column` and three `function` rows | Expected. Apply 042. |
+| A `name rule` row, no `stored twice`, three `column` and three `function` rows | Expected. Apply 042 once `--check` has passed. |
 | Fewer than three `column` or `function` rows | Do not apply 042. Apply 040 and 041 again, then repeat the preflight. |
 | Any `stored twice` row | Stop: something removed the rule early. Make sure every reader in step 3 runs the new code before anything else. |
 | No `name rule` row, everything else as expected | 042 has already run. Check the smoke test (step 4) passed; nothing to apply. |
 
 ### Steps
 
-1. CodexQC passes. Run the preflight. Apply 040, then 041, to live. The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
-2. Note the eBay function's current `VERSION` and `UPDATED_AT` (`supabase functions list --project-ref <live ref>`; it only reads). Merge: this deploys the MC app.
+1. CodexQC passes. Run the preflight. Apply 040, then 041, to live, and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
+2. Merge: this deploys the MC app.
 3. Move every reader to the new code:
-   - `supabase functions deploy ebay-sold-comps --no-verify-jwt --project-ref <live ref>` (JWT checking stays off as today; the function checks its own token).
+   - eBay function, from an up-to-date checkout of `main` (needs `supabase login`): `npm run deploy:ebay-comps -- <live ref>`. It refuses a checkout whose function does not ask for the default row, runs `supabase functions deploy ebay-sold-comps --no-verify-jwt` (JWT checking stays off as today; the function checks its own token), then waits until the deployed function answers `GET` with its new reader name. The old function answers 405, so it cannot pass. The script reads no key.
    - Re-point the pinned alias: `vercel alias set <new deployment url> personal-os-git-main-jsg1.vercel.app`
    - On every machine and agent that runs `mcp-server.mjs`: `git pull` in that checkout, `npm ci` if `package-lock.json` changed, **then** restart it. A restart without the pull keeps running the old code.
 4. Smoke test. Each check must fail on the old code, not just work:
    - In the app, add a **Global** key `SMOKE_TEST` with the value `made-up-value`, environment Development. Edit it, tick "Agents can read this key", save, and reveal it.
    - `mc_get_credential` for `SMOKE_TEST`, through the alias and again through each local MCP server. Never use a real key here: the answer puts the value in the agent's transcript. The answer must contain an `environment` field. Old code answers without it: that reader is still old. Delete `SMOKE_TEST` when every reader has passed.
-   - `supabase functions list --project-ref <live ref>` shows a higher `VERSION` and a new `UPDATED_AT` for `ebay-sold-comps`, and one eBay comps call returns results.
-5. Only when all of step 4 passed: run the preflight again, then apply 042.
+   - `npm run deploy:ebay-comps -- <live ref> --check` passes, and one eBay comps call returns results. The call alone proves nothing: the old function answers it too while names are unique.
+5. Only when all of step 4 passed: run the preflight and `--check` again, then apply 042 and record it (Migration history).
 6. Then imports into live (promotion, once built, or the import screen).
 
 ### Rollback
 
-Before 042, redeploying the previous version is safe. After 042, nothing technically stops someone redeploying old code (a Vercel rollback, an old checkout of an MCP server, an old function deploy), so this is done by hand. Before putting any older version back, put the one-row-per-name rule back. The database refuses if any name is stored twice, and otherwise keeps old code safe from new duplicates:
+Before 042, redeploying the previous version is safe. After 042, every eBay function deploy or rollback goes through `npm run deploy:ebay-comps -- <live ref>`, which refuses source that does not ask for the default row. **Running `supabase functions deploy` by hand, or editing the function in the dashboard, bypasses that check**, and nothing at all stops an old app or MCP server (a Vercel rollback, an old checkout). So this part is done by hand. Before putting any older version back, put the one-row-per-name rule back. The database refuses if any name is stored twice, and otherwise keeps old code safe from new duplicates:
 
 ```sql
 BEGIN;
@@ -203,6 +231,8 @@ CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);
 ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT true; -- for rows old code adds, as in 040
 COMMIT;
 ```
+
+Then, if 042 was recorded, un-record it: `supabase migration repair --status reverted 042 --linked --project-ref <live ref>`. An eBay function older than this change is deployed with the raw command, from its own checkout, only after the rule is back (the script refuses it).
 
 To go forward again, start at step 3. If the database refused, this lists the names (names only):
 
@@ -215,6 +245,7 @@ SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
 ## Running MC as the master record
 
 - **Change keys in MC first,** then copy them to Vercel. MC does not push to Vercel or detect differences in this version, so this is a habit, not a guarantee.
+- **The eBay function picks up changes within 5 minutes,** with no redeploy: a replaced key, a moved default, or a default that was missing. Until then an instance that had already loaded keeps using the old values, including **still accepting the old service token** (and refusing the new one). If a token leaked, redeploy it (`npm run deploy:ebay-comps -- <live ref>`) rather than wait.
 - **Loading Live values the first time:** Vercel does not show variables marked Sensitive after they are saved. Those must come from the original provider, or be replaced with a new key. David does this step.
 - **The encryption key is now critical.** Losing `CREDENTIAL_ENCRYPTION_KEY` makes every stored key unreadable. Before promotion, David confirms a copy exists in a password manager, outside this PC, Vercel and Supabase.
 - **The database needs a backup too.** Before promotion, confirm that live Supabase backups are on and how far back they go. If they are not, schedule an encrypted export first.

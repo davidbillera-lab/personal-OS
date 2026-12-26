@@ -150,7 +150,7 @@ export function chooseEncryptionKey(existing, storedCredentials, makeKey) {
   if (storedCredentials > 0) {
     throw new Error(
       `The sandbox already holds ${storedCredentials} stored keys, but their encryption key is not in the env file. A new key could never read them, ` +
-      'so nothing was changed. Restore the encryption key from your password manager (see "Lost env file" in docs/runbooks/sandbox.md).')
+      'so nothing was changed. Restore the encryption key from your password manager (see "Lost or wrong env file" in docs/runbooks/sandbox.md).')
   }
   return makeKey()
 }

@@ -1,7 +1,7 @@
 # Shared Service Contract — eBay Sold-Comps
 
 **Service:** `ebay-sold-comps` (Supabase edge function, Mission Control project `dmtctlpzlfpcogpjweuv`)
-**Status:** LIVE (version 3, ACTIVE) as of 2026-06-13
+**Status:** LIVE (first deployed 2026-06-13; `supabase functions list` shows the current version)
 **Owner:** Mission Control (portfolio credential broker)
 **Consumers:** FlipRadar (#1, live), VZT (#2, contract only — not yet wired)
 
@@ -14,11 +14,11 @@ search query. Built once in Mission Control because multiple portfolio apps need
 resale numbers and MC is the shared credential broker. Apps are **thin clients** — they call
 this endpoint, they do **not** build their own scraper.
 
-Data source (v6, 2026-10-31): Apify actor `blackfalcondata~ebay-sold-listings-scraper`, which
-browses eBay's sold search with residential proxies and returns structured rows. **No LLM in
-the path.** Only rows with a real eBay item number and a sale within 120 days are kept.
-Results cached 7 days in `ebay_sold_comps` (`data_source = 'ebay_sold_apify'`); cost logged
-to `model_costs` (about $0.01 per run + $0.0024 per listing).
+Data source (v11, 2026-12-01): Apify actor `memo23~ebay-search-scraper-ppe`, which returns
+structured rows from eBay's sold search. **No LLM in the path.** Only rows with a real eBay item
+number and a sale within 120 days are kept. Results cached 7 days in `ebay_sold_comps`
+(`data_source = 'ebay_sold_apify_v2'`); cost logged to `model_costs` (about $0.02 per run +
+$0.003 per listing). A daily Apify budget (default $5, Denver days) caps live lookups.
 
 **Incident, 2026-10-31:** v3–v5 used Firecrawl LLM JSON extraction. eBay 403s automated
 requests, and on a blocked page the LLM invented listings. Every cached sale was dated 2023,
@@ -43,11 +43,24 @@ Authorization: Bearer <EBAY_COMPS_SERVICE_TOKEN>
 Content-Type: application/json
 ```
 
-`EBAY_COMPS_SERVICE_TOKEN` lives in MC `credentials` (tier `global`, MCP-accessible) and is
-mirrored in `vault_items` (type `credential`). **Vault = source of record; the function reads
-a runtime copy from `credentials`.** Pull it via `mc_get_credential` — do not hardcode.
+`EBAY_COMPS_SERVICE_TOKEN` lives in MC `credentials` (the default row for that name), which is
+the source of record. Pull it via `mc_get_credential` — do not hardcode. An older copy may
+still sit in `vault_items`; the function never reads it.
 
 Missing/wrong token → `401 {"error":"Unauthorized"}`.
+
+## Which reader is deployed
+
+`GET` on the endpoint needs no token and touches no secret or database. It answers exactly:
+
+```json
+{ "service": "ebay-sold-comps", "credentialReader": "default-row-only" }
+```
+
+It means the function reads only the default rows, which must be true before migration 042 lets
+key names repeat (`specs/2026-12-22-env-import.md`, "Launch order"). Versions before this answer
+`405`. Deploy, or roll back, only with `npm run deploy:ebay-comps -- <project ref>` (`--check`
+only asks the question). A raw `supabase functions deploy` skips that check.
 
 ## Request
 
@@ -101,7 +114,8 @@ Empty result: `count:0`, `listings:[]`, prices `0` (not cached/persisted).
 |---|---|
 | 400 | invalid JSON body / missing `query` |
 | 401 | missing or wrong Bearer token |
-| 405 | non-POST method |
+| 405 | a method other than POST, GET (see above) or OPTIONS |
+| 429 | daily Apify budget reached (cached queries still answer) |
 | 500 | secret load failure (credentials table) |
 | 502 | upstream scrape failed |
 
@@ -119,9 +133,13 @@ Marketplace Insights) without any consumer change.
 
 - **Latency:** one synchronous actor run per uncached query, 11–37s in the 2026-10-31 probe
   (`run-sync-get-dataset-items?timeout=120`).
-- **Secrets:** `EBAY_COMPS_SERVICE_TOKEN` and `APIFY_API_TOKEN` in the MC `credentials` table.
-  They are module-cached in a `secretsPromise`. An Apify 401 clears the cache, so a new
-  `APIFY_API_TOKEN` takes effect on the next call. Rotating the service token still needs a redeploy.
+- **Secrets:** `EBAY_COMPS_SERVICE_TOKEN` and `APIFY_API_TOKEN`, the default rows in the MC
+  `credentials` table. An instance reuses what it loaded for at most 5 minutes, so a new token or
+  a different default row takes effect within 5 minutes, without a redeploy. A failed load is not
+  kept, and an Apify 401 drops the loaded keys at once.
+- **Rotating the service token:** for up to 5 minutes an instance that already loaded the old
+  token still accepts it and answers `401` to the new one. If the old token has leaked, redeploy
+  (`npm run deploy:ebay-comps -- <project ref>`) to cut it off sooner.
   The value must be the full key (46 chars, starting `apify_api_`). On 2026-10-31 the vault held
   36-char values that Apify rejected.
 - **Source code** lives in `personal-os/supabase/functions/ebay-sold-comps/` (first committed

@@ -63,6 +63,18 @@ export function query(projectId, sql) {
   return result.stdout.trim()
 }
 
+// Everything in the sandbox that only its encryption key can read.
+const ENCRYPTED = '(SELECT value, created_at FROM credentials UNION ALL SELECT content, created_at FROM vault_items WHERE encrypted) s'
+export const storedCount = (projectId) => Number(query(projectId, `SELECT count(*) FROM ${ENCRYPTED}`))
+
+/** Refuses a key that cannot read what is stored: writing with it would leave the sandbox holding two keys. */
+export function checkStoredKey(projectId, encryptionKey) {
+  const value = query(projectId, `SELECT value FROM ${ENCRYPTED} ORDER BY created_at LIMIT 1`)
+  if (value && !canDecrypt(value, encryptionKey)) {
+    throw new Error('The encryption key in the env file cannot read the keys stored in the sandbox. Restore the right one from your password manager (see "Lost or wrong env file" in docs/runbooks/sandbox.md).')
+  }
+}
+
 const queryJson = (projectId, sql) => JSON.parse(query(projectId, `SELECT coalesce(jsonb_agg(t), '[]'::jsonb) FROM (${sql}) t`))
 
 /** `confirm` is asked before anything listed by `removeMissing` is deleted. */
@@ -219,11 +231,9 @@ async function setup(root, listPath, removeMissing) {
     const work = prepareWorkdir(root)
     startStack(work)
     done.push('the local database was started and brought up to date')
-    const stored = Number(query(SANDBOX.projectId, 'SELECT count(*) FROM credentials'))
+    const stored = storedCount(SANDBOX.projectId)
     const encryptionKey = chooseEncryptionKey(existing, stored, () => randomBytes(32).toString('hex'))
-    if (stored && !canDecrypt(query(SANDBOX.projectId, 'SELECT value FROM credentials ORDER BY created_at LIMIT 1'), encryptionKey)) {
-      throw new Error('The encryption key in the env file cannot read the keys stored in the sandbox. Restore the right one from your password manager.')
-    }
+    checkStoredKey(SANDBOX.projectId, encryptionKey)
 
     // With no login and no keys, nobody can have made a project here: what is there came with the database.
     const fresh = !stored && !ownerId(SANDBOX.projectId)
@@ -298,6 +308,7 @@ async function serve(root, settings, done) {
   console.log('Starting the local Supabase.')
   startStack(prepareWorkdir(root))
   done.push('the local database was started and brought up to date')
+  checkStoredKey(SANDBOX.projectId, settings.CREDENTIAL_ENCRYPTION_KEY)
   if (ownerId(SANDBOX.projectId) !== settings.MC_OWNER_USER_ID) {
     throw new Error('The env file and the sandbox database do not belong together (the database has no such login). Run npm run sandbox:setup again: it keeps the encryption key.')
   }
@@ -332,6 +343,7 @@ async function main([command, ...args]) {
   if (unknown) throw new Error(`Unknown option ${unknown}. Nothing was done.`)
   checkPlace(root)
   if (command === 'stop') {
+    checkDocker() // or a stack of the same name on another engine would be stopped instead
     supabase(prepareWorkdir(root), ['stop'])
     return console.log('The sandbox has stopped. Its data is kept.')
   }

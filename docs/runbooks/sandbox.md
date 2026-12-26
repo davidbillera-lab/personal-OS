@@ -6,7 +6,8 @@ Use normal PowerShell for everything except where it says "as administrator". Do
 
 ## What you need
 
-- **Docker Desktop**, using the engine on this PC. Setup and start refuse a remote one.
+- **Docker Desktop**, using the engine on this PC. Setup, start and stop refuse a remote one.
+- **The firewall rule** `MC-Sandbox-Block` (see "Other devices"). Add it before setup: setup refuses to run without it.
 - **Supabase CLI.** Tested with 2.117.0. Older is refused; newer runs with a warning (re-do the smoke test below after an upgrade). Check yours:
 
 ```powershell
@@ -107,16 +108,16 @@ Do this once after first setup, and again after upgrading Docker Desktop or the 
 
 | # | Do | Expect |
 |---|---|---|
-| 1 | `npm run sandbox:setup "$HOME\Documents\mc-projects.json"` | Ends with `Setup is done.` |
-| 2 | `npm run sandbox:start` | Ends with `Sandbox: http://127.0.0.1:44330` and `Ready` |
-| 3 | Open that address and sign in | The vault page loads, with the SANDBOX bar |
-| 4 | Vault > + New Item > Credential: key name `SMOKE_TEST`, value `made-up-value`, environment Development, then Save | It appears in the credentials list |
+| 1 | `npm run sandbox:setup "$HOME\Documents\mc-projects.json"` (press Enter at the password question to keep it) | Says `Setup is done.` |
+| 2 | `npm run sandbox:start` | Shows `Sandbox: http://127.0.0.1:44330`, then `Ready` |
+| 3 | Open that address, sign in, then click **Vault** in the menu | The vault page loads, with the SANDBOX bar |
+| 4 | **+ New Item**. In the top list pick **Credential (encrypted)**. Key name `SMOKE_TEST`, value `made-up-value`, Project **Global (all projects)**, Used for **Development**, then **Save** | It appears under "Credentials" at the bottom of the page |
 | 5 | Ctrl+C in the start window, then `npm run sandbox:stop` | `The sandbox has stopped. Its data is kept.` |
 | 6 | `npm run sandbox:start` | `Sandbox:` address again |
-| 7 | Sign in, reveal `SMOKE_TEST` | `made-up-value` |
-| 8 | From your phone (see "Other devices" below) | Neither address loads |
+| 7 | Sign in, click **Vault**, then **Reveal** on `SMOKE_TEST` | `made-up-value` |
+| 8 | While it is still running, try it from another device (see "Other devices" below) | Nothing connects |
 
-Delete `SMOKE_TEST` when you are done.
+When you are done, press **Delete** on `SMOKE_TEST` and confirm.
 
 ## Every day
 
@@ -265,7 +266,15 @@ Never run `supabase config push` with the sandbox's settings: it would put them 
 
 ## Other devices
 
-The app itself listens only on this PC. Docker opens the database ports to the whole network, so a Windows Firewall rule named `MC-Sandbox-Block` blocks ports 44320 to 44339. If it is missing, add it in PowerShell **as administrator**:
+While the sandbox runs, three ports are listening:
+
+| Port | What | Listens on |
+|---|---|---|
+| 44330 | the app | this PC only |
+| 44321 | the database's web API | every network interface (Docker does that) |
+| 44322 | the database itself (Postgres) | every network interface |
+
+So a Windows Firewall rule named `MC-Sandbox-Block` blocks ports 44320 to 44339. If it is missing, add it in PowerShell **as administrator**:
 
 ```powershell
 netsh advfirewall firewall add rule name=MC-Sandbox-Block dir=in action=block protocol=TCP localport=44320-44339 profile=any
@@ -273,13 +282,23 @@ netsh advfirewall firewall add rule name=MC-Sandbox-Block dir=in action=block pr
 
 Setup and start read that rule's settings and refuse to run if it is missing, disabled, narrower than above, or Windows Firewall is off. That is a check of the settings, not proof that nothing can connect (other security software can change how the firewall behaves).
 
-**The phone test is the proof.** While the sandbox is running, find this PC's address (the IPv4 line of your Wi-Fi or Ethernet):
+**Trying from another device is the proof.** While the sandbox is running, find this PC's address (the IPv4 line of your Wi-Fi or Ethernet):
 
 ```powershell
 ipconfig
 ```
 
-On the phone, on the same Wi-Fi, open `http://THAT-ADDRESS:44321` and `http://THAT-ADDRESS:44330`. Both must fail to load. If either shows anything at all, even an error message in text, stop the sandbox and call for help before storing real keys.
+**From another Windows PC** on the same network (covers all three), put the address in place of `THAT-ADDRESS`:
+
+```powershell
+44321, 44322, 44330 | ForEach-Object { Test-NetConnection -ComputerName THAT-ADDRESS -Port $_ } | Select-Object RemotePort, TcpTestSucceeded
+```
+
+All three must say `False` (the "TCP connect ... failed" warnings are expected). A mistyped address also says `False`, so check it against `ipconfig`.
+
+**From a phone** on the same Wi-Fi, open `http://THAT-ADDRESS:44321` and `http://THAT-ADDRESS:44330`. Both must fail to load. A phone browser cannot test the database port, 44322: with only a phone, that port rests on the firewall settings check and is not proven from outside.
+
+If anything connects, or a page shows anything at all, even an error message in text, stop the sandbox and call for help before storing real keys.
 
 ## Check that the disk is encrypted
 
@@ -291,7 +310,9 @@ manage-bde -status C:
 
 It should say "Protection On". If not: Settings > Privacy & security > Device encryption.
 
-## Lost env file
+## Lost or wrong env file
+
+Setup and start check that the encryption key in `.env.local` can read what the sandbox holds, and stop if it cannot. If only the key is wrong, open the file, put the right key from your password manager on the `CREDENTIAL_ENCRYPTION_KEY=` line, save, and start again.
 
 If `.env.local` is gone but the sandbox still holds keys, setup stops instead of making a new key. Create the file again:
 
