@@ -1,10 +1,12 @@
 import { createCipheriv } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { assertSandboxUrl, isLoopbackUrl } from '../scripts/lib/sandbox-guard.mjs'
 import {
-  canDecrypt, childEnv, chooseEncryptionKey, envFileText, firewallRuleProblem, firewallStateProblem, placeProblem, planProjectImport,
-  projectImportSql, readProjectList, readSettings, sandboxSettings, settingsProblem,
+  SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
+  firewallProblem, oldStackProblem, placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings,
+  settingsProblem,
 } from '../scripts/lib/sandbox.mjs'
 
 const KEY = 'ab'.repeat(32)
@@ -49,48 +51,75 @@ describe('where it may run', () => {
   })
 })
 
-const RULE = `
-Rule Name:                            MC-Sandbox-Block
-----------------------------------------------------------------------
-Enabled:                              Yes
-Direction:                            In
-Profiles:                             Domain,Private,Public
-Grouping:
-LocalIP:                              Any
-RemoteIP:                             Any
-Protocol:                             TCP
-LocalPort:                            44320-44339
-RemotePort:                           Any
-Edge traversal:                       No
-Action:                               Block
-Ok.
-`
-describe('firewall output', () => {
-  it('accepts the real rule, with Windows line ends, split ranges, or beside a useless one', () => {
-    expect(firewallRuleProblem(RULE)).toBeNull()
-    expect(firewallRuleProblem(RULE.replace(/\n/g, '\r\n'))).toBeNull()
-    expect(firewallRuleProblem(RULE.replace('44320-44339', '80,44320-44330,44331-45000'))).toBeNull()
-    expect(firewallRuleProblem(RULE.replace('Yes', 'No') + RULE)).toBeNull()
+const rule = (extra = {}) => ({
+  enabled: 'True', direction: 'Inbound', action: 'Block', profile: 'Any', protocol: 'TCP', localPort: ['44320-44339'], remotePort: ['Any'],
+  localAddress: ['Any'], remoteAddress: ['Any'], program: 'Any', service: 'Any', interfaceType: 'Any', ...extra,
+})
+const profiles = (off?: string) => ['Domain', 'Private', 'Public'].map((name) => ({ name, enabled: name === off ? 'False' : 'True' }))
+const firewall = (rules: object[], off?: string) => JSON.stringify({ rules, profiles: profiles(off) })
+
+describe('firewall settings', () => {
+  it('accepts the rule, split ranges, named profiles, or a good rule beside a useless one', () => {
+    expect(firewallProblem(firewall([rule()]))).toBeNull()
+    expect(firewallProblem(firewall([rule({ profile: 'Domain, Private, Public' })]))).toBeNull()
+    expect(firewallProblem(firewall([rule({ localPort: ['80', '44320-44330', '44331-45000'] })]))).toBeNull()
+    expect(firewallProblem(firewall([rule({ enabled: 'False' }), rule()]))).toBeNull()
   })
   it.each([
-    ['missing', '\nNo rules match the specified criteria.\n', 'missing'],
-    ['empty', '', 'missing'],
-    ['disabled', RULE.replace('Yes', 'No'), 'disabled'],
-    ['allow', RULE.replace('Block\nOk', 'Allow\nOk'), 'does not block'],
-    ['outbound', RULE.replace('In\n', 'Out\n'), 'inbound'],
-    ['one profile', RULE.replace('Domain,Private,Public', 'Private'), 'every network profile'],
-    ['wrong ports', RULE.replace('44320-44339', '44320-44329'), 'does not cover TCP ports'],
-    ['no ports', RULE.replace('44320-44339', ''), 'does not cover TCP ports'],
-    ['UDP', RULE.replace('TCP', 'UDP'), 'does not cover TCP ports'],
-    ['some addresses', RULE.replace('RemoteIP:                             Any', 'RemoteIP:                             LocalSubnet'), 'some addresses'],
-  ])('refuses: %s', (_name, output, reason) => {
-    expect(firewallRuleProblem(output)).toContain(reason)
+    ['disabled', { enabled: 'False' }, 'disabled'],
+    ['allow', { action: 'Allow' }, 'does not block'],
+    ['outbound', { direction: 'Outbound' }, 'inbound'],
+    ['one profile', { profile: 'Private' }, 'every network profile'],
+    ['wrong ports', { localPort: ['44320-44329'] }, 'does not cover TCP ports'],
+    ['no ports', { localPort: [] }, 'does not cover TCP ports'],
+    ['UDP', { protocol: 'UDP' }, 'does not cover TCP ports'],
+    ['some addresses', { remoteAddress: ['LocalSubnet'] }, 'some addresses'],
+    ['one program', { program: 'C:\\made-up.exe' }, 'only one program'],
+    ['one adapter type', { interfaceType: 'Wireless' }, 'only one program'],
+  ])('refuses: %s', (_name, change, reason) => {
+    expect(firewallProblem(firewall([rule(change)]))).toContain(reason)
   })
-  it('needs the firewall itself to be on', () => {
-    const state = (a: string, b: string, c: string) => [a, b, c].map(s => `X Profile Settings: \n---\nState                                 ${s}\n`).join('\n')
-    expect(firewallStateProblem(state('ON', 'ON', 'ON'))).toBeNull()
-    expect(firewallStateProblem(state('ON', 'OFF', 'ON'))).toMatch(/not on/)
-    expect(firewallStateProblem('')).toMatch(/not on/)
+  it('fails closed: no rule, firewall off, or settings it cannot read', () => {
+    expect(firewallProblem(firewall([]))).toContain('missing')
+    expect(firewallProblem(firewall([rule()], 'Private'))).toMatch(/not on/)
+    for (const bad of ['', 'Access is denied.', '{}', 'null']) expect(firewallProblem(bad)).toContain('could not be read')
+  })
+})
+
+describe('Docker engine', () => {
+  it.each(['npipe:////./pipe/docker_engine', 'npipe:////./pipe/dockerDesktopLinuxEngine\r\n', 'unix:///var/run/docker.sock', 'tcp://127.0.0.1:2375', 'tcp://localhost:2375', 'tcp://[::1]:2375'])('accepts %s', (endpoint) => {
+    expect(dockerEndpointProblem(endpoint)).toBeNull()
+  })
+  it.each(['', undefined, 'ssh://someone@made-up-host', 'tcp://192.168.1.9:2375', 'tcp://0.0.0.0:2375', 'tcp://127.0.0.1.made-up.test:2375', 'tcp://127.0.0.1@made-up.test:2375', 'npipe:////made-up-server/pipe/docker_engine', 'unix://made-up-host/x', 'https://made-up.test'])('refuses %s', (endpoint) => {
+    expect(dockerEndpointProblem(endpoint)).toContain('not on this PC')
+  })
+})
+
+describe('Supabase CLI version', () => {
+  it('accepts the tested one, refuses older or unreadable, warns on newer', () => {
+    expect(cliVersion(`${TESTED_CLI}\r\n`)).toEqual({})
+    for (const older of ['2.116.9', '1.200.0']) expect(cliVersion(older).problem).toContain('older than')
+    for (const newer of ['2.117.1', '2.1000.0', '3.8.0']) expect(cliVersion(newer)).toEqual({ warning: expect.stringContaining(newer) })
+    for (const bad of ['', 'not found']) expect(cliVersion(bad).problem).toContain('did not report')
+  })
+})
+
+describe('stack name and stopping', () => {
+  it('is not a folder name, matches the config, and no config sits where the CLI looks', () => {
+    expect(SANDBOX.projectId).not.toBe('mc-sandbox')
+    expect(readFileSync('sandbox/config.toml', 'utf8')).toContain(`project_id = "${SANDBOX.projectId}"`)
+    expect(existsSync('supabase/config.toml')).toBe(false)
+  })
+  it('names the stop command while the old stack is running', () => {
+    expect(oldStackProblem('\n')).toBeNull()
+    expect(oldStackProblem('supabase_db_mc-sandbox\n')).toContain('supabase stop --project-id mc-sandbox\n')
+  })
+  it('treats Ctrl+C as a stop and anything else as a failure', () => {
+    for (const [code, signal, interrupted] of [[0, null, false], [1, null, true], [130, null, false], [0xC000013A, null, false], [null, 'SIGINT', false]] as const) {
+      expect(appExitProblem(code, signal, interrupted)).toBeNull()
+    }
+    expect(appExitProblem(1, null, false)).toContain('exit code 1')
+    expect(appExitProblem(null, 'SIGKILL', false)).toContain('SIGKILL')
   })
 })
 
@@ -148,18 +177,29 @@ describe('project import', () => {
       expect(() => readProjectList(bad)).toThrow()
     }
   })
-  it('replaces rows that are not in the list, and changes nothing the second time', () => {
+  it('reads a list saved with a byte order mark', () => {
+    expect(readProjectList(`\uFEFF${JSON.stringify([project(1)])}`)).toEqual([project(1)])
+  })
+  it('adds and updates, keeping projects that are not in the list', () => {
     const list = [project(1), project(2)]
-    const seeded = project(9, { slug: 'fixture-1' })
-    expect(planProjectImport(list, [seeded], [])).toEqual({ blocked: [], remove: [ID(9)], write: list })
-    expect(planProjectImport(list, list, [ID(1)])).toEqual({ blocked: [], remove: [], write: [] })
+    expect(planProjectImport(list, [project(9)], [])).toEqual({ blocked: [], remove: [], keep: [project(9)], clash: [], write: list })
+    expect(planProjectImport(list, list, [ID(1)])).toEqual({ blocked: [], remove: [], keep: [], clash: [], write: [] })
     expect(planProjectImport(list, [project(1, { name: 'Old' }), project(2)], []).write).toEqual([project(1)])
   })
+  it('removes them only when asked', () => {
+    const seeded = project(9, { slug: 'fixture-1' })
+    expect(planProjectImport([project(1)], [seeded], [], true)).toEqual({ blocked: [], remove: [seeded], keep: [], clash: [], write: [project(1)] })
+  })
+  it('says which kept project takes a listed slug', () => {
+    const seeded = project(9, { slug: 'fixture-1' })
+    expect(planProjectImport([project(1)], [seeded], []).clash).toEqual([seeded])
+  })
   it('names a project that stored keys point at instead of deleting it', () => {
-    expect(planProjectImport([project(1)], [project(9)], [ID(9)]).blocked).toEqual([project(9)])
+    expect(planProjectImport([project(1)], [project(9)], [ID(9)], true).blocked).toEqual([project(9)])
+    expect(planProjectImport([project(1)], [project(9)], [ID(9)]).blocked).toEqual([])
   })
   it('escapes text and runs as one transaction', () => {
-    const sql = projectImportSql({ remove: [ID(9)], write: [project(1, { name: "O'Fixture'; DROP TABLE x; --" })] })
+    const sql = projectImportSql({ remove: [project(9)], write: [project(1, { name: "O'Fixture'; DROP TABLE x; --" })] })
     expect(sql).toContain("O''Fixture''; DROP TABLE x; --")
     expect(sql.startsWith('BEGIN;')).toBe(true)
     expect(sql.trimEnd().endsWith('COMMIT;')).toBe(true)

@@ -2,7 +2,10 @@
 import { createDecipheriv } from 'node:crypto'
 import { isLoopbackUrl } from './sandbox-guard.mjs'
 
-export const SANDBOX = { projectId: 'mc-sandbox', apiPort: 44321, dbPort: 44322, appPort: 44330 }
+// Never a folder name: without a config file the Supabase CLI names a project after its folder, so `supabase db reset`
+// in a config-less folder of the same name would hit this stack.
+export const SANDBOX = { projectId: 'mc-sandbox-local-stack', oldProjectId: 'mc-sandbox', apiPort: 44321, dbPort: 44322, appPort: 44330 }
+export const TESTED_CLI = '2.117.0'
 export const OWNER_EMAIL = 'owner@sandbox.local'
 export const RULE_NAME = 'MC-Sandbox-Block'
 const PORTS = [44320, 44339]
@@ -20,39 +23,90 @@ export function placeProblem({ cwd, top, gitDir, commonDir }) {
   return null
 }
 
-function coversPorts(text) {
-  const ranges = text.split(',').map((part) => part.trim().split('-').map(Number))
+function coversPorts(parts) {
+  const ranges = parts.map((part) => String(part).trim().split('-').map(Number))
   for (let port = PORTS[0]; port <= PORTS[1]; port++) {
     if (!ranges.some(([from, to = from]) => port >= from && port <= to)) return false
   }
   return true
 }
 
-/** Reads `netsh advfirewall firewall show rule name=...` output. One fully matching rule is enough: a block beats any allow. */
-export function firewallRuleProblem(output) {
-  const rules = output.split(/^Rule Name:/m).slice(1).map((block) =>
-    Object.fromEntries(block.split('\n').flatMap((line) => {
-      const m = /^([A-Za-z ]+):\s+(.*?)\s*$/.exec(line)
-      return m ? [[m[1], m[2]]] : []
-    })))
-  if (!rules.length) return 'the rule is missing'
-  const problems = rules.map((r) => {
-    const profiles = (r.Profiles ?? '').split(',').map((p) => p.trim())
-    if (r.Enabled !== 'Yes') return 'the rule is disabled'
-    if (r.Action !== 'Block') return 'the rule does not block'
-    if (r.Direction !== 'In') return 'the rule is not for inbound traffic'
-    if (!['Domain', 'Private', 'Public'].every((p) => profiles.includes(p))) return 'the rule does not cover every network profile'
-    if (r.Protocol !== 'TCP' || !coversPorts(r.LocalPort ?? '')) return `the rule does not cover TCP ports ${PORTS.join('-')}`
-    if (r.LocalIP !== 'Any' || r.RemoteIP !== 'Any' || r.RemotePort !== 'Any') return 'the rule covers only some addresses'
+// Asked of Windows as data: the enum names and 'Any' are the same in every Windows language, unlike netsh's text.
+// Readable without administrator rights. Single quotes only, so it survives being passed as one argument.
+export const FIREWALL_QUERY = [
+  `$ErrorActionPreference='Stop'`,
+  `$rules=@(Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object { $_.DisplayName -eq '${RULE_NAME}' } | ForEach-Object {`
+  + ` $p=$_ | Get-NetFirewallPortFilter; $a=$_ | Get-NetFirewallAddressFilter;`
+  + ` @{ enabled=[string]$_.Enabled; direction=[string]$_.Direction; action=[string]$_.Action; profile=[string]$_.Profile;`
+  + ` protocol=[string]$p.Protocol; localPort=@($p.LocalPort); remotePort=@($p.RemotePort);`
+  + ` localAddress=@($a.LocalAddress); remoteAddress=@($a.RemoteAddress);`
+  + ` program=[string]($_ | Get-NetFirewallApplicationFilter).Program; service=[string]($_ | Get-NetFirewallServiceFilter).Service;`
+  + ` interfaceType=[string]($_ | Get-NetFirewallInterfaceTypeFilter).InterfaceType } })`,
+  `$profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { @{ name=[string]$_.Name; enabled=[string]$_.Enabled } })`,
+  `ConvertTo-Json -Compress -Depth 4 @{ rules=$rules; profiles=$profiles }`,
+].join('; ')
+
+/**
+ * Reads the output of FIREWALL_QUERY. One fully matching rule is enough: a block beats any allow.
+ * It checks settings only. That other devices really cannot connect is shown by trying from one.
+ */
+export function firewallProblem(output) {
+  let data
+  try {
+    data = JSON.parse(output)
+  } catch {
+    data = null
+  }
+  if (!Array.isArray(data?.rules) || !Array.isArray(data?.profiles)) return 'its settings could not be read, so nothing can be assumed'
+  const on = new Set(data.profiles.filter((p) => p.enabled === 'True').map((p) => p.name))
+  if (!['Domain', 'Private', 'Public'].every((name) => on.has(name))) return 'Windows Firewall is not on for every network profile'
+  if (!data.rules.length) return 'the rule is missing'
+  const any = (list) => [list].flat().join() === 'Any'
+  const problems = data.rules.map((r) => {
+    const profiles = String(r.profile).split(',').map((p) => p.trim())
+    if (r.enabled !== 'True') return 'the rule is disabled'
+    if (r.action !== 'Block') return 'the rule does not block'
+    if (r.direction !== 'Inbound') return 'the rule is not for inbound traffic'
+    if (!profiles.includes('Any') && !['Domain', 'Private', 'Public'].every((p) => profiles.includes(p))) return 'the rule does not cover every network profile'
+    if (r.protocol !== 'TCP' || !coversPorts([r.localPort ?? []].flat())) return `the rule does not cover TCP ports ${PORTS.join('-')}`
+    if (![r.localAddress, r.remoteAddress, r.remotePort].every(any)) return 'the rule covers only some addresses'
+    if (![r.program, r.service, r.interfaceType].every(any)) return 'the rule covers only one program, service or network adapter type'
     return null
   })
   return problems.includes(null) ? null : problems[0]
 }
 
-/** Reads `netsh advfirewall show allprofiles state` output: a rule does nothing while the firewall is off. */
-export function firewallStateProblem(output) {
-  const states = [...output.matchAll(/^State\s+(\S+)/gm)].map((m) => m[1])
-  return states.length === 3 && states.every((s) => s === 'ON') ? null : 'Windows Firewall is not on for every network profile'
+/** Only a Docker engine on this PC: a remote one would receive the real keys, and the firewall check would mean nothing. */
+export function dockerEndpointProblem(endpoint) {
+  const value = String(endpoint ?? '').trim()
+  const local = /^npipe:\/{4}\.\/pipe\/[^/\\]+$/i.test(value) || /^unix:\/\/\/[^/]/.test(value)
+    || /^tcp:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/i.test(value)
+  return local ? null : 'Docker is pointed at an engine that is not on this PC. Unset DOCKER_HOST and DOCKER_CONTEXT, then run: docker context use desktop-linux'
+}
+
+/** `supabase --version` against the tested one: older is refused, anything newer only warned about. */
+export function cliVersion(output) {
+  const found = /^v?(\d+)\.(\d+)\.(\d+)\s*$/m.exec(String(output ?? ''))
+  if (!found) return { problem: `The Supabase CLI did not report its version. Version ${TESTED_CLI} or newer is needed.` }
+  const version = found.slice(1).map(Number)
+  const text = version.join('.')
+  const tested = TESTED_CLI.split('.').map(Number)
+  const at = tested.findIndex((part, i) => part !== version[i])
+  if (at === -1) return {}
+  if (version[at] < tested[at]) return { problem: `Supabase CLI ${text} is older than ${TESTED_CLI}, the oldest the sandbox was tested with. Update it first.` }
+  return { warning: `Note: Supabase CLI ${text} is installed; the sandbox was tested with ${TESTED_CLI}.` }
+}
+
+/** Running containers of the stack's old name hold the same ports. */
+export function oldStackProblem(containerNames) {
+  if (!containerNames.trim()) return null
+  return `The old sandbox database is still running and holds the ports. Stop it (its data is kept), then run this again:\n\n  supabase stop --project-id ${SANDBOX.oldProjectId}\n`
+}
+
+/** Ctrl+C is how the app is meant to be stopped; anything else that is not 0 is a failure. */
+export function appExitProblem(code, signal, interrupted) {
+  if (interrupted || code === 0 || code === 130 || code === 0xC000013A || signal === 'SIGINT') return null
+  return `The app stopped with an error (${signal ?? `exit code ${code}`}). The messages above say why. The database is still running and the data is safe.`
 }
 
 const ENV_ALLOWED = new Set([
@@ -139,7 +193,7 @@ const STAGES = ['idea', 'spec', 'build', 'ship', 'scale', 'kill']
 export function readProjectList(text) {
   let list
   try {
-    list = JSON.parse(text)
+    list = JSON.parse(text.replace(/^\uFEFF/, '')) // Windows PowerShell saves UTF-8 with a byte order mark
   } catch {
     throw new Error('The project list is not valid JSON.')
   }
@@ -157,14 +211,21 @@ export function readProjectList(text) {
   return rows
 }
 
-/** Makes the projects table match the list. A project that stored keys point at is never deleted. */
-export function planProjectImport(list, current, projectIdsWithKeys) {
+/**
+ * Adds and updates from the list. Projects that are not in it are kept unless `removeMissing`,
+ * and one that stored keys point at is never deleted.
+ */
+export function planProjectImport(list, current, projectIdsWithKeys, removeMissing = false) {
   const wanted = new Set(list.map((p) => p.id))
   const byId = new Map(current.map((p) => [p.id, p]))
   const extra = current.filter((p) => !wanted.has(p.id))
+  const slugs = new Set(list.map((p) => p.slug))
   return {
-    blocked: extra.filter((p) => projectIdsWithKeys.includes(p.id)),
-    remove: extra.map((p) => p.id),
+    blocked: removeMissing ? extra.filter((p) => projectIdsWithKeys.includes(p.id)) : [],
+    remove: removeMissing ? extra : [],
+    keep: removeMissing ? [] : extra,
+    // A kept project with a listed slug would make the database refuse the whole import.
+    clash: removeMissing ? [] : extra.filter((p) => slugs.has(p.slug)),
     write: list.filter((p) => {
       const old = byId.get(p.id)
       return !old || FIELDS.some((f) => old[f] !== p[f])
@@ -176,7 +237,7 @@ const literal = (text) => `'${text.replace(/'/g, "''")}'`
 
 /** One transaction. It checks for stored keys again itself, so nothing can slip in after the plan was made. */
 export function projectImportSql({ remove, write }) {
-  const ids = `(SELECT jsonb_array_elements_text(${literal(JSON.stringify(remove))}::jsonb)::uuid)`
+  const ids = `(SELECT jsonb_array_elements_text(${literal(JSON.stringify(remove.map((p) => p.id)))}::jsonb)::uuid)`
   const set = FIELDS.slice(1).map((f) => `${f} = excluded.${f}`).join(', ')
   return `BEGIN;
 LOCK TABLE credentials, projects IN SHARE ROW EXCLUSIVE MODE;

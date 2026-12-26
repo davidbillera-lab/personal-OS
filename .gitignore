@@ -100,3 +100,6 @@ rig-boot.log
 
 # Local agent configs that hold credentials
 .codex/
+
+# Supabase CLI folder generated for the sandbox
+sandbox/work/

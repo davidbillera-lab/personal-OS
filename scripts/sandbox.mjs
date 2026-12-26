@@ -2,14 +2,16 @@
 // `supabase start` and `supabase status` print keys: their output is captured and never shown as it is.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { createClient } from '@supabase/supabase-js'
 import {
-  ADD_RULE, OWNER_EMAIL, RULE_NAME, SANDBOX, canDecrypt, childEnv, chooseEncryptionKey, envFileText, firewallRuleProblem,
-  firewallStateProblem, placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings, settingsProblem,
+  ADD_RULE, FIREWALL_QUERY, OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion,
+  dockerEndpointProblem, envFileText, firewallProblem, oldStackProblem, placeProblem, planProjectImport, projectImportSql, readProjectList,
+  readSettings, sandboxSettings, settingsProblem,
 } from './lib/sandbox.mjs'
 
 const MIN_PASSWORD = 10
@@ -31,13 +33,25 @@ function supabase(root, args) {
   return result.stdout
 }
 
-export function startStack(root) {
-  supabase(root, ['start'])
-  supabase(root, ['migration', 'up', '--local']) // `start` applies migrations only to a brand new database
+/**
+ * The Supabase CLI's own work folder, generated (and gitignored) so that no checkout has a config an ordinary
+ * `supabase` command would pick up. Migrations are copied fresh: one that was removed must not linger.
+ */
+export function prepareWorkdir(root, work = join(root, 'sandbox', 'work')) {
+  const migrations = join(work, 'supabase', 'migrations')
+  rmSync(migrations, { recursive: true, force: true })
+  cpSync(join(root, 'supabase', 'migrations'), migrations, { recursive: true })
+  copyFileSync(join(root, 'sandbox', 'config.toml'), join(work, 'supabase', 'config.toml'))
+  return work
 }
 
-export function stackKeys(root) {
-  const s = readSettings(supabase(root, ['status', '-o', 'env']))
+export function startStack(work) {
+  supabase(work, ['start'])
+  supabase(work, ['migration', 'up', '--local']) // `start` applies migrations only to a brand new database
+}
+
+export function stackKeys(work) {
+  const s = readSettings(supabase(work, ['status', '-o', 'env']))
   if (!s.API_URL || !s.ANON_KEY || !s.SERVICE_ROLE_KEY) throw new Error('The local Supabase did not report its settings.')
   return { url: s.API_URL, anonKey: s.ANON_KEY, serverKey: s.SERVICE_ROLE_KEY }
 }
@@ -51,15 +65,21 @@ export function query(projectId, sql) {
 
 const queryJson = (projectId, sql) => JSON.parse(query(projectId, `SELECT coalesce(jsonb_agg(t), '[]'::jsonb) FROM (${sql}) t`))
 
-export function importProjects(projectId, list) {
+/** `confirm` is asked before anything listed by `removeMissing` is deleted. */
+export async function importProjects(projectId, list, { removeMissing = false, confirm = async () => false } = {}) {
   const current = queryJson(projectId, 'SELECT id, name, slug, tier, protected, stage FROM projects')
   const withKeys = queryJson(projectId, 'SELECT DISTINCT project_id AS id FROM credentials WHERE project_id IS NOT NULL').map((r) => r.id)
-  const plan = planProjectImport(list, current, withKeys)
+  const plan = planProjectImport(list, current, withKeys, removeMissing)
+  const names = (rows) => rows.map((p) => p.name)
   if (plan.blocked.length) {
-    throw new Error(`Stored keys belong to projects that are not in the list: ${plan.blocked.map((p) => p.name).join(', ')}. Nothing was changed. Use a list that includes them, or delete those keys first.`)
+    throw new Error(`Stored keys belong to projects that are not in the list: ${names(plan.blocked).join(', ')}. No project was changed. Use a list that includes them, or delete those keys first.`)
   }
+  if (plan.clash.length) {
+    throw new Error(`These projects are not in the list but use the same short name (slug) as one that is: ${names(plan.clash).join(', ')}. No project was changed. Run setup with --remove-missing to replace them.`)
+  }
+  if (plan.remove.length && !await confirm(names(plan.remove))) throw new Error('Nothing was removed, and no project was changed.')
   if (plan.remove.length || plan.write.length) query(projectId, projectImportSql(plan))
-  return { removed: plan.remove.length, written: plan.write.length, total: list.length }
+  return { removed: names(plan.remove), kept: names(plan.keep), written: plan.write.length, total: list.length }
 }
 
 /** Creates the login, or changes its password when one is given. Returns its id. */
@@ -73,7 +93,7 @@ export async function saveOwner(projectId, { url, serverKey }, password) {
   return data.user.id
 }
 
-const ownerId = (projectId) => query(projectId, `SELECT id FROM auth.users WHERE email = '${OWNER_EMAIL}'`)
+export const ownerId = (projectId) =>query(projectId, `SELECT id FROM auth.users WHERE email = '${OWNER_EMAIL}'`)
 
 function askHidden(question) {
   if (!process.stdin.isTTY) throw new Error('Run this in a normal terminal window so the password can be typed.')
@@ -126,9 +146,48 @@ function checkPlace(root) {
   if (problem) throw new Error(`${problem} Nothing was done.`)
 }
 
-function checkFirewall() {
-  const rule = run('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${RULE_NAME}`]).stdout ?? ''
-  const problem = firewallRuleProblem(rule) ?? firewallStateProblem(run('netsh', ['advfirewall', 'show', 'allprofiles', 'state']).stdout ?? '')
+export function checkCli() {
+  const result = run('supabase', ['--version'], { timeout: 60_000 })
+  const { problem, warning } = cliVersion(result.status === 0 ? result.stdout : '')
+  if (problem) throw new Error(problem)
+  if (warning) console.log(warning)
+}
+
+export function checkDocker() {
+  const context = run('docker', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], { timeout: 60_000 })
+  if (context.status !== 0) throw new Error('Docker did not answer. Install or repair Docker Desktop, then run this again.')
+  // Both, whichever of the two Docker would let win.
+  const endpoints = [context.stdout, ...(process.env.DOCKER_HOST ? [process.env.DOCKER_HOST] : [])]
+  const problem = endpoints.map(dockerEndpointProblem).find(Boolean)
+  if (problem) throw new Error(problem)
+}
+
+function checkOldStack() {
+  const result = run('docker', ['ps', '--filter', `label=com.supabase.cli.project=${SANDBOX.oldProjectId}`, '--format', '{{.Names}}'], { timeout: 60_000 })
+  if (result.status !== 0) throw new Error('Docker is not running. Start Docker Desktop, then run this again.')
+  const problem = oldStackProblem(result.stdout)
+  if (problem) throw new Error(problem)
+}
+
+async function confirmRemoval(names) {
+  console.log(`\nThese projects are not in the list and would be DELETED from the sandbox:\n${names.map((n) => `  ${n}`).join('\n')}`)
+  if (!process.stdin.isTTY) throw new Error('Run this in a normal terminal window so the removal can be confirmed.')
+  const prompt = createInterface({ input: process.stdin, output: process.stdout })
+  // Without this, Ctrl+C leaves the question hanging and the steps already done are never reported.
+  const stopped = new AbortController()
+  prompt.on('SIGINT', () => stopped.abort())
+  try {
+    return await prompt.question('Type REMOVE to delete them, or press Enter to stop: ', { signal: stopped.signal }) === 'REMOVE'
+  } catch {
+    return false
+  } finally {
+    prompt.close()
+  }
+}
+
+export function checkFirewall() {
+  const result = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', FIREWALL_QUERY], { timeout: 120_000 })
+  const problem = firewallProblem(result.status === 0 ? result.stdout : '')
   if (problem) {
     throw new Error(`Firewall check failed: ${problem}. Without it other devices on your network could reach the sandbox.\n` +
       `Open PowerShell as administrator. If a rule named ${RULE_NAME} already exists, delete it first, then add it:\n\n` +
@@ -139,32 +198,45 @@ function checkFirewall() {
 const envPath = (root) => join(root, '.env.local')
 const readEnvFile = (root) => (existsSync(envPath(root)) ? readFileSync(envPath(root), 'utf8') : null)
 
-async function setup(root, listPath) {
+async function setup(root, listPath, removeMissing) {
   if (!listPath) throw new Error('Give the path of the project list: npm run sandbox:setup <path to the .json file>')
   const list = readProjectList(readFileSync(resolve(listPath), 'utf8'))
   const existing = readEnvFile(root)
   chooseEncryptionKey(existing, 0, () => '') // refuses a file that is not ours before anything starts
 
-  console.log('Starting the local Supabase. The first time takes several minutes.')
-  startStack(root)
-  const stored = Number(query(SANDBOX.projectId, 'SELECT count(*) FROM credentials'))
-  const encryptionKey = chooseEncryptionKey(existing, stored, () => randomBytes(32).toString('hex'))
-  if (stored && !canDecrypt(query(SANDBOX.projectId, 'SELECT value FROM credentials ORDER BY created_at LIMIT 1'), encryptionKey)) {
-    throw new Error('The encryption key in the env file cannot read the keys stored in the sandbox. Restore the right one from your password manager. Nothing was changed.')
+  const done = []
+  try {
+    console.log('Starting the local Supabase. The first time takes several minutes.')
+    const work = prepareWorkdir(root)
+    startStack(work)
+    done.push('the local database was started and brought up to date')
+    const stored = Number(query(SANDBOX.projectId, 'SELECT count(*) FROM credentials'))
+    const encryptionKey = chooseEncryptionKey(existing, stored, () => randomBytes(32).toString('hex'))
+    if (stored && !canDecrypt(query(SANDBOX.projectId, 'SELECT value FROM credentials ORDER BY created_at LIMIT 1'), encryptionKey)) {
+      throw new Error('The encryption key in the env file cannot read the keys stored in the sandbox. Restore the right one from your password manager.')
+    }
+
+    // With no login and no keys, nobody can have made a project here: what is there came with the database.
+    const fresh = !stored && !ownerId(SANDBOX.projectId)
+    const result = await importProjects(SANDBOX.projectId, list, { removeMissing: removeMissing || fresh, confirm: fresh ? async () => true : confirmRemoval })
+    done.push('the project list was loaded')
+    console.log(`Projects: ${result.total} in the list, ${result.written} added or changed.`)
+    if (result.removed.length) console.log(`Removed${fresh ? ' (placeholders that came with the new database)' : ''}: ${result.removed.join(', ')}`)
+    if (result.kept.length) console.log(`Kept, though not in the list: ${result.kept.join(', ')}. To delete them, run setup again with --remove-missing.`)
+
+    const keys = stackKeys(work)
+    const id = ownerId(SANDBOX.projectId)
+    const password = await askPassword(Boolean(id))
+    const owner = password ? await saveOwner(SANDBOX.projectId, keys, password) : id
+    if (password) done.push('the login was saved')
+
+    // Written beside it and renamed, so a crash cannot leave a half-written file without its key.
+    const draft = join(root, '.env.sandbox-draft.local')
+    writeFileSync(draft, envFileText(sandboxSettings({ ...keys, encryptionKey, ownerId: owner })), { mode: 0o600 })
+    renameSync(draft, envPath(root))
+  } catch (err) {
+    throw new Error(`${err.message}\n\nSetup did not finish. Already done: ${done.join('; ') || 'nothing'}. The env file was not written. Running setup again is safe.`)
   }
-
-  const result = importProjects(SANDBOX.projectId, list)
-  console.log(`Projects: ${result.total} in the list, ${result.written} added or changed, ${result.removed} removed.`)
-
-  const keys = stackKeys(root)
-  const id = ownerId(SANDBOX.projectId)
-  const password = await askPassword(Boolean(id))
-  const owner = password ? await saveOwner(SANDBOX.projectId, keys, password) : id
-
-  // Written beside it and renamed, so a crash cannot leave a half-written file without its key.
-  const draft = join(root, '.env.sandbox-draft.local')
-  writeFileSync(draft, envFileText(sandboxSettings({ ...keys, encryptionKey, ownerId: owner })), { mode: 0o600 })
-  renameSync(draft, envPath(root))
   console.log(`Setup is done. Sign in as ${OWNER_EMAIL}.\nBack up the encryption key now: see "Back up the encryption key" in docs/runbooks/sandbox.md.`)
 }
 
@@ -175,7 +247,7 @@ const portAnswers = (port) => new Promise((done) => {
 })
 
 const next = (root, args, env) => spawn(process.execPath, [join(root, 'node_modules', 'next', 'dist', 'bin', 'next'), ...args], { cwd: root, env, stdio: 'inherit' })
-const finished = (child) => new Promise((done, fail) => child.once('error', fail).once('close', done))
+const finished = (child) => new Promise((done, fail) => child.once('error', fail).once('close', (code, signal) => done({ code, signal })))
 
 // A build has the Supabase URL and public key inside it, so it is only good for the same commit AND the same settings.
 function buildId(root, settings) {
@@ -196,7 +268,10 @@ async function start(root) {
   if (other) throw new Error(`Remove ${other} from this folder: the sandbox uses only the file that setup writes.`)
 
   console.log('Starting the local Supabase.')
-  startStack(root)
+  startStack(prepareWorkdir(root))
+  if (ownerId(SANDBOX.projectId) !== settings.MC_OWNER_USER_ID) {
+    throw new Error('The env file and the sandbox database do not belong together (the database has no such login). Run npm run sandbox:setup again: it keeps the encryption key.')
+  }
   for (const port of [SANDBOX.apiPort, SANDBOX.dbPort]) {
     if (!await portAnswers(port)) throw new Error(`The local Supabase does not answer on port ${port}.`)
   }
@@ -207,26 +282,34 @@ async function start(root) {
   if (!id || !existsSync(marker) || readFileSync(marker, 'utf8') !== id) {
     console.log('Building the app. This takes a few minutes.')
     rmSync(marker, { force: true }) // a build that fails half way must not pass for the old one
-    if (await finished(next(root, ['build'], env)) !== 0) throw new Error('The build failed.')
+    if ((await finished(next(root, ['build'], env))).code !== 0) throw new Error('The build failed.')
     if (id) writeFileSync(marker, id)
   }
 
   console.log(`\nSandbox: http://127.0.0.1:${SANDBOX.appPort}\nPress Ctrl+C to stop the app. Stored keys stay.\n`)
-  process.on('SIGINT', () => {}) // the app gets Ctrl+C too; wait for it to close
-  await finished(next(root, ['start', '-H', '127.0.0.1', '-p', String(SANDBOX.appPort)], env))
+  let interrupted = false
+  process.on('SIGINT', () => { interrupted = true }) // the app gets Ctrl+C too; wait for it to close
+  const { code, signal } = await finished(next(root, ['start', '-H', '127.0.0.1', '-p', String(SANDBOX.appPort)], env))
+  const failure = appExitProblem(code, signal, interrupted)
+  if (failure) throw new Error(failure)
   console.log('The app has stopped. The local Supabase is still running: npm run sandbox:stop stops it and keeps the data.')
 }
 
-async function main([command, arg]) {
+async function main([command, ...args]) {
   const root = fileURLToPath(new URL('..', import.meta.url)).replace(/[\\/]$/, '')
   if (!['setup', 'start', 'stop'].includes(command)) throw new Error('Use: npm run sandbox:setup, sandbox:start or sandbox:stop')
+  const unknown = args.find((a) => a.startsWith('-') && !(command === 'setup' && a === '--remove-missing'))
+  if (unknown) throw new Error(`Unknown option ${unknown}. Nothing was done.`)
   checkPlace(root)
   if (command === 'stop') {
-    supabase(root, ['stop'])
+    supabase(prepareWorkdir(root), ['stop'])
     return console.log('The sandbox has stopped. Its data is kept.')
   }
+  checkCli()
+  checkDocker()
+  checkOldStack()
   checkFirewall()
-  await (command === 'setup' ? setup(root, arg) : start(root))
+  await (command === 'setup' ? setup(root, args.find((a) => !a.startsWith('-')), args.includes('--remove-missing')) : start(root))
 }
 
 if (process.argv[1] && realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url))) {

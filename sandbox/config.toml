@@ -1,8 +1,10 @@
-# LOCAL SANDBOX ONLY (docs/runbooks/sandbox.md). Never run `supabase config push`: it would apply these settings to the
-# live project. Every checkout of this repo names the same local stack, so `supabase db reset` or `supabase stop --no-backup`
-# in ANY of them erases the sandbox and the keys in it. Ports 44320-44339 are blocked from the network by the Windows Firewall rule MC-Sandbox-Block, because
-# Docker Desktop publishes them on every interface. Keep every port inside that range.
-project_id = "mc-sandbox"
+# LOCAL SANDBOX ONLY (docs/runbooks/sandbox.md). Not in a `supabase/` folder on purpose: scripts/sandbox.mjs copies it
+# into sandbox/work/ before using it, so ordinary `supabase` commands in a checkout never see it.
+# Never run `supabase config push` with it: it would apply these settings to the live project.
+# Ports 44320-44339 are blocked from the network by the Windows Firewall rule MC-Sandbox-Block, because Docker Desktop
+# publishes them on every interface. Keep every port inside that range.
+# Keep project_id different from any folder name: a `supabase` command in a folder without a config uses the folder's name.
+project_id = "mc-sandbox-local-stack"
 
 [api]
 enabled = true
@@ -56,7 +58,3 @@ port = 44327
 [edge_runtime]
 enabled = false
 inspector_port = 44328
-
-# Not a sandbox setting: `supabase functions deploy` reads this. The function checks its own bearer token.
-[functions.ebay-sold-comps]
-verify_jwt = false
