@@ -2,6 +2,7 @@
 // Every message thrown here is safe to show: no values, no raw database text, no other project.
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const LOOKUP_COLUMNS = 'id, key_name, value, environment, is_mcp_accessible, is_default, tier, project_id'
 
 const given = (v) => (v === undefined || v === null || v === '' ? undefined : v)
 
@@ -20,30 +21,30 @@ function oneOf(value, allowed) {
 
 const labels = (rows) => [...new Set(rows.map((r) => r.environment ?? 'unlabeled'))].sort().join(', ')
 
-/** @returns {Promise<{ value: string, environment: string | null }>} the chosen row; value is still encrypted */
+/** @returns {Promise<{ id: string, key_name: string, project_id: string | null, value: string, environment: string | null }>} the chosen row; value is still encrypted */
 export async function resolveCredential(supabase, { key_name, project_id, environment }) {
   if (typeof key_name !== 'string' || !key_name) throw new Error('key_name is required')
   const pid = projectId(project_id)
   const env = oneOf(environment, ['development', 'live'])
 
-  const { data, error } = await supabase
-    .from('credentials')
-    .select('value, environment, is_mcp_accessible, is_default, tier, project_id')
-    .eq('key_name', key_name)
-  if (error || !data) throw new Error(`Credential lookup failed for ${key_name}: database error`)
+  // Only the rows that can answer: never every project's copy of the name (those can pass the row cap).
+  const fetchRows = async (column, value) => {
+    const { data, error } = await supabase.from('credentials').select(LOOKUP_COLUMNS).eq('key_name', key_name).eq(column, value)
+    if (error || !data) throw new Error(`Credential lookup failed for ${key_name}: database error`)
+    return data
+  }
 
-  const row = choose(data, key_name, pid, env)
+  let row = !pid && !env ? (await fetchRows('is_default', true))[0] : undefined
+  if (!row) {
+    const rows = [...(await fetchRows('tier', 'global')), ...(pid ? await fetchRows('project_id', pid) : [])]
+    row = choose(rows, key_name, pid, env)
+  }
   // Checked after choosing: a blocked row is refused, never swapped for another.
   if (row.is_mcp_accessible !== true) throw new Error(`Credential ${key_name} is not MCP-accessible`)
   return row
 }
 
 function choose(rows, key_name, pid, env) {
-  if (!pid && !env) {
-    const preset = rows.find((r) => r.is_default === true)
-    if (preset) return preset
-  }
-
   const global = rows.filter((r) => r.tier === 'global')
   const sets = pid ? [rows.filter((r) => r.project_id === pid), global] : [global]
   const where = pid ? 'this project or global' : 'global'
@@ -69,15 +70,18 @@ function choose(rows, key_name, pid, env) {
 /**
  * Stores an already-encrypted value with agent access off. It becomes the name-only default only if
  * nothing answers that name yet: no default, and no global row (which name-only lookups fall back to).
- * @returns {Promise<{ id: string, name: string }>}
+ * @returns {Promise<{ id: string, name: string, key_name: string, project_id: string | null, environment: string | null }>}
  */
 export async function captureCredential(supabase, { name, encryptedValue, description, project_id, environment }) {
   const pid = projectId(project_id) ?? null
   const env = oneOf(environment, ['development', 'live', 'both']) ?? null
   const key_name = name.toUpperCase().replace(/\s+/g, '_')
 
-  const current = await supabase.from('credentials').select('is_default, tier').eq('key_name', key_name)
-  if (current.error || !current.data) throw new Error(`Could not store ${key_name}: database error`)
+  const rowsWhere = async (column, value) => {
+    const found = await supabase.from('credentials').select('environment').eq('key_name', key_name).eq(column, value)
+    if (found.error || !found.data) throw new Error(`Could not store ${key_name}: database error`)
+    return found.data
+  }
 
   const insert = (is_default) =>
     supabase
@@ -97,15 +101,19 @@ export async function captureCredential(supabase, { name, encryptedValue, descri
       .select('id, name')
       .single()
 
-  const first = !current.data.some((r) => r.is_default || r.tier === 'global')
+  const first = !(await rowsWhere('is_default', true)).length && !(await rowsWhere('tier', 'global')).length
   let { data, error } = await insert(first)
   // Another capture may have taken the default between the check and the insert: retry once without it.
   if (first && error?.code === '23505') ({ data, error } = await insert(false))
 
   if (error?.code === '23505') {
-    throw new Error(`${key_name} is already stored for this ${pid ? 'project' : 'global scope'} and environment (${env ?? 'unlabeled'})`)
+    // Until migration 042 a name can be stored only once anywhere. Tell that apart by the rows, not the constraint.
+    const mine = await (pid ? rowsWhere('project_id', pid) : rowsWhere('tier', 'global'))
+    throw new Error(mine.some((r) => (r.environment ?? null) === env)
+      ? `${key_name} is already stored for this ${pid ? 'project' : 'global scope'} and environment (${env ?? 'unlabeled'})`
+      : `${key_name} is already stored under another project or environment, and the database cannot hold a second copy of a name until its upgrade is finished. Nothing was saved.`)
   }
   if (error?.code === '23503') throw new Error('Project not found')
   if (error || !data) throw new Error(`Could not store ${key_name}: database error`)
-  return data
+  return { ...data, key_name, project_id: pid, environment: env }
 }

@@ -4,6 +4,7 @@ import { fetchGitHubDiff } from '@/lib/github'
 import { runCodexQCCore, rerunCodexQCCore } from '@/lib/codex-qc'
 import { captureToVault } from '@/lib/vault'
 import { captureCredential, resolveCredential } from '@/scripts/lib/credential-lookup.mjs'
+import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
 import { buildPlanReadyMessage } from '@/lib/alerts/plan-ready'
 import { MC_SUBMIT_PLAN_MAX_LENGTH, validatePlanArg, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import {
@@ -854,10 +855,7 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
     const { key_name, agent_name, project_id, environment } = args
     const row = await resolveCredential(supabase, { key_name, project_id, environment })
 
-    await supabase.from('credential_access_log').insert({
-      key_name,
-      accessed_by: agent_name ?? 'mcp',
-    })
+    await writeLog(supabase, [logEntry('read', actor, row, agent_name)])
 
     const value = decrypt(row.value)
     return JSON.stringify({ key_name, value, environment: row.environment })
@@ -1097,12 +1095,13 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
   }
 
   if (name === 'mc_capture_credential') {
-    const { name: credName, value, description, project_id, environment } = args
+    const { name: credName, value, description, project_id, environment, agent_name } = args
     if (!credName || !value) throw new Error('name and value are required')
 
     const data = await captureCredential(supabase, {
       name: credName, encryptedValue: encrypt(value), description, project_id, environment,
     })
+    await writeLog(supabase, [logEntry('capture', actor, data, agent_name)])
 
     return JSON.stringify({ id: data.id, name: data.name })
   }

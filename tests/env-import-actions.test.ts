@@ -9,9 +9,15 @@ const state = vi.hoisted(() => {
     tables: {} as Record<string, Row[]>,
     fail: {} as Record<string, { code?: string; message: string }>, // 'table.operation'
     writes: [] as string[],
+    selects: [] as string[], // 'table:columns'
+    oldRule: false, // the global UNIQUE (key_name) that stands until migration 042
     seq: 0,
+    beforeRpc: null as null | (() => void), // another writer getting in between the read and the write
   }
 })
+
+// A row version as the database writes it; every change gets a new one (the trigger of migration 041).
+const stamp = () => `2026-02-01T00:00:00.${String(++state.seq).padStart(6, '0')}+00:00`
 
 // The unique indexes of migration 040.
 function uniqueViolation(rows: Row[]): boolean {
@@ -22,6 +28,7 @@ function uniqueViolation(rows: Row[]): boolean {
       r.project_id ? `p|${r.project_id}|${r.key_name}|${env}` : null,
       r.tier === 'global' ? `g|${r.key_name}|${env}` : null,
       r.is_default ? `d|${r.key_name}` : null,
+      state.oldRule ? `old|${r.key_name}` : null,
     ]
     for (const k of keys) {
       if (k === null) continue
@@ -30,6 +37,44 @@ function uniqueViolation(rows: Row[]): boolean {
     }
   }
   return false
+}
+
+const duplicate = { code: '23505', message: 'duplicate key value violates unique constraint' }
+const changed = { code: 'MC001', message: 'credential save refused' }
+
+// The three functions of migration 041. Their real behaviour is tested in credentials-migration-pg.
+async function rpc(name: string, args: Record<string, never>) {
+  if (name === 'latest_credential_categories') {
+    const data = new Map<unknown, Row>()
+    const newest = [...(state.tables.credentials ?? [])].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+    for (const r of newest) {
+      if ((args.p_names as string[]).includes(r.key_name as string) && r.category && !data.has(r.key_name)) data.set(r.key_name, r)
+    }
+    return { data: [...data.values()], error: state.fail['rpc.' + name] ?? null }
+  }
+  state.beforeRpc?.()
+  if (state.fail['rpc.' + name]) return { data: null, error: state.fail['rpc.' + name] }
+  state.writes.push('rpc.' + name)
+  let next = state.tables.credentials.map(r => ({ ...r }))
+  const current = (v: Row) => next.find(r => r.id === v.id && r.updated_at === v.updated_at)
+  if (name === 'make_default_credential') {
+    const target = current({ id: args.p_id, updated_at: args.p_updated_at })
+    if (!target) return { data: null, error: changed }
+    for (const r of next) {
+      if (r.key_name === target.key_name && r.is_default !== (r === target)) Object.assign(r, { is_default: r === target, updated_at: stamp() })
+    }
+  } else {
+    for (const c of args.p_checks as Row[]) if (!current(c)) return { data: null, error: changed }
+    for (const u of args.p_updates as Row[]) {
+      const row = current(u)
+      if (!row) return { data: null, error: changed }
+      Object.assign(row, { value: u.value, category: u.category, notes: u.notes, updated_at: stamp() })
+    }
+    next = [...next, ...(args.p_inserts as Row[]).map(r => ({ ...r, is_default: false, is_mcp_accessible: false, created_at: stamp(), updated_at: stamp() }))]
+  }
+  if (uniqueViolation(next)) return { data: null, error: duplicate }
+  state.tables.credentials = next
+  return { data: null, error: null }
 }
 
 function query(table: string) {
@@ -60,24 +105,17 @@ function query(table: string) {
     state.writes.push(`${table}.${op}`)
     let next = rows
     if (op === 'insert') next = [...rows, ...payload.map(r => ({ id: `row-${++state.seq}`, ...r }))]
-    if (op === 'upsert') {
-      const byId = new Map(rows.map(r => [r.id, r]))
-      for (const r of payload) byId.set(r.id, { ...byId.get(r.id), ...r })
-      next = [...byId.values()]
-    }
-    if (op === 'update') next = rows.map(r => (matches.includes(r) ? { ...r, ...patch } : r))
+    if (op === 'update') next = rows.map(r => (matches.includes(r) ? { ...r, ...patch, updated_at: stamp() } : r))
     if (op === 'delete') next = rows.filter(r => !matches.includes(r))
-    if (table === 'credentials' && uniqueViolation(next)) {
-      return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } }
-    }
+    if (table === 'credentials' && uniqueViolation(next)) return { data: null, error: duplicate }
     state.tables[table] = next
-    return { data: one ? { id: `row-${state.seq}` } : matches.map(r => ({ id: r.id })), error: null }
+    return { data: one ? { id: `row-${state.seq}` } : matches.map(r => ({ ...r })), error: null }
   }
 
   const q = {
-    select: () => q,
+    select: (columns = '*') => { state.selects.push(`${table}:${columns}`); return q },
     insert: (r: Row | Row[]) => { op = 'insert'; payload = [r].flat(); return q },
-    upsert: (r: Row[]) => { op = 'upsert'; payload = r; return q },
+    limit: (n: number) => { range = [0, n - 1]; return q },
     update: (p: Row) => { op = 'update'; patch = p; return q },
     delete: () => { op = 'delete'; return q },
     eq: (c: string, v: unknown) => { filters.push(r => r[c] === v); return q },
@@ -92,38 +130,51 @@ function query(table: string) {
   return q
 }
 
-vi.mock('@/lib/supabase', () => ({ createAdminSupabaseClient: () => ({ from: query }) }))
-vi.mock('@/lib/owner', () => ({ requireOwner: async () => { if (!state.owner) throw new Error('Not authorized') } }))
+vi.mock('@/lib/supabase', () => ({ createAdminSupabaseClient: () => ({ from: query, rpc }) }))
+vi.mock('@/lib/owner', () => ({ requireOwner: async () => { if (!state.owner) throw new Error('Not authorized'); return { actor: 'owner', userId: 'u1' } } }))
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
 vi.mock('@/lib/vault', () => ({ embedVaultItem: vi.fn(async () => null) }))
 
+import { revalidatePath } from 'next/cache'
 import { previewEnvImport, saveEnvImport, saveCredential } from '../app/(app)/vault/import-actions'
-import { updateCredential, deleteCredential, revealCredential, createVaultItem } from '../app/(app)/vault/actions'
+import { updateCredential, deleteCredential, makeDefaultCredential, revealCredential, createVaultItem, listCredentials } from '../app/(app)/vault/actions'
 import { encrypt, decrypt } from '../lib/crypto'
 import { MAX_ROWS, MAX_VALUE_BYTES, REQUEST_FAILED, settle } from '../lib/credential-rules'
 
 const PROJECT = '11111111-1111-4111-8111-111111111111'
+const PROJECT2 = '33333333-3333-4333-8333-333333333333'
 const ROW_ID = '22222222-2222-4222-8222-222222222222'
+const OTHER_ID = '44444444-4444-4444-8444-444444444444'
 const CANARY = 'canary-value-7Q2'
+const V0 = '2026-01-01T00:00:00.123456+00:00' // microseconds a JS Date would drop
 
 const stored = (over: Row = {}): Row => ({
   id: ROW_ID, name: 'My API key', key_name: 'API_KEY', value: encrypt('old-value'), tier: 'project', project_id: PROJECT,
   is_default: true, is_mcp_accessible: true, notes: 'keep me', category: 'Other', environment: 'development',
-  created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', ...over,
+  created_at: V0, updated_at: V0, ...over,
 })
-const row = (key_name: string, value: unknown = 'v1', existing = false) => ({ key_name, value: value as string, category: 'Other' as const, existing })
+// `existing` true: the row the preview showed, at its first version.
+const row = (key_name: string, value: unknown = 'v1', existing: boolean | { id: string; updated_at: string } = false) => ({
+  key_name, value: value as string, category: 'Other' as const,
+  stored: existing === true ? { id: ROW_ID, updated_at: V0 } : existing || null,
+})
+const V = { id: ROW_ID, updated_at: V0 }
 const save = (rows: ReturnType<typeof row>[], project_id: string | null = PROJECT) =>
   saveEnvImport({ project_id, environment: 'development', rows })
 const creds = () => state.tables.credentials
 const single = (over: Partial<Parameters<typeof saveCredential>[0]> = {}) => saveCredential({
-  project_id: PROJECT, environment: 'development', key_name: 'API_KEY', value: 'new-value', category: null, notes: '', replace: false, ...over,
+  project_id: PROJECT, environment: 'development', key_name: 'API_KEY', value: 'new-value', category: null, notes: '', replace: null, ...over,
 })
+const log = () => state.tables.credential_access_log
 
 beforeEach(() => {
   state.owner = true
-  state.tables = { projects: [{ id: PROJECT }], credentials: [], credential_access_log: [] }
+  state.tables = { projects: [{ id: PROJECT }, { id: PROJECT2 }], credentials: [], credential_access_log: [] }
   state.fail = {}
   state.writes = []
+  state.selects = []
+  state.oldRule = false
+  state.beforeRpc = null
 })
 
 describe('owner gate', () => {
@@ -133,8 +184,10 @@ describe('owner gate', () => {
       () => previewEnvImport({ project_id: null, environment: 'live', key_names: ['A'] }),
       () => save([row('A')]),
       () => single(),
-      () => updateCredential(ROW_ID, { notes: 'x' }),
-      () => deleteCredential(ROW_ID),
+      () => updateCredential(ROW_ID, V0, { notes: 'x' }),
+      () => deleteCredential(ROW_ID, V0),
+      () => makeDefaultCredential(ROW_ID, V0),
+      () => listCredentials(),
       () => revealCredential(ROW_ID),
       () => createVaultItem({ type: 'knowledge', title: 't', content: 'c' }),
     ]
@@ -156,6 +209,8 @@ describe('validation', () => {
     ['the same name twice', { rows: [row('A'), row('A')] }],
     ['an unknown category', { rows: [{ ...row('A'), category: 'Nope' }] }],
     ['no preview status', { rows: [{ key_name: 'A', value: 'v', category: 'Other' }] }],
+    ['a version that is not an id', { rows: [{ ...row('A'), stored: { id: 'x', updated_at: V0 } }] }],
+    ['a version that is not a timestamp', { rows: [{ ...row('A'), stored: { id: ROW_ID, updated_at: 'yesterday' } }] }],
     ['no environment', { environment: undefined, rows: [row('A')] }],
     ['no project choice', { project_id: undefined, rows: [row('A')] }],
     ['a project that is not an id', { project_id: 'all', rows: [row('A')] }],
@@ -204,10 +259,15 @@ describe('preview', () => {
     expect(global.rows?.map(r => r.status)).toEqual(['existing', 'new'])
   })
 
-  it('suggests the newest saved category for a name, past the first 1000 rows', async () => {
-    for (let i = 0; i < 1001; i++) {
-      creds().push({ id: `x${i}`, key_name: 'AAA', category: 'Google', updated_at: '2026-05-01', tier: 'project', project_id: `p${i}` })
-    }
+  it('gives the version of an existing row exactly, and reads no value', async () => {
+    creds().push(stored())
+    const result = await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY', 'NEW_ONE'] })
+    expect(result.rows?.map(r => r.stored)).toEqual([V, null])
+    expect(state.selects.filter(s => s.startsWith('credentials:') && /value|\*/.test(s))).toEqual([])
+  })
+
+  it('suggests the newest saved category for a name', async () => {
+    creds().push({ id: 'x0', key_name: 'AAA', category: 'Google', updated_at: '2026-05-01', tier: 'project', project_id: 'p0' })
     creds().push({ id: 'y', key_name: 'STRIPE_KEY', category: 'Database', updated_at: '2026-01-01', tier: 'project', project_id: 'q' })
     const result = await previewEnvImport({ project_id: null, environment: 'live', key_names: ['AAA', 'STRIPE_KEY', 'RESEND_API_KEY'] })
     expect(result.rows?.map(r => r.category)).toEqual(['Google', 'Database', 'Email/SMS'])
@@ -216,24 +276,25 @@ describe('preview', () => {
 
 describe('save', () => {
   it('adds, updates and counts unchanged, keeping the flags of updated rows', async () => {
-    creds().push(stored(), stored({ id: 'same', key_name: 'SAME', value: encrypt('v1'), is_default: false }))
-    const before = creds()[1]
-    const result = await save([row('API_KEY', 'v2', true), row('SAME', 'v1', true), row('NEW_KEY')])
+    creds().push(stored(), stored({ id: OTHER_ID, key_name: 'SAME', value: encrypt('v1'), is_default: false }))
+    const before = { ...creds()[1] }
+    const result = await save([row('API_KEY', 'v2', true), row('SAME', 'v1', { id: OTHER_ID, updated_at: V0 }), row('NEW_KEY')])
     expect(result).toEqual({ added: 1, updated: 1, unchanged: 1 })
 
     const updated = creds().find(r => r.key_name === 'API_KEY')!
     expect(updated).toMatchObject({
       id: ROW_ID, name: 'My API key', tier: 'project', project_id: PROJECT, is_default: true, is_mcp_accessible: true,
-      notes: 'keep me', environment: 'development', created_at: '2026-01-01T00:00:00.000Z',
+      notes: 'keep me', environment: 'development', created_at: V0,
     })
+    expect(updated.updated_at).not.toBe(V0)
     expect(decrypt(updated.value as string)).toBe('v2')
     expect(creds().find(r => r.key_name === 'SAME')).toEqual(before)
 
     const added = creds().find(r => r.key_name === 'NEW_KEY')!
     expect(added).toMatchObject({ tier: 'project', project_id: PROJECT, is_default: false, is_mcp_accessible: false, environment: 'development' })
-    expect(Object.keys(added).sort()).toEqual(Object.keys(updated).sort())
-    expect(state.tables.credential_access_log.map(l => [l.key_name, l.accessed_by])).toEqual([
-      ['API_KEY', 'ui-import'], ['NEW_KEY', 'ui-import'],
+    expect(log().map(l => [l.key_name, l.action, l.accessed_by, l.credential_id, l.project_id, l.environment])).toEqual([
+      ['API_KEY', 'replace', 'owner:u1', ROW_ID, PROJECT, 'development'],
+      ['NEW_KEY', 'import', 'owner:u1', added.id, PROJECT, 'development'],
     ])
   })
 
@@ -250,16 +311,70 @@ describe('save', () => {
     expect(state.writes).toEqual([])
   })
 
-  it('reports a unique violation on write as a stale preview', async () => {
-    state.fail['credentials.upsert'] = { code: '23505', message: CANARY }
-    expect((await save([row('A')])).error).toMatch(/Refresh the preview/)
+  it('two tabs: a preview taken before another replace cannot overwrite it', async () => {
+    creds().push(stored())
+    expect(await save([row('API_KEY', 'tab-one', true)])).toMatchObject({ updated: 1 })
+    expect((await save([row('API_KEY', 'tab-two', true), row('NEW_KEY')])).error).toMatch(/Refresh the preview/)
+    expect(creds().map(r => [r.key_name, decrypt(r.value as string)])).toEqual([['API_KEY', 'tab-one']])
+  })
+
+  it('a key deleted after the preview is not brought back', async () => {
+    creds().push(stored())
+    await deleteCredential(ROW_ID, V0)
+    expect((await save([row('API_KEY', 'v2', true)])).error).toMatch(/Refresh the preview/)
+    expect(creds()).toEqual([])
+  })
+
+  it('refuses the whole batch when a row changes between the read and the write, unchanged rows included', async () => {
+    for (const value of ['v2', 'old-value']) {
+      state.tables.credentials = [stored()]
+      state.beforeRpc = () => { creds()[0].updated_at = '2026-03-03T00:00:00+00:00' }
+      expect((await save([row('NEW_KEY'), row('API_KEY', value, true)])).error).toMatch(/Refresh the preview/)
+      expect(creds()).toHaveLength(1)
+      expect(log()).toEqual([])
+    }
+  })
+
+  it('reports a row that appeared between the read and the write as a stale preview', async () => {
+    state.beforeRpc = () => { creds().push(stored({ key_name: 'A', is_default: false })) }
+    expect((await save([row('A'), row('B')])).error).toMatch(/Refresh the preview/)
+    expect(creds()).toHaveLength(1)
+  })
+
+  describe('while the old unique rule on key_name still stands (040 and 041 only)', () => {
+    beforeEach(() => {
+      state.oldRule = true
+      creds().push(stored())
+    })
+
+    it('adds and replaces as usual', async () => {
+      expect(await save([row('NEW_KEY'), row('API_KEY', 'v2', true)])).toEqual({ added: 1, updated: 1, unchanged: 0 })
+    })
+
+    it('refuses a second copy of a name cleanly, saves nothing and offers no replace', async () => {
+      const bulk = await save([row('NEW_KEY'), row('API_KEY')], PROJECT2)
+      expect(bulk.error).toMatch(/^API_KEY is already stored under another project or environment/)
+      expect(bulk.error).not.toMatch(/Refresh/)
+      const one = await single({ project_id: PROJECT2 })
+      expect(one).toEqual({ error: bulk.error })
+      expect(creds()).toHaveLength(1)
+    })
   })
 
   it('does not claim nothing was saved when the database never answered', async () => {
-    state.fail['credentials.upsert'] = { message: CANARY }
+    state.fail['rpc.save_credentials'] = { message: CANARY }
     expect((await save([row('A')])).error).toMatch(/not confirmed/)
-    state.fail['credentials.upsert'] = { code: '57014', message: CANARY }
+    state.fail['rpc.save_credentials'] = { code: '57014', message: CANARY }
     expect((await save([row('A')])).error).toMatch(/Nothing was changed/)
+  })
+
+  it('a page refresh that fails after the write does not turn it into a failure', async () => {
+    vi.mocked(revalidatePath).mockImplementation(() => { throw new Error('boom') })
+    creds().push(stored())
+    expect(await save([row('A')])).toMatchObject({ added: 1 })
+    expect(await single({ key_name: 'B' })).toMatchObject({ result: 'added' })
+    expect(await updateCredential(ROW_ID, V0, { notes: 'n' })).toEqual({})
+    vi.mocked(revalidatePath).mockReset()
   })
 
   it('replaces a stored value it cannot decrypt', async () => {
@@ -267,9 +382,34 @@ describe('save', () => {
     expect(await save([row('API_KEY', 'v2', true), row('NEW_KEY')])).toEqual({ added: 1, updated: 1, unchanged: 0 })
   })
 
-  it('still reports success when the access log fails', async () => {
+  it('a failed log entry is said, never a failure, and logged as fixed text', async () => {
+    const logs: unknown[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args) => { logs.push(args) })
     state.fail['credential_access_log.insert'] = { message: CANARY }
-    expect(await save([row('A')])).toEqual({ added: 1, updated: 0, unchanged: 0 })
+    expect(await save([row('A')])).toEqual({ added: 1, updated: 0, unchanged: 0, logFailed: true })
+    expect(await single({ key_name: 'B' })).toEqual({ result: 'added', logFailed: true })
+    creds().push(stored())
+    const note = (done: string) => ({ warning: `${done}, but the activity log entry failed.` })
+    expect(await revealCredential(ROW_ID)).toEqual({ value: 'old-value', ...note('Shown') })
+    expect(await makeDefaultCredential(ROW_ID, V0)).toEqual(note('Default changed'))
+    expect(await updateCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string, { notes: 'n' })).toEqual(note('Saved'))
+    expect(await deleteCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string)).toEqual(note('Deleted'))
+    spy.mockRestore()
+    expect(new Set(logs.flat())).toEqual(new Set(['[credentials] activity log write failed']))
+  })
+
+  it('logs reveal, add, edit, make default and delete against the row', async () => {
+    creds().push(stored({ is_default: false }))
+    await revealCredential(ROW_ID)
+    await single({ key_name: 'B' })
+    await updateCredential(ROW_ID, V0, { notes: 'n' })
+    const version = () => creds().find(r => r.id === ROW_ID)!.updated_at as string
+    await makeDefaultCredential(ROW_ID, version())
+    await deleteCredential(ROW_ID, version())
+    expect(log().map(l => [l.action, l.accessed_by, l.key_name, l.credential_id === ROW_ID])).toEqual([
+      ['reveal', 'owner:u1', 'API_KEY', true], ['add', 'owner:u1', 'B', false], ['edit', 'owner:u1', 'API_KEY', true],
+      ['make_default', 'owner:u1', 'API_KEY', true], ['delete', 'owner:u1', 'API_KEY', true],
+    ])
   })
 
   it('never puts a value or ciphertext in an error, a log call or the access log', async () => {
@@ -284,12 +424,14 @@ describe('save', () => {
       await save([row('API_KEY', CANARY, true)]),
       await single({ value: CANARY }),
     ]
-    state.fail['credentials.upsert'] = { code: 'XX000', message: `bad row ${CANARY} ${ciphertext}` }
+    state.fail['rpc.save_credentials'] = { code: 'XX000', message: `bad row ${CANARY} ${ciphertext}` }
     results.push(await save([row('A', CANARY)]), await single({ value: CANARY, key_name: 'C' }))
     state.fail = { 'credentials.select': { message: CANARY } }
     results.push(await save([row('A', CANARY)]), await previewEnvImport({ project_id: null, environment: 'live', key_names: ['A'] }))
     state.fail = { 'credentials.update': { message: CANARY }, 'credentials.delete': { message: CANARY } }
-    results.push(await updateCredential(ROW_ID, { value: CANARY }), await deleteCredential(ROW_ID))
+    const version = creds()[0].updated_at as string
+    results.push(await updateCredential(ROW_ID, version, { value: CANARY }), await deleteCredential(ROW_ID, version))
+    expect(results.slice(-2)).toEqual([{ error: expect.stringMatching(/not confirmed/) }, { error: expect.stringMatching(/not confirmed/) }])
     spies.forEach(s => s.mockRestore())
 
     const seen = JSON.stringify([results, logs, state.tables.credential_access_log])
@@ -301,15 +443,28 @@ describe('save', () => {
 describe('single add', () => {
   it('asks before replacing and only replaces when told to', async () => {
     creds().push(stored())
-    expect(await single()).toEqual({ exists: true })
+    expect(await single()).toEqual({ exists: V })
     expect(state.writes).toEqual([])
-    expect(await single({ replace: true })).toEqual({ result: 'updated' })
+    expect(await single({ replace: V })).toMatchObject({ result: 'updated' })
     expect(decrypt(creds()[0].value as string)).toBe('new-value')
     expect(creds()[0]).toMatchObject({ notes: 'keep me', category: 'Other', is_mcp_accessible: true, is_default: true })
   })
 
+  it('a confirmation that went stale is refused, and the next save asks again or adds', async () => {
+    creds().push(stored({ updated_at: '2026-04-04T00:00:00+00:00' }))
+    const stale = await single({ replace: V })
+    expect(stale).toMatchObject({ stale: true })
+    expect(stale.error).toMatch(/Press Save to check again/)
+    expect(await single()).toEqual({ exists: { id: ROW_ID, updated_at: '2026-04-04T00:00:00+00:00' } })
+
+    state.tables.credentials = []
+    expect(await single({ replace: V })).toMatchObject({ stale: true })
+    expect(creds()).toEqual([])
+    expect(await single()).toMatchObject({ result: 'added' })
+  })
+
   it('adds with agent access off and the suggested category', async () => {
-    expect(await single({ key_name: 'STRIPE_KEY', notes: ' from Stripe ' })).toEqual({ result: 'added' })
+    expect(await single({ key_name: 'STRIPE_KEY', notes: ' from Stripe ' })).toMatchObject({ result: 'added' })
     expect(creds()[0]).toMatchObject({ category: 'Stripe', notes: 'from Stripe', is_mcp_accessible: false, is_default: false })
   })
 
@@ -332,29 +487,51 @@ describe('editing a stored credential', () => {
   beforeEach(() => { creds().push(stored()) })
 
   it('trims the ends of a pasted value, keeps inner line breaks, and can clear the notes', async () => {
-    expect(await updateCredential(ROW_ID, { value: ' padded\nvalue ', notes: null, environment: null })).toEqual({})
+    expect(await updateCredential(ROW_ID, V0, { value: ' padded\nvalue ', notes: null, environment: null })).toEqual({})
     expect(decrypt(creds()[0].value as string)).toBe('padded\nvalue')
     expect(creds()[0]).toMatchObject({ notes: null, environment: null })
-    expect(creds()[0].updated_at).not.toBe('2026-01-01T00:00:00.000Z')
+    expect(creds()[0].updated_at).not.toBe(V0)
   })
 
-  it('changes only value, notes and environment', async () => {
-    await updateCredential(ROW_ID, { notes: 'n', key_name: 'HIJACK', is_mcp_accessible: false, project_id: null } as never)
-    expect(creds()[0]).toMatchObject({ key_name: 'API_KEY', is_mcp_accessible: true, project_id: PROJECT, notes: 'n' })
+  it('changes only value, notes, environment and agent access', async () => {
+    await updateCredential(ROW_ID, V0, { notes: 'n', key_name: 'HIJACK', is_default: false, project_id: null } as never)
+    expect(creds()[0]).toMatchObject({ key_name: 'API_KEY', is_default: true, is_mcp_accessible: true, project_id: PROJECT, notes: 'n' })
+    await updateCredential(ROW_ID, creds()[0].updated_at as string, { is_mcp_accessible: false })
+    expect(creds()[0].is_mcp_accessible).toBe(false)
+    expect((await updateCredential(ROW_ID, creds()[0].updated_at as string, { is_mcp_accessible: 'yes' } as never)).error).toBeTruthy()
   })
 
-  it('says so when no row was changed', async () => {
-    expect((await updateCredential(PROJECT, { value: 'x' })).error).toMatch(/nothing was saved/)
+  it('writes nothing for a key that changed or is gone since the form or row was opened', async () => {
+    creds()[0].updated_at = '2026-04-04T00:00:00+00:00'
+    expect((await updateCredential(ROW_ID, V0, { value: 'x' })).error).toMatch(/changed or is gone, so nothing was saved/)
+    expect((await deleteCredential(ROW_ID, V0)).error).toMatch(/changed or is gone, so nothing was deleted/)
+    expect((await makeDefaultCredential(ROW_ID, V0)).error).toMatch(/changed or is gone/)
+    expect(decrypt(creds()[0].value as string)).toBe('old-value')
+    expect(log()).toEqual([])
+  })
+
+  it('moves the name-only default without touching agent access', async () => {
+    creds().push(stored({ id: OTHER_ID, project_id: PROJECT2, is_default: false, is_mcp_accessible: false }))
+    expect(await makeDefaultCredential(OTHER_ID, V0)).toEqual({})
+    expect(creds().map(r => [r.is_default, r.is_mcp_accessible])).toEqual([[false, true], [true, false]])
   })
 
   it('explains an environment clash in its own words', async () => {
-    creds().push(stored({ id: 'other', environment: 'live', is_default: false }))
-    expect(await updateCredential(ROW_ID, { environment: 'live' })).toEqual({ error: 'A key with this name and environment is already stored there.' })
+    creds().push(stored({ id: OTHER_ID, environment: 'live', is_default: false }))
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' })).toEqual({ error: 'A key with this name and environment is already stored there.' })
   })
 
   // The edit form used to await the action with no catch: a rejection left "Saving…" and no message.
   it('turns a rejected action into a visible error', async () => {
     state.owner = false
-    expect(await settle(() => updateCredential(ROW_ID, { value: 'x' }))).toEqual({ error: REQUEST_FAILED })
+    expect(await settle(() => updateCredential(ROW_ID, V0, { value: 'x' }))).toEqual({ error: REQUEST_FAILED })
+  })
+
+  it('lists past the 1000-row cap, with the default flag and no value', async () => {
+    for (let i = 0; i < 1001; i++) creds().push(stored({ id: `n${i}`, key_name: `K${i}`, is_default: false }))
+    const list = await listCredentials()
+    expect(list).toHaveLength(1002)
+    expect(list.filter(c => c.is_default)).toHaveLength(1)
+    expect(state.selects.filter(s => /[ :]value/.test(s))).toEqual([])
   })
 })

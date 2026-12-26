@@ -1177,4 +1177,8 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 
 **Trade-off:** there is no automatic push to Vercel, so "change it in MC first" is a habit, not a guarantee.
 
+**Migrations:** 040 adds columns and indexes; 041 adds versioned saves, the default move and audit columns; 042 alone lets a name repeat.
+042 waits until the app, `ebay-sold-comps`, the `git-main` alias and local MCP servers run the new code; after that, no rollback to old code.
+Deleting a project leaves its keys, and a default stays the default ("Project deleted"), so name-only lookups do not break.
+
 **Made by:** David, 2026-12-22.

@@ -6,6 +6,7 @@ import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
 import { captureCredential, resolveCredential } from './scripts/lib/credential-lookup.mjs'
+import { logEntry, writeLog } from './scripts/lib/credential-audit.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -469,10 +470,8 @@ async function callTool(name, args) {
     const { key_name, agent_name, project_id, environment } = args
     const row = await resolveCredential(supabase, { key_name, project_id, environment })
 
-    await supabase.from('credential_access_log').insert({
-      key_name,
-      accessed_by: agent_name ?? 'mcp',
-    })
+    // stdio has no authenticated caller: the server itself is the actor, the agent's name is only claimed.
+    await writeLog(supabase, [logEntry('read', 'mcp-stdio', row, agent_name)])
 
     const value = decrypt(row.value)
     return JSON.stringify({ key_name, value, environment: row.environment })
@@ -715,12 +714,13 @@ async function callTool(name, args) {
   }
 
   if (name === 'mc_capture_credential') {
-    const { name: credName, value, description, project_id, environment } = args
+    const { name: credName, value, description, project_id, environment, agent_name } = args
     if (!credName || !value) throw new Error('name and value are required')
 
     const data = await captureCredential(supabase, {
       name: credName, encryptedValue: encrypt(value), description, project_id, environment,
     })
+    await writeLog(supabase, [logEntry('capture', 'mcp-stdio', data, agent_name)])
 
     return JSON.stringify({ id: data.id, name: data.name })
   }

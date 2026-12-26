@@ -1,5 +1,5 @@
-// Migration 040 (per-project credentials) in a real Postgres against the REAL migration chain.
-// It builds its own databases: chain up to 039, rows as they exist today, then 040. Same two modes as cloud-fix-round-pg:
+// Migrations 040, 041 and 042 (per-project credentials) in a real Postgres against the REAL migration chain.
+// It builds its own databases: chain up to 039, rows as they exist today, then the new ones. Same two modes as cloud-fix-round-pg:
 //   MC_TEST_PG_URL set  -> CI: a server that must be reachable (never skips). The databases are created beside the main one.
 //   otherwise           -> a throwaway pgvector Docker container. No Docker means SKIPPED (with the reason).
 import { spawnSync } from 'node:child_process'
@@ -12,14 +12,14 @@ const root = join(__dirname, '..')
 const url = process.env.MC_TEST_PG_URL
 const name = `mc-cred-pg-${process.pid}`
 const BEFORE = `mc_cred_before_${process.pid}` // chain up to 039 plus today's rows; used as a template
-const dbs = [BEFORE]
+const dbs: string[] = [] // every database we try to create, so a failed setup is cleaned up too
 let ready = false
 let why = ''
 
 const docker = (args: string[], timeout = 120_000) => spawnSync('docker', args, { encoding: 'utf8', timeout, windowsHide: true })
 
 const psql = (db: string, sql: string): string => {
-  const flags = ['-v', 'ON_ERROR_STOP=1', '-qAt', '-f', '-']
+  const flags = ['-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-qAt', '-f', '-']
   let cmd = 'docker'
   let args = ['exec', '-i', name, 'psql', '-U', 'postgres', '-d', db, ...flags]
   if (url) {
@@ -34,23 +34,27 @@ const psql = (db: string, sql: string): string => {
 }
 
 const read = (...p: string[]) => readFileSync(join(root, 'supabase', ...p), 'utf8')
-const MIGRATION = read('migrations', '040_per_project_credentials.sql')
-const migrate = (db: string) => psql(db, MIGRATION)
+const MIGRATIONS = ['040_per_project_credentials', '041_save_credentials', '042_allow_duplicate_key_names'].map(f => read('migrations', `${f}.sql`))
+// Every migration must survive a second run.
+const apply = (db: string, ...which: number[]) => {
+  for (const i of which) { psql(db, MIGRATIONS[i]); psql(db, MIGRATIONS[i]) }
+}
+const migrate = (db: string) => apply(db, 0, 1, 2)
 
 const P1 = randomUUID()
 const P2 = randomUUID()
+const lit = (v: string | boolean | null) => (v === null ? 'NULL' : typeof v === 'boolean' ? String(v) : `'${v.replaceAll("'", "''")}'`)
 const insert = (cols: Record<string, string | boolean | null>) => {
   const all = { name: 'n', value: 'ciphertext-placeholder', tier: cols.project_id ? 'project' : 'global', ...cols }
-  const lit = (v: string | boolean | null) => (v === null ? 'NULL' : typeof v === 'boolean' ? String(v) : `'${v}'`)
   return `INSERT INTO credentials (${Object.keys(all).join(', ')}) VALUES (${Object.values(all).map(lit).join(', ')});`
 }
 
-const clone = (label: string) => {
-  const db = `mc_cred_${label}_${process.pid}`
-  psql('postgres', `CREATE DATABASE ${db} TEMPLATE ${BEFORE};`)
+const create = (db: string, template = '') => {
   dbs.push(db)
+  psql('postgres', `CREATE DATABASE ${db}${template && ` TEMPLATE ${template}`};`)
   return db
 }
+const clone = (label: string) => create(`mc_cred_${label}_${process.pid}`, BEFORE)
 
 beforeAll(() => {
   if (url) {
@@ -67,7 +71,7 @@ beforeAll(() => {
     }
     if (!up) { why = 'postgres did not become ready'; return }
   }
-  psql('postgres', `CREATE DATABASE ${BEFORE};`)
+  create(BEFORE)
   psql(BEFORE, read('ci', 'bootstrap.sql'))
   for (const f of readdirSync(join(root, 'supabase', 'migrations')).filter(f => f.endsWith('.sql') && f < '040').sort()) {
     try { psql(BEFORE, read('migrations', f)) } catch (e) { throw new Error(`${f}: ${(e as Error).message}`) }
@@ -79,22 +83,43 @@ beforeAll(() => {
 
 afterAll(() => {
   if (!url) { docker(['rm', '-f', name], 30_000); return }
-  if (ready) for (const db of dbs.reverse()) psql('postgres', `DROP DATABASE IF EXISTS ${db};`)
+  for (const db of dbs.reverse()) {
+    try { psql('postgres', `DROP DATABASE IF EXISTS ${db};`) } catch (e) { console.error((e as Error).message) }
+  }
 }, 60_000)
 
-const needPg = (ctx: TestContext) => { if (!ready) ctx.skip(`credentials Postgres test: ${why}; migration 040 is untested in this run`) }
+const needPg = (ctx: TestContext) => { if (!ready) ctx.skip(`credentials Postgres test: ${why}; migrations 040-042 are untested in this run`) }
 const rows = (db: string) => psql(db, `SELECT key_name, is_default, coalesce(environment, '-') FROM credentials ORDER BY key_name, is_default DESC`)
 
-describe('migration 040 against the real chain', { timeout: 90_000 }, () => {
-  it('marks existing rows default once; a second run leaves a row added in between alone', (ctx) => {
+const json = (v: unknown) => `${lit(JSON.stringify(v))}::jsonb`
+const save = (db: string, inserts: object[] = [], updates: object[] = [], checks: object[] = []) =>
+  psql(db, `SELECT save_credentials(${json(inserts)}, ${json(updates)}, ${json(checks)});`)
+const added = (key_name: string, over: object = {}) =>
+  ({ id: randomUUID(), name: key_name, key_name, value: 'cipher-new', tier: 'global', project_id: null, environment: 'live', category: 'Other', notes: null, ...over })
+// The version exactly as PostgREST would hand it to the app.
+const version = (db: string, key_name: string) =>
+  JSON.parse(psql(db, `SELECT json_build_object('id', id, 'updated_at', updated_at) FROM credentials WHERE key_name = '${key_name}' ORDER BY is_default DESC LIMIT 1`)) as { id: string; updated_at: string }
+const replacing = (v: object) => ({ ...v, value: 'cipher-replaced', category: 'Other', notes: null })
+const values = (db: string) => psql(db, `SELECT string_agg(key_name || '=' || value, ',' ORDER BY key_name, value) FROM credentials`)
+
+describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, () => {
+  it('rolls out in two stages: names stay unique until 042, each step safe to repeat', (ctx) => {
     needPg(ctx)
-    const db = clone('twice')
-    migrate(db)
+    const db = clone('stages')
+    apply(db, 0)
     expect(rows(db)).toBe('OLD_GLOBAL|t|-\nOLD_PROJECT|t|-')
-    psql(db, insert({ key_name: 'OLD_PROJECT', project_id: P2 }))
-    migrate(db)
-    expect(rows(db)).toBe('OLD_GLOBAL|t|-\nOLD_PROJECT|t|-\nOLD_PROJECT|f|-')
-    expect(psql(db, `SELECT count(*) FROM pg_indexes WHERE tablename = 'credentials' AND indexname LIKE '%_uidx'`)).toBe('3')
+    apply(db, 1)
+    // The new code's ordinary writes work before 042; a second copy of a name is refused and nothing else is saved.
+    save(db, [added('FRESH')], [replacing(version(db, 'OLD_GLOBAL'))])
+    expect(() => save(db, [added('OTHER'), added('OLD_PROJECT', { tier: 'project', project_id: P2 })])).toThrow('23505')
+    expect(values(db)).toBe('FRESH=cipher-new,OLD_GLOBAL=cipher-replaced,OLD_PROJECT=ciphertext-placeholder')
+    apply(db, 0) // 040 again must not bring anything forward or drop the old rule
+    expect(() => psql(db, insert({ key_name: 'OLD_PROJECT', project_id: P2 }))).toThrow('credentials_key_name_key')
+    apply(db, 2)
+    save(db, [added('OLD_PROJECT', { tier: 'project', project_id: P2 })])
+    expect(psql(db, `SELECT count(*) FROM credentials WHERE key_name = 'OLD_PROJECT'`)).toBe('2')
+    apply(db, 0, 1)
+    expect(psql(db, `SELECT count(*) FROM credentials WHERE is_default`)).toBe('2')
   })
 
   it('indexes: one row per project or global slot and environment (null is a slot), one default per name', (ctx) => {
@@ -119,13 +144,90 @@ describe('migration 040 against the real chain', { timeout: 90_000 }, () => {
     no({ key_name: 'E', environment: 'preview' }, 'credentials_environment_check')
   })
 
-  it('two projects holding the same key name can both be deleted', (ctx) => {
+  it('a save applies only to the approved versions, all or nothing, and quotes no row in its error', (ctx) => {
+    needPg(ctx)
+    const db = clone('save')
+    migrate(db)
+    const old = version(db, 'OLD_GLOBAL')
+    const project = version(db, 'OLD_PROJECT')
+    psql(db, `UPDATE credentials SET notes = 'someone else' WHERE key_name = 'OLD_GLOBAL'`)
+    const before = values(db)
+    expect(() => save(db, [added('A')], [replacing(project), replacing(old)])).toThrow('MC001')
+    expect(() => save(db, [added('A')], [replacing(project)], [old])).toThrow('MC001')
+    let message = ''
+    try { save(db, [added('A', { environment: 'preview', value: 'cipher-canary' })]) } catch (e) { message = (e as Error).message }
+    expect(message).toContain('credential save refused')
+    expect(message).not.toMatch(/cipher-canary|Failing row/)
+    // Deleted since the preview: never brought back.
+    psql(db, `DELETE FROM credentials WHERE key_name = 'OLD_GLOBAL'`)
+    expect(() => save(db, [], [replacing(old)])).toThrow('MC001')
+    expect(values(db)).toBe(before.replace('OLD_GLOBAL=ciphertext-placeholder,', ''))
+
+    save(db, [added('A')], [replacing(project)])
+    expect(psql(db, `SELECT is_default, is_mcp_accessible, value FROM credentials WHERE key_name = 'A'`)).toBe('f|f|cipher-new')
+    expect(psql(db, `SELECT is_default, is_mcp_accessible, value, tier FROM credentials WHERE key_name = 'OLD_PROJECT'`)).toBe('t|t|cipher-replaced|project')
+  })
+
+  it('every update gets a new version, even two in one millisecond', (ctx) => {
+    needPg(ctx)
+    const db = clone('version')
+    migrate(db)
+    const seen = psql(db, `BEGIN;
+      UPDATE credentials SET notes = 'a', updated_at = '2000-01-01' WHERE key_name = 'OLD_GLOBAL' RETURNING updated_at;
+      UPDATE credentials SET notes = 'b' WHERE key_name = 'OLD_GLOBAL' RETURNING updated_at;
+      COMMIT;`).split('\n')
+    expect(new Set(seen).size).toBe(2)
+    expect(seen.every(v => v > '2001')).toBe(true)
+  })
+
+  it('moves the default atomically, only for the version shown', (ctx) => {
+    needPg(ctx)
+    const db = clone('default')
+    migrate(db)
+    psql(db, insert({ key_name: 'OLD_PROJECT', project_id: P2 }))
+    const target = JSON.parse(psql(db, `SELECT json_build_object('id', id, 'updated_at', updated_at) FROM credentials WHERE project_id = '${P2}'`))
+    const move = (v: { id: string; updated_at: string }) => psql(db, `SELECT make_default_credential('${v.id}', '${v.updated_at}');`)
+    const defaults = () => psql(db, `SELECT project_id, is_mcp_accessible FROM credentials WHERE key_name = 'OLD_PROJECT' AND is_default`)
+    expect(() => move({ ...target, updated_at: '2000-01-01T00:00:00+00:00' })).toThrow('MC001')
+    expect(() => move({ ...target, id: randomUUID() })).toThrow('MC001')
+    expect(defaults()).toBe(`${P1}|t`)
+    move(target)
+    expect(defaults()).toBe(`${P2}|t`)
+    expect(() => move(target)).toThrow('MC001')
+  })
+
+  it('newest category per name, and the audit columns are optional', (ctx) => {
+    needPg(ctx)
+    const db = clone('extras')
+    migrate(db)
+    psql(db, insert({ key_name: 'C', category: 'Google' }) + insert({ key_name: 'C', project_id: P1, category: 'Database' }) + insert({ key_name: 'C', project_id: P2 }))
+    expect(psql(db, `SELECT * FROM latest_credential_categories(ARRAY['C', 'NONE'])`)).toBe('C|Database')
+    psql(db, `INSERT INTO credential_access_log (key_name, accessed_by) VALUES ('K', 'old code');
+      INSERT INTO credential_access_log (key_name, accessed_by, credential_id, project_id, environment, action, claimed_name)
+      VALUES ('K', 'owner:x', gen_random_uuid(), gen_random_uuid(), 'live', 'delete', NULL);`)
+    expect(psql(db, `SELECT count(*) FROM credential_access_log`)).toBe('2')
+  })
+
+  it('only the server role may call the functions', (ctx) => {
+    needPg(ctx)
+    const db = clone('grants')
+    migrate(db)
+    const who = psql(db, `SELECT r.rolname, count(*) FILTER (WHERE has_function_privilege(r.rolname, p.oid, 'EXECUTE'))
+      FROM pg_roles r CROSS JOIN pg_proc p
+      WHERE r.rolname IN ('anon', 'authenticated', 'service_role')
+        AND p.proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories')
+      GROUP BY r.rolname ORDER BY r.rolname`)
+    expect(who).toBe('anon|0\nauthenticated|0\nservice_role|3')
+    expect(psql(db, `SET ROLE service_role; SELECT save_credentials(${json([added('S')])}, '[]', '[]'); SELECT count(*) FROM credentials WHERE key_name = 'S';`)).toBe('1')
+  })
+
+  it('a deleted project keeps its keys, a default stays the default, and shared names do not block it', (ctx) => {
     needPg(ctx)
     const db = clone('delete')
     migrate(db)
     psql(db, insert({ key_name: 'SAME', project_id: P1, is_default: true }) + insert({ key_name: 'SAME', project_id: P2 }))
     psql(db, `DELETE FROM projects WHERE id = '${P1}'; DELETE FROM projects WHERE id = '${P2}';`)
-    expect(psql(db, `SELECT count(*) FROM credentials WHERE key_name = 'SAME' AND tier = 'project' AND project_id IS NULL`)).toBe('2')
+    expect(psql(db, `SELECT count(*), count(*) FILTER (WHERE is_default) FROM credentials WHERE key_name = 'SAME' AND tier = 'project' AND project_id IS NULL`)).toBe('2|1')
   })
 
   it('drops the signed-in-user policies and keeps RLS on', (ctx) => {
@@ -140,7 +242,7 @@ describe('migration 040 against the real chain', { timeout: 90_000 }, () => {
     expect(psql(db, `SET ROLE authenticated; SELECT count(*) FROM credentials;`)).toBe('0')
   })
 
-  it('drops the old uniqueness whatever it is called, constraint or bare index', (ctx) => {
+  it('042 drops the old uniqueness whatever it is called, and is a no-op where it is already gone', (ctx) => {
     needPg(ctx)
     const db = clone('drift')
     psql(db, `ALTER TABLE credentials RENAME CONSTRAINT credentials_key_name_key TO drifted_name;

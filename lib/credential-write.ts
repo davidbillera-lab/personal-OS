@@ -8,25 +8,36 @@ import { CATEGORIES, suggestCategory, type Category } from './env-categories'
 import { fetchAllRows } from './paginate'
 import {
   ENVIRONMENTS, MAX_NOTES, MAX_ROWS, MAX_VALUE_BYTES, byteLength, isKeyName, tooBigToSend,
-  type Environment, type PreviewRow, type SaveCounts,
+  type Environment, type PreviewRow, type SaveCounts, type StoredVersion,
 } from './credential-rules'
 import type { Credential } from './types'
+import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
 
 type Db = ReturnType<typeof createAdminSupabaseClient>
-type Failure = { error: string; stale?: 'appeared' | 'vanished' }
+// stale: the stored rows are not what the user approved. `current` is the row that appeared.
+type Failure = { error: string; stale?: boolean; current?: StoredVersion }
 export type Target = { project_id: string | null; environment: Environment }
-export type WriteRow = { key_name: string; value: string; category: Category | null; notes: string | null; existing: boolean }
+// stored: the version the user agreed to replace, or null for a new key.
+export type WriteRow = { key_name: string; value: string; category: Category | null; notes: string | null; stored: StoredVersion | null }
+type Meta = Pick<Credential, 'id' | 'key_name' | 'environment' | 'updated_at'>
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d(:?\d\d)?)$/
 const NAMES_PER_QUERY = 50 // keeps the .in() list well inside URL limits
+const META = 'id, key_name, environment, updated_at' // never the value
 
 const READ_FAILED = 'Could not read the database. Nothing was changed.'
 const WRITE_FAILED = 'Could not save to the database. Nothing was changed.'
-const UNCONFIRMED = 'The database did not answer, so the save is not confirmed. Refresh the preview to see what is stored before trying again.'
+export const UNCONFIRMED = 'The database did not answer, so the save is not confirmed. Check what is stored (refresh the preview, or reload the page) before trying again.'
 const REFRESH = 'The stored keys changed since the preview. Refresh the preview and try again. Nothing was saved.'
 export const CONFLICT = 'A key with this name and environment is already stored there.'
+export const EDIT_STALE = 'That key has changed or is gone, so nothing was saved. Reload the page.'
+export const DELETE_STALE = 'That key has changed or is gone, so nothing was deleted. Reload the page.'
+const secondCopy = (name: string) =>
+  `${name} is already stored under another project or environment, and the database cannot hold a second copy of a name until its upgrade is finished. Nothing was saved.`
 
 export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v)
+export const isVersion = (v: unknown): v is string => typeof v === 'string' && TIMESTAMP.test(v)
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const isCategory = (v: unknown): v is Category => (CATEGORIES as readonly unknown[]).includes(v)
 const isEnvironment = (v: unknown): v is Environment => (ENVIRONMENTS as readonly unknown[]).includes(v)
@@ -65,10 +76,11 @@ function parseRows(rows: unknown): WriteRow[] | Failure {
     const problem = valueProblem(row.value)
     if (problem) return { error: `${key_name}: ${problem}.` }
     if (row.category !== null && !isCategory(row.category)) return { error: `${key_name}: the category is not in the list.` }
-    if (typeof row.existing !== 'boolean') return { error: 'The request was not understood.' }
+    const stored = row.stored
+    if (stored !== null && !(isRecord(stored) && isUuid(stored.id) && isVersion(stored.updated_at))) return { error: 'The request was not understood.' }
     const notes = row.notes ?? null
     if (notes !== null && (typeof notes !== 'string' || notes.length > MAX_NOTES)) return { error: `${key_name}: the notes are too long.` }
-    parsed.push({ key_name, value: row.value as string, category: row.category, notes: notes?.trim() || null, existing: row.existing })
+    parsed.push({ key_name, value: row.value as string, category: row.category, notes: notes?.trim() || null, stored: stored as StoredVersion | null })
   }
   return parsed
 }
@@ -83,31 +95,31 @@ async function projectExists(db: Db, id: string | null): Promise<Failure | null>
 const batches = (names: string[]) =>
   Array.from({ length: Math.ceil(names.length / NAMES_PER_QUERY) }, (_, i) => names.slice(i * NAMES_PER_QUERY, (i + 1) * NAMES_PER_QUERY))
 
-// Every stored row for these names in this project (or global), in any environment.
-async function storedRows(db: Db, project_id: string | null, names: string[]): Promise<Credential[]> {
-  const all: Credential[] = []
+// Every stored row for these names in this project (or global), in any environment. Only `columns` are read.
+async function storedRows<T = Meta>(db: Db, project_id: string | null, names: string[], columns: string = META): Promise<T[]> {
+  const all: T[] = []
   for (const batch of batches(names)) {
-    all.push(...await fetchAllRows<Credential>('credentials', (from, to) => {
-      const query = db.from('credentials').select('*').in('key_name', batch)
-      return (project_id === null ? query.eq('tier', 'global') : query.eq('project_id', project_id)).order('id').range(from, to)
+    all.push(...await fetchAllRows<T>('credentials', (from, to) => {
+      const query = db.from('credentials').select(columns).in('key_name', batch)
+      return (project_id === null ? query.eq('tier', 'global') : query.eq('project_id', project_id)).order('id').range(from, to) as unknown as PromiseLike<{ data: T[] | null; error: { message: string } | null }>
     }))
   }
   return all
 }
 
-// The category last saved for each name, in any project.
+// The category last saved for each name, in any project. The database picks it (migration 041): one row a name.
 async function rememberedCategories(db: Db, names: string[]): Promise<Map<string, Category>> {
   const found = new Map<string, Category>()
-  for (const batch of batches(names)) {
-    const rows = await fetchAllRows<{ key_name: string; category: string | null }>('credential categories', (from, to) =>
-      db.from('credentials').select('key_name, category').in('key_name', batch).not('category', 'is', null)
-        .order('updated_at', { ascending: false }).order('id').range(from, to))
-    for (const row of rows) {
-      if (!found.has(row.key_name) && isCategory(row.category)) found.set(row.key_name, row.category)
-    }
+  if (!names.length) return found
+  const { data, error } = await db.rpc('latest_credential_categories', { p_names: names })
+  if (error) throw new Error('read failed (credential categories)')
+  for (const row of (data ?? []) as { key_name: string; category: string }[]) {
+    if (isCategory(row.category)) found.set(row.key_name, row.category)
   }
   return found
 }
+
+const versionOf = (row: Meta | undefined) => (row ? { id: row.id, updated_at: row.updated_at } : null)
 
 export async function previewCredentials(db: Db, input: unknown): Promise<{ rows: PreviewRow[] } | Failure> {
   const target = parseTarget(input)
@@ -127,12 +139,13 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
         status: mine.some(r => r.environment === target.environment) ? 'existing' as const : 'new' as const,
         category: remembered.get(key_name) ?? suggestCategory(key_name),
         others: mine.filter(r => r.environment !== target.environment).map(r => r.environment),
+        stored: versionOf(mine.find(r => r.environment === target.environment)),
       }
     }),
   }
 }
 
-function sameAsStored(stored: Credential, row: WriteRow): boolean {
+function sameAsStored(stored: Pick<Credential, 'value'>, row: WriteRow): boolean {
   try {
     return decrypt(stored.value) === row.value
   } catch {
@@ -140,74 +153,117 @@ function sameAsStored(stored: Credential, row: WriteRow): boolean {
   }
 }
 
-// All or nothing: one upsert on id.
-export async function writeCredentials(db: Db, input: unknown): Promise<SaveCounts | Failure> {
+// A duplicate refused the batch. Which one it was is told from the rows that exist, not from constraint names.
+async function duplicate(db: Db, target: Target, added: string[]): Promise<Failure> {
+  const appeared = (await storedRows(db, target.project_id, added)).find(r => r.environment === target.environment)
+  if (appeared) return { error: REFRESH, stale: true, current: versionOf(appeared)! }
+  for (const batch of batches(added)) {
+    const { data, error } = await db.from('credentials').select('key_name').in('key_name', batch).limit(1)
+    if (error) break
+    if (data?.length) return { error: secondCopy(data[0].key_name) }
+  }
+  return { error: WRITE_FAILED }
+}
+
+type Written = { key_name: string; id: string; action: string }
+
+// The checked batch, ready for save_credentials (migration 041).
+async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'import') {
+  const names = rows.map(r => r.key_name)
+  const stored = (await storedRows<Credential>(db, target.project_id, names, '*')).filter(r => r.environment === target.environment)
+  const match = new Map(stored.map(r => [r.key_name, r]))
+  for (const row of rows) {
+    const old = match.get(row.key_name)
+    if (old?.id !== row.stored?.id || old?.updated_at !== row.stored?.updated_at) {
+      return { error: REFRESH, stale: true, current: row.stored ? undefined : versionOf(old)! } satisfies Failure
+    }
+  }
+
+  const remembered = await rememberedCategories(db, rows.filter(r => !r.category && !match.has(r.key_name)).map(r => r.key_name))
+  const counts: SaveCounts = { added: 0, updated: 0, unchanged: 0 }
+  const inserts: Partial<Credential>[] = []
+  const updates: Partial<Credential>[] = []
+  const checks: StoredVersion[] = []
+  const written: Written[] = []
+  for (const row of rows) {
+    const old = match.get(row.key_name)
+    const category = row.category ?? old?.category ?? remembered.get(row.key_name) ?? suggestCategory(row.key_name)
+    if (!old) {
+      const id = randomUUID()
+      counts.added++
+      written.push({ key_name: row.key_name, id, action: via })
+      inserts.push({
+        id, name: row.key_name, key_name: row.key_name, value: encrypt(row.value),
+        tier: target.project_id ? 'project' : 'global', project_id: target.project_id, notes: row.notes,
+        category, environment: target.environment,
+      })
+      continue
+    }
+    const sameValue = sameAsStored(old, row)
+    if (sameValue && old.category === category && (row.notes === null || row.notes === old.notes)) {
+      counts.unchanged++
+      checks.push(row.stored!)
+      continue
+    }
+    counts.updated++
+    written.push({ key_name: row.key_name, id: old.id, action: 'replace' })
+    updates.push({ ...row.stored!, value: sameValue ? old.value : encrypt(row.value), category, notes: row.notes ?? old.notes })
+  }
+  return { counts, inserts, updates, checks, written }
+}
+
+// All or nothing: one database function, one transaction.
+export async function writeCredentials(
+  db: Db,
+  input: unknown,
+  by: { actor: string; via: 'add' | 'import' },
+): Promise<SaveCounts | Failure> {
   const target = parseTarget(input)
   if ('error' in target) return target
   if (tooBigToSend(input)) return { error: 'This is too much to save at once. Save fewer keys at a time.' }
   const rows = parseRows((input as Record<string, unknown>).rows)
   if (!Array.isArray(rows)) return rows
-  const missing = await projectExists(db, target.project_id)
-  if (missing) return missing
 
-  const names = rows.map(r => r.key_name)
-  const stored = (await storedRows(db, target.project_id, names)).filter(r => r.environment === target.environment)
-  const match = new Map(stored.map(r => [r.key_name, r]))
-  const changed = rows.filter(r => r.existing !== match.has(r.key_name))
-  if (changed.length) return { error: REFRESH, stale: changed[0].existing ? 'vanished' : 'appeared' }
-
-  const remembered = await rememberedCategories(db, rows.filter(r => !r.category && !match.has(r.key_name)).map(r => r.key_name))
-  const now = new Date().toISOString()
-  const counts: SaveCounts = { added: 0, updated: 0, unchanged: 0 }
-  // Every object needs the same keys: PostgREST fills a column missing from one row with null.
-  const writes: Credential[] = []
-  for (const row of rows) {
-    const old = match.get(row.key_name)
-    const category = row.category ?? old?.category ?? remembered.get(row.key_name) ?? suggestCategory(row.key_name)
-    const sameValue = old ? sameAsStored(old, row) : false
-    if (old && sameValue && old.category === category && (row.notes === null || row.notes === old.notes)) {
-      counts.unchanged++
-      continue
-    }
-    if (old) counts.updated++
-    else counts.added++
-    writes.push({
-      id: old?.id ?? randomUUID(),
-      name: old?.name ?? row.key_name,
-      key_name: row.key_name,
-      value: old && sameValue ? old.value : encrypt(row.value),
-      tier: old?.tier ?? (target.project_id ? 'project' : 'global'),
-      project_id: old ? old.project_id : target.project_id,
-      is_default: old?.is_default ?? false,
-      is_mcp_accessible: old?.is_mcp_accessible ?? false,
-      notes: row.notes ?? old?.notes ?? null,
-      category,
-      environment: old ? old.environment : target.environment,
-      created_at: old?.created_at ?? now,
-      updated_at: now,
-    })
+  let planned
+  try {
+    const missing = await projectExists(db, target.project_id)
+    if (missing) return missing
+    planned = await plan(db, target, rows, by.via)
+  } catch {
+    return { error: READ_FAILED }
   }
-  if (!writes.length) return counts
+  if ('error' in planned) return planned as Failure
+  const { counts, inserts, updates, checks, written } = planned
+  if (!written.length) return counts
 
-  const { error } = await db.from('credentials').upsert(writes, { onConflict: 'id' })
-  if (error?.code === '23505') return { error: REFRESH, stale: 'appeared' }
+  const { error } = await db.rpc('save_credentials', { p_inserts: inserts, p_updates: updates, p_checks: checks })
+  if (error?.code === 'MC001') return { error: REFRESH, stale: true }
+  if (error?.code === '23505') {
+    try {
+      return await duplicate(db, target, inserts.map(r => r.key_name!))
+    } catch {
+      return { error: WRITE_FAILED }
+    }
+  }
   // Without a code the database never replied, and it may have saved first.
   if (error) return { error: error.code ? WRITE_FAILED : UNCONFIRMED }
 
-  try {
-    // A failed log entry must not report a save that happened as failed.
-    await db.from('credential_access_log').insert(writes.map(w => ({ key_name: w.key_name, accessed_by: 'ui-import' })))
-  } catch {}
-  return counts
+  const logged = await writeLog(db, written.map(w =>
+    logEntry(w.action, by.actor, { ...w, project_id: target.project_id, environment: target.environment })))
+  return logged ? counts : { ...counts, logFailed: true }
 }
 
-export type CredentialEdit = { value?: string; notes?: string | null; environment?: Environment | null }
+export type CredentialEdit = { value?: string; notes?: string | null; environment?: Environment | null; is_mcp_accessible?: boolean }
 
-// Only these three columns can be edited, whatever else the request carries.
+// Only these four columns can be edited, whatever else the request carries. The database sets updated_at.
 export function editUpdates(params: unknown): { updates: Partial<Credential> } | Failure {
   if (!isRecord(params)) return { error: 'The request was not understood.' }
-  const updates: Partial<Credential> = { updated_at: new Date().toISOString() }
-  const { value, notes, environment } = params
+  const updates: Partial<Credential> = {}
+  const { value, notes, environment, is_mcp_accessible } = params
+  if (is_mcp_accessible !== undefined) {
+    if (typeof is_mcp_accessible !== 'boolean') return { error: 'The request was not understood.' }
+    updates.is_mcp_accessible = is_mcp_accessible
+  }
   if (value !== undefined && value !== '') {
     if (typeof value !== 'string' || !value.trim()) return { error: 'The new value is empty.' }
     const problem = valueProblem(value)

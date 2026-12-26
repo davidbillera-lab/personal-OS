@@ -6,68 +6,123 @@ import { Credential, VaultItem, VaultItemType } from '@/lib/types'
 import { revalidatePath } from 'next/cache'
 import { embedVaultItem } from '@/lib/vault'
 import { requireOwner } from '@/lib/owner'
-import { CONFLICT, editUpdates, isUuid, type CredentialEdit } from '@/lib/credential-write'
+import { CONFLICT, DELETE_STALE, EDIT_STALE, editUpdates, isUuid, isVersion, type CredentialEdit } from '@/lib/credential-write'
+import { LOG_FAILED_NOTE } from '@/lib/credential-rules'
+import { fetchAllRows } from '@/lib/paginate'
+import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
+
+const unconfirmed = (what: string) => `The database did not answer, so the ${what} is not confirmed. Reload the page and look before trying again.`
 
 export type CredentialListItem = Omit<Credential, 'value'> & { masked_value: string }
 
 export async function listCredentials(): Promise<CredentialListItem[]> {
   await requireOwner()
   const supabase = createAdminSupabaseClient()
-  const { data, error } = await supabase
+  const rows = await fetchAllRows<Omit<CredentialListItem, 'masked_value'>>('credentials', (from, to) => supabase
     .from('credentials')
-    .select('id, name, key_name, tier, project_id, is_mcp_accessible, category, environment, notes, created_at, updated_at')
+    .select('id, name, key_name, tier, project_id, is_mcp_accessible, is_default, category, environment, notes, created_at, updated_at')
     .order('tier', { ascending: true })
     .order('name', { ascending: true })
-  if (error) throw new Error('Could not load credentials')
-  return (data ?? []).map(row => ({ ...row, masked_value: '••••••••' })) as CredentialListItem[]
+    .order('id')
+    .range(from, to)
+  ).catch(() => { throw new Error('Could not load credentials') })
+  return rows.map(row => ({ ...row, masked_value: '••••••••' }))
 }
 
-export async function updateCredential(id: string, params: CredentialEdit): Promise<{ error?: string }> {
-  await requireOwner()
-  if (!isUuid(id)) return { error: 'That key was not found.' }
+// What a change to one row answers. `warning`: it happened, but it is not in the activity log.
+type Changed = { error?: string; warning?: string }
+type LogRow = { id: string; key_name: string; project_id: string | null; environment: string | null }
+const LOG_COLUMNS = 'id, key_name, project_id, environment'
+
+// Logs the changed row and refreshes the page. Neither can turn a committed change into a failure.
+async function committed(done: string, action: string, userId: string, row: LogRow): Promise<Changed> {
+  const logged = await writeLog(createAdminSupabaseClient(), [logEntry(action, `owner:${userId}`, row)])
   try {
-    const edit = editUpdates(params)
-    if ('error' in edit) return { error: edit.error }
-    const supabase = createAdminSupabaseClient()
-    const { data, error } = await supabase.from('credentials').update(edit.updates).eq('id', id).select('id')
-    if (error) return { error: error.code === '23505' ? CONFLICT : 'Could not save the change.' }
-    // An update that matches no row is not an error to the database.
-    if (!data?.length) return { error: 'That key no longer exists, so nothing was saved. Reload the page.' }
+    revalidatePath('/vault')
+  } catch {}
+  return logged ? {} : { warning: `${done}, ${LOG_FAILED_NOTE}` }
+}
+
+// version: the updated_at the form or row was opened with.
+export async function updateCredential(id: string, version: string, params: CredentialEdit): Promise<Changed> {
+  const { userId } = await requireOwner()
+  if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
+  let edit
+  try {
+    edit = editUpdates(params)
   } catch {
     return { error: 'Could not save the change.' }
   }
-  revalidatePath('/vault')
-  return {}
+  if ('error' in edit) return { error: edit.error }
+  let row: LogRow
+  try {
+    const { data, error } = await createAdminSupabaseClient()
+      .from('credentials').update(edit.updates).eq('id', id).eq('updated_at', version).select(LOG_COLUMNS)
+    // Without a code the database never replied, and it may have saved first.
+    if (error) return { error: error.code === '23505' ? CONFLICT : error.code ? 'Could not save the change.' : unconfirmed('change') }
+    // An update that matches no row is not an error to the database.
+    if (!data?.length) return { error: EDIT_STALE }
+    row = data[0]
+  } catch {
+    return { error: unconfirmed('change') }
+  }
+  return committed('Saved', 'edit', userId, row)
 }
 
-export async function deleteCredential(id: string): Promise<{ error?: string }> {
-  await requireOwner()
-  if (!isUuid(id)) return { error: 'That key was not found.' }
+export async function deleteCredential(id: string, version: string): Promise<Changed> {
+  const { userId } = await requireOwner()
+  if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
+  let row: LogRow
+  try {
+    const { data, error } = await createAdminSupabaseClient()
+      .from('credentials').delete().eq('id', id).eq('updated_at', version).select(LOG_COLUMNS)
+    if (error) return { error: error.code ? 'Could not delete the key.' : unconfirmed('delete') }
+    if (!data?.length) return { error: DELETE_STALE }
+    row = data[0]
+  } catch {
+    return { error: unconfirmed('delete') }
+  }
+  return committed('Deleted', 'delete', userId, row)
+}
+
+// Makes one row the answer to name-only lookups. Agent access is left as it is.
+export async function makeDefaultCredential(id: string, version: string): Promise<Changed> {
+  const { userId } = await requireOwner()
+  if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
   const supabase = createAdminSupabaseClient()
-  const { error } = await supabase.from('credentials').delete().eq('id', id)
-  if (error) return { error: 'Could not delete the key.' }
-  revalidatePath('/vault')
-  return {}
+  try {
+    const { error } = await supabase.rpc('make_default_credential', { p_id: id, p_updated_at: version })
+    if (error) {
+      if (error.code === 'MC001' || error.code === '23505') return { error: EDIT_STALE }
+      return { error: error.code ? 'Could not change the default.' : unconfirmed('change') }
+    }
+  } catch {
+    return { error: unconfirmed('change') }
+  }
+  // The change stands even if the row cannot be read back for the log.
+  let row: LogRow = { id, key_name: '', project_id: null, environment: null }
+  try {
+    const { data } = await supabase.from('credentials').select(LOG_COLUMNS).eq('id', id).maybeSingle()
+    if (data) row = data
+  } catch {}
+  return committed('Default changed', 'make_default', userId, row)
 }
 
-export async function revealCredential(id: string): Promise<{ value?: string; error?: string }> {
-  await requireOwner()
+export async function revealCredential(id: string): Promise<{ value?: string; error?: string; warning?: string }> {
+  const { userId } = await requireOwner()
   if (!isUuid(id)) return { error: 'That key was not found.' }
   const supabase = createAdminSupabaseClient()
   const { data, error } = await supabase
     .from('credentials')
-    .select('value, key_name')
+    .select(`value, ${LOG_COLUMNS}`)
     .eq('id', id)
     .single()
   if (error || !data) return { error: 'That key was not found.' }
 
-  await supabase.from('credential_access_log').insert({
-    key_name: data.key_name,
-    accessed_by: 'ui',
-  })
+  const logged = await writeLog(supabase, [logEntry('reveal', `owner:${userId}`, data)])
 
   try {
-    return { value: decrypt(data.value) }
+    return { value: decrypt(data.value), ...(logged ? {} : { warning: `Shown, ${LOG_FAILED_NOTE}` }) }
   } catch {
     return { error: 'Decryption failed — check CREDENTIAL_ENCRYPTION_KEY' }
   }

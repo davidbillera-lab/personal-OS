@@ -226,8 +226,27 @@ describe('parseEnv on a 1 MB hostile paste', () => {
     ['the same key over and over', fill('A=1\n')],
     ['export chains', fill('export ')],
   ])('%s', (_name, text) => {
-    const started = performance.now()
-    parseEnv(text)
-    expect(performance.now() - started).toBeLessThan(900)
+    // Growth, not wall-clock: 8x the input may cost about 8x, never the 64x of quadratic work. A loaded runner slows both.
+    const time = (input: string) => Math.min(...[1, 2, 3].map(() => {
+      const started = performance.now()
+      parseEnv(input)
+      return performance.now() - started
+    }))
+    const small = time(text.slice(0, text.length / 8))
+    expect(time(text)).toBeLessThan(Math.max(small, 10) * 24)
+  }, 60_000)
+})
+
+describe('limits on what is listed', () => {
+  it('counts every problem and lists the first 20', () => {
+    const { problems, problemCount } = parseEnv('junk line\n'.repeat(500) + 'ZQE=\n')
+    expect(problemCount).toBe(501)
+    expect(problems.map(p => p.line)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1))
+  })
+
+  it('caps the line numbers of a repeated key', () => {
+    const [entry] = parseEnv('ZQA=1\n'.repeat(1000)).entries
+    expect(entry.warnings[0].message).toBe(`ZQA is set on lines ${Array.from({ length: 20 }, (_, i) => i + 1).join(', ')} and 980 more; line 1000 is used`)
+    expect(parseEnv('ZQA=1\n'.repeat(30) + 'ZQA=').problems[0].reason).toContain('and 10 more)')
   })
 })

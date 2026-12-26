@@ -9,6 +9,8 @@
 import { createCipheriv, randomBytes } from 'crypto'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { logEntry, LOG_FAILED } from './lib/credential-audit.mjs'
+import { pickSeedRow } from './lib/credential-default.mjs'
 
 // Load secrets from an external file (scripts/seed-vault.secrets.json)
 // This file MUST be gitignored. If it's not present, the script will abort.
@@ -69,12 +71,49 @@ async function upsertCredential(cred) {
     { headers }
   )
   if (!found.ok) return failed(cred, found)
-  const [existing] = await found.json()
+  let [existing] = await found.json()
 
-  const res = existing
-    ? await fetch(`${table}?id=eq.${existing.id}`, { method: 'PATCH', headers, body: JSON.stringify(body) })
-    : await fetch(table, { method: 'POST', headers, body: JSON.stringify({ ...body, is_default: true }) })
-  return res.ok || failed(cred, res)
+  // The log takes names and ids only. A failed entry is reported, not treated as a failed save.
+  const log = async (action, row) => {
+    const entry = logEntry(action, 'seed-vault', { ...row, key_name: cred.key_name })
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/credential_access_log`, { method: 'POST', headers, body: JSON.stringify(entry) })
+    if (!res.ok) console.error(LOG_FAILED)
+  }
+  const returning = { ...headers, Prefer: 'return=representation' }
+  const columns = 'select=id,project_id,environment'
+
+  if (!existing) {
+    const same = await fetch(`${table}?key_name=eq.${encodeURIComponent(cred.key_name)}&select=id,updated_at,tier,project_id`, { headers })
+    if (!same.ok) return failed(cred, same)
+    const row = pickSeedRow(await same.json(), cred)
+    if (row === 'ambiguous') {
+      console.error(`  ✗ ${cred.key_name} — stored without a default and it is not clear which row is meant. Use "Make default" on the vault page.`)
+      return false
+    }
+    if (!row) {
+      const added = await fetch(`${table}?${columns}`, { method: 'POST', headers: returning, body: JSON.stringify({ ...body, is_default: true }) })
+      if (!added.ok) return failed(cred, added)
+      await log('add', (await added.json())[0])
+      return true
+    }
+    const promoted = await fetch(`${SUPABASE_URL}/rest/v1/rpc/make_default_credential`, {
+      method: 'POST', headers, body: JSON.stringify({ p_id: row.id, p_updated_at: row.updated_at }),
+    })
+    if (!promoted.ok) return failed(cred, promoted)
+    await log('make_default', row)
+    existing = row
+  }
+
+  // The changed rows come back: an update that matches no row still answers OK.
+  const res = await fetch(`${table}?id=eq.${existing.id}&${columns}`, { method: 'PATCH', headers: returning, body: JSON.stringify(body) })
+  if (!res.ok) return failed(cred, res)
+  const [changed] = await res.json()
+  if (!changed) {
+    console.error(`  ✗ ${cred.key_name} — the stored row was gone, nothing updated`)
+    return false
+  }
+  await log('replace', changed)
+  return true
 }
 
 // Name, status and error code only: the response body can include the failing row.

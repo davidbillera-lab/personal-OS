@@ -21,22 +21,26 @@ vi.mock('@/lib/supabase', async () => {
 
 import { decrypt, encrypt } from '@/lib/crypto'
 import { callTool } from '@/lib/mcp-tools'
+import { pickSeedRow } from '../scripts/lib/credential-default.mjs'
 
 type Row = Record<string, unknown>
-const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, hideDefaultOnce: false }
+const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, hideDefaultOnce: false, oldRule: false }
 
 function conflicts(row: Row) {
   const env = (r: Row) => r.environment ?? ''
   return db.credentials.some(o =>
     (row.project_id && o.project_id === row.project_id && o.key_name === row.key_name && env(o) === env(row)) ||
     (row.tier === 'global' && o.tier === 'global' && o.key_name === row.key_name && env(o) === env(row)) ||
-    (row.is_default && o.is_default && o.key_name === row.key_name))
+    (row.is_default && o.is_default && o.key_name === row.key_name) ||
+    (db.oldRule && o.key_name === row.key_name))
 }
 
 let server: Server
 let child: ChildProcessWithoutNullStreams
 const waiting = new Map<number, (msg: { result: { content: { text: string }[]; isError?: boolean } }) => void>()
 let nextId = 0
+const pending = new Map<number, (e: Error) => void>()
+let childDown = ''
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -51,7 +55,11 @@ beforeAll(async () => {
       }
       const single = String(req.headers.accept).includes('vnd.pgrst.object')
       if (db.fail) return send(500, { code: 'XX000', message: 'raw-internal-detail', details: 'raw-internal-detail' })
-      if (table === 'credential_access_log') { db.log.push(JSON.parse(body)); return send(201) }
+      if (table === 'credential_access_log') {
+        if (db.logFail) return send(500, { code: 'XX000', message: 'raw-internal-detail' })
+        db.log.push(...[JSON.parse(body)].flat())
+        return send(201)
+      }
       if (req.method === 'POST') {
         db.inserts++
         const row = { id: randomUUID(), ...JSON.parse(body) }
@@ -60,10 +68,12 @@ beforeAll(async () => {
         return send(201, single ? { id: row.id, name: row.name } : [row])
       }
       const filters = [...url.searchParams].filter(([k]) => k !== 'select')
-      if (db.hideDefaultOnce && url.searchParams.get('select') === 'is_default,tier') { db.hideDefaultOnce = false; return send(200, []) }
+      // The first question capture asks: is there a default for this name?
+      if (db.hideDefaultOnce && url.searchParams.get('select') === 'environment') { db.hideDefaultOnce = false; return send(200, []) }
       const columns = url.searchParams.get('select')!.split(',')
       send(200, db.credentials
         .filter(r => filters.every(([k, v]) => `eq.${String(r[k])}` === v))
+        .slice(0, 1000) // PostgREST's row cap
         .map(r => Object.fromEntries(columns.map(c => [c, r[c]]))))
     })
   })
@@ -80,6 +90,16 @@ beforeAll(async () => {
     } as unknown as NodeJS.ProcessEnv,
     windowsHide: true,
   })
+  // A server that cannot start is reported as that, with its cause, not as a timeout.
+  let stderr = ''
+  child.stderr.on('data', c => { stderr = (stderr + c).slice(-2000) })
+  const died = (why: string) => {
+    childDown = `mcp-server.mjs ${why}: ${stderr.trim() || 'no output on stderr'}`
+    for (const fail of pending.values()) fail(new Error(childDown))
+    pending.clear()
+  }
+  child.on('error', e => died(`could not be started (${e.message})`))
+  child.on('exit', code => died(`exited with code ${code}`))
   createInterface({ input: child.stdout }).on('line', line => {
     const msg = JSON.parse(line)
     waiting.get(msg.id)?.(msg)
@@ -92,15 +112,18 @@ afterAll(async () => {
   await new Promise(done => server.close(done))
 })
 
-beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, hideDefaultOnce: false }) })
+beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, hideDefaultOnce: false, oldRule: false }) })
 
 type Args = Record<string, string | undefined>
 type Call = (tool: string, args: Args) => Promise<string>
 
 const viaStdio: Call = (tool, args) => new Promise((resolve, reject) => {
+  if (childDown) return reject(new Error(childDown))
   const id = ++nextId
+  pending.set(id, reject)
   waiting.set(id, ({ result }) => {
     waiting.delete(id)
+    pending.delete(id)
     const text = result.content[0].text
     if (result.isError) reject(new Error(text.replace(/^Error: /, '')))
     else resolve(text)
@@ -121,9 +144,12 @@ function add(value: string, over: Row = {}) {
   return row
 }
 
-const servers: [string, Call][] = [['lib/mcp-tools.ts', (t, a) => callTool(t, a)], ['mcp-server.mjs', viaStdio]]
+const servers: [string, Call, string][] = [
+  ['lib/mcp-tools.ts', (t, a) => callTool(t, a, 'key:test-client'), 'key:test-client'],
+  ['mcp-server.mjs', viaStdio, 'mcp-stdio'],
+]
 
-describe.each(servers)('%s', (_label, call) => {
+describe.each(servers)('%s', (_label, call, actor) => {
   const get = async (args: Args = {}) => JSON.parse(await call('mc_get_credential', { key_name: 'MY_KEY', ...args }))
   const fails = async (args: Args = {}) => {
     try { await get(args) } catch (e) { return (e as Error).message }
@@ -139,7 +165,7 @@ describe.each(servers)('%s', (_label, call) => {
     add('global-live', { environment: 'live' })
     expect(await get()).toEqual(before)
     expect(await get({ project_id: '', environment: '' })).toEqual(before)
-    expect(db.log.every(l => l.key_name === 'MY_KEY' && Object.keys(l).length === 2)).toBe(true)
+    expect(db.log.map(l => [l.key_name, l.action, l.accessed_by, l.claimed_name])).toEqual(Array(3).fill(['MY_KEY', 'read', actor, null]))
   })
 
   it('name only takes the default whatever its tier, else the global rows', async () => {
@@ -225,6 +251,50 @@ describe.each(servers)('%s', (_label, call) => {
     expect(await fails({ project_id: 'nope' })).toBe('project_id must be a project UUID')
   })
 
+  it('logs which row was read, the authenticated actor apart from the claimed name, and no value', async () => {
+    const row = add('canary-secret', { project_id: A, environment: 'live' })
+    await get({ project_id: A, environment: 'live', agent_name: 'i-am-the-owner' })
+    expect(db.log).toEqual([{
+      key_name: 'MY_KEY', action: 'read', accessed_by: actor, claimed_name: 'i-am-the-owner',
+      credential_id: row.id, project_id: A, environment: 'live',
+    }])
+    expect(JSON.stringify(db.log)).not.toContain('canary-secret')
+    expect(JSON.stringify(db.log)).not.toContain(row.value as string)
+  })
+
+  it('a failed log entry does not fail the read or the capture, and is logged as fixed text', async () => {
+    add('v', { is_default: true })
+    db.logFail = true
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect((await get()).value).toBe('v')
+    await capture({ project_id: A })
+    expect(db.credentials).toHaveLength(2)
+    expect(spy.mock.calls.flat().every(m => m === '[credentials] activity log write failed')).toBe(true)
+    spy.mockRestore()
+  })
+
+  it('answers with more than 1000 rows of one name, past the row cap', async () => {
+    for (let i = 0; i < 1100; i++) add('other', { project_id: randomUUID() })
+    add('the-default', { project_id: B, is_default: true })
+    add('a-own', { project_id: A, environment: 'live' })
+    add('global', { environment: 'development' })
+    expect((await get()).value).toBe('the-default')
+    expect((await get({ project_id: A })).value).toBe('a-own')
+    expect((await get({ project_id: A, environment: 'development' })).value).toBe('global')
+    expect((await get({ environment: 'development' })).value).toBe('global')
+    await call('mc_capture_credential', { name: 'my key', value: 'x', project_id: randomUUID() })
+    expect(db.credentials.at(-1)!.is_default).toBe(false)
+    expect(db.inserts).toBe(1)
+  }, 60_000)
+
+  it('capture while the old unique rule stands: a second copy is refused in plain words', async () => {
+    db.oldRule = true
+    await call('mc_capture_credential', { name: 'my key', value: 'x', project_id: A })
+    await expect(call('mc_capture_credential', { name: 'my key', value: 'y', project_id: B })).rejects.toThrow('MY_KEY is already stored under another project or environment')
+    await expect(call('mc_capture_credential', { name: 'my key', value: 'y', project_id: A })).rejects.toThrow('already stored for this project and environment (unlabeled)')
+    expect(db.credentials).toHaveLength(1)
+  })
+
   const capture = (args: Args = {}) => call('mc_capture_credential', { name: 'my key', value: 'captured', ...args })
 
   it('capture: first of a name is the default, later ones are not, all with agent access off', async () => {
@@ -235,6 +305,9 @@ describe.each(servers)('%s', (_label, call) => {
       ['MY_KEY', 'project', null, false, false],
     ])
     expect(decrypt(db.credentials[0].value as string)).toBe('captured')
+    expect(db.log.map(l => [l.action, l.accessed_by, l.credential_id, l.project_id, l.environment])).toEqual(
+      db.credentials.map(r => ['capture', actor, r.id, r.project_id, r.environment]),
+    )
   })
 
   it('capture: does not take over a name that a global row already answers', async () => {
@@ -245,7 +318,7 @@ describe.each(servers)('%s', (_label, call) => {
   })
 
   it('capture: losing the race for the default retries once as non-default', async () => {
-    add('default', { is_default: true })
+    add('default', { is_default: true, project_id: B })
     db.hideDefaultOnce = true
     await capture({ project_id: A })
     expect(db.inserts).toBe(2)
@@ -266,5 +339,15 @@ describe.each(servers)('%s', (_label, call) => {
     expect(db.inserts).toBe(0)
     db.fail = true
     await expect(capture()).rejects.toThrow(/^Could not store MY_KEY: database error$/)
+  })
+})
+
+describe('which row a seed entry means', () => {
+  const rows = [{ id: 'g', tier: 'global', project_id: null }, { id: 'a', tier: 'project', project_id: 'A' }, { id: 'a2', tier: 'project', project_id: 'A' }]
+  it('promotes only an unambiguous row in the entry\'s own scope', () => {
+    expect(pickSeedRow([], { project_id: null })).toBeNull()
+    expect(pickSeedRow(rows, { project_id: null })).toMatchObject({ id: 'g' })
+    expect(pickSeedRow(rows, { project_id: 'A' })).toBe('ambiguous')
+    expect(pickSeedRow(rows, { project_id: 'B' })).toBe('ambiguous')
   })
 })

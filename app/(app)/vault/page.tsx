@@ -2,11 +2,11 @@
 
 import { useEffect, useState, useTransition } from 'react'
 import Link from 'next/link'
-import { listVaultItems, listCredentials, listProjectNames, createVaultItem, revealCredential, updateCredential, deleteCredential, type VaultItemListItem, type CredentialListItem } from './actions'
+import { listVaultItems, listCredentials, listProjectNames, createVaultItem, revealCredential, updateCredential, deleteCredential, makeDefaultCredential, type VaultItemListItem, type CredentialListItem } from './actions'
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
-import { CredentialForm, EnvImport, MASKED_STYLE } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, settle, type Environment } from '@/lib/credential-rules'
+import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, deleteText, makeDefaultText, settle, type Environment } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -137,6 +137,9 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
   const [revealing, setRevealing] = useState<Record<string, boolean>>({})
   const [revealErrors, setRevealErrors] = useState<Record<string, string>>({})
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [editVersion, setEditVersion] = useState('') // as the form was opened, so a later change is not overwritten
+  const [editAccess, setEditAccess] = useState(false)
+  const [notice, setNotice] = useState('') // something happened, but not everything went well
   const [editValue, setEditValue] = useState('')
   const [editNotes, setEditNotes] = useState('')
   const [editEnvironment, setEditEnvironment] = useState<Environment | ''>('')
@@ -155,7 +158,8 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
   )
   const filtered = inScope.filter(c => envFilter === 'all' || (c.environment ?? 'unlabeled') === envFilter)
   const projectLabel = (c: CredentialListItem) =>
-    c.project_id ? projects.find(p => p.id === c.project_id)?.name ?? 'Unknown project' : c.tier === 'global' ? 'Global' : 'No project'
+    c.project_id ? projects.find(p => p.id === c.project_id)?.name ?? 'Unknown project' : c.tier === 'global' ? 'Global' : 'Project deleted'
+  const placeLabel = (c: CredentialListItem) => `${projectLabel(c)}, ${c.environment ? ENVIRONMENT_LABELS[c.environment] : 'unlabeled'}`
 
   async function handleReveal(cred: CredentialListItem) {
     const { id } = cred
@@ -164,7 +168,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     try {
       const res = await revealCredential(id)
       if (res.value) setRevealed(prev => ({ ...prev, [version(cred)]: res.value! }))
-      if (res.error) setRevealErrors(prev => ({ ...prev, [id]: res.error! }))
+      if (res.error || res.warning) setRevealErrors(prev => ({ ...prev, [id]: res.error ?? res.warning! }))
     } catch (err) {
       setRevealErrors(prev => ({ ...prev, [id]: err instanceof Error ? err.message : 'Reveal failed' }))
     } finally {
@@ -174,6 +178,8 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
 
   function startEdit(cred: CredentialListItem) {
     setEditingId(cred.id)
+    setEditVersion(cred.updated_at)
+    setEditAccess(cred.is_mcp_accessible)
     setEditValue('')
     setEditNotes(cred.notes ?? '')
     setEditEnvironment(cred.environment ?? '')
@@ -192,13 +198,15 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setSaving(true)
     setSaveError('')
     // Blank means keep the stored value.
-    const res = await settle(() => updateCredential(id, {
+    const res = await settle(() => updateCredential(id, editVersion, {
       value: editValue || undefined,
       notes: editNotes.trim() || null,
       environment: editEnvironment || null,
+      is_mcp_accessible: editAccess,
     }))
     setSaving(false)
     if (res.error) { setSaveError(res.error); return }
+    setNotice('warning' in res ? res.warning ?? '' : '')
     setEditValue('')
     setSaveSuccess(true)
     setTimeout(() => {
@@ -208,13 +216,29 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     }, 800)
   }
 
-  async function handleDelete(id: string, name: string) {
-    if (!confirm(`Delete "${name}"? This cannot be undone.`)) return
+  async function handleDelete(cred: CredentialListItem) {
+    const { id, updated_at } = cred
+    if (!confirm(deleteText(cred))) return
     setDeleting(prev => ({ ...prev, [id]: true }))
     setDeleteError('')
-    const res = await settle(() => deleteCredential(id))
+    setNotice('')
+    const res = await settle(() => deleteCredential(id, updated_at))
     setDeleting(prev => ({ ...prev, [id]: false }))
     if (res.error) { setDeleteError(res.error); return }
+    setNotice('warning' in res ? res.warning ?? '' : '')
+    onReload()
+  }
+
+  async function handleMakeDefault(cred: CredentialListItem) {
+    const current = credentials.find(c => c.key_name === cred.key_name && c.is_default)
+    if (!confirm(makeDefaultText(cred.key_name, placeLabel(cred), current ? placeLabel(current) : null, cred.is_mcp_accessible))) return
+    setSaving(true)
+    setDeleteError('')
+    setNotice('')
+    const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at))
+    setSaving(false)
+    if (res.error) { setDeleteError(res.error); return }
+    setNotice('warning' in res ? res.warning ?? '' : '')
     onReload()
   }
 
@@ -242,6 +266,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
         </select>
       </div>
       {deleteError && <p role="alert" className="text-xs text-red-400">{deleteError}</p>}
+      {notice && <p role="status" className="text-xs text-amber-400">{notice}</p>}
       {filtered.length === 0 && <p className="text-xs text-gray-500">No keys match this filter.</p>}
       {filtered.map(cred => (
         <div key={cred.id} className="rounded-xl border border-white/10 bg-white/3 px-4 py-3">
@@ -262,6 +287,11 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 value={editValue}
                 onChange={e => setEditValue(e.target.value)}
               />
+              <ValueNotes value={editValue} environment={editEnvironment} />
+              <label className="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
+                <input type="checkbox" checked={editAccess} onChange={e => setEditAccess(e.target.checked)} />
+                Agents can read this key
+              </label>
               <select
                 aria-label="Environment"
                 className={inputCls}
@@ -280,7 +310,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
               />
               {saveError && <p role="alert" className="text-xs text-red-400">{saveError}</p>}
               <div className="flex gap-2 justify-end">
-                <button onClick={cancelEdit} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded">Cancel</button>
+                <button onClick={cancelEdit} disabled={saving} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded disabled:opacity-40">Cancel</button>
                 <button
                   onClick={() => handleSave(cred.id)}
                   disabled={saving || saveSuccess}
@@ -301,6 +331,9 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                   <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 shrink-0 ${ENV_BADGE[cred.environment ?? 'unlabeled']}`}>
                     {cred.environment ? ENVIRONMENT_LABELS[cred.environment] : 'Unlabeled'}
                   </span>
+                  {cred.is_default && (
+                    <span title="Agents asking for this key by name only get this one." className="rounded-full bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30 px-1.5 py-0.5 text-[9px] font-medium">Default</span>
+                  )}
                   <span className="text-[10px] text-gray-500">🔒</span>
                   {cred.is_mcp_accessible && (
                     <span className="rounded-full bg-green-500/15 text-green-300 ring-1 ring-green-500/30 px-1.5 py-0.5 text-[9px] font-medium">MCP</span>
@@ -309,7 +342,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 <p className="text-xs text-gray-500 font-mono truncate">{cred.key_name}</p>
                 <p className="text-xs text-gray-500">{projectLabel(cred)}{cred.category ? ` · ${cred.category}` : ''}</p>
                 {revealed[version(cred)] && (
-                  <p className="text-xs text-amber-300 font-mono mt-1 break-all">{revealed[version(cred)]}</p>
+                  <p className="text-xs text-amber-300 font-mono mt-1 break-all whitespace-pre-wrap">{revealed[version(cred)]}</p>
                 )}
                 {revealErrors[cred.id] && (
                   <p className="text-xs text-red-400 mt-1">{revealErrors[cred.id]}</p>
@@ -328,14 +361,24 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                     {revealing[cred.id] ? '…' : 'Reveal'}
                   </button>
                 )}
+                {!cred.is_default && (
+                  <button
+                    onClick={() => handleMakeDefault(cred)}
+                    disabled={saving}
+                    className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors disabled:opacity-40"
+                  >
+                    Make default
+                  </button>
+                )}
                 <button
                   onClick={() => startEdit(cred)}
-                  className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors"
+                  disabled={saving}
+                  className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors disabled:opacity-40"
                 >
                   Edit
                 </button>
                 <button
-                  onClick={() => handleDelete(cred.id, cred.name)}
+                  onClick={() => handleDelete(cred)}
                   disabled={deleting[cred.id]}
                   className="text-xs text-gray-500 hover:text-red-400 border border-white/10 hover:border-red-500/30 rounded px-2 py-1 transition-colors disabled:opacity-40"
                 >

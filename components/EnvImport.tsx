@@ -1,16 +1,16 @@
 'use client'
 
-// The bulk importer and the single-credential form. Values stay in React state and are never rendered,
-// logged or stored in the browser.
+// The bulk importer and the single-credential form. The paste box shows what is pasted; the other value
+// fields and the check list mask it. Nothing here logs values or writes them to browser storage.
 
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { previewEnvImport, saveEnvImport, saveCredential } from '@/app/(app)/vault/import-actions'
-import { parseEnv, type EnvProblem } from '@/lib/env-parse'
+import { environmentWarning, parseEnv, type EnvProblem } from '@/lib/env-parse'
 import { CATEGORIES, suggestCategory, type Category } from '@/lib/env-categories'
 import {
-  ENVIRONMENTS, ENVIRONMENT_LABELS, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
-  buildCandidates, buildImportRows, byteLength, isKeyName, resultText, settle, tooBigToSend, toSaveRows,
-  type Environment, type ImportRow,
+  ENVIRONMENTS, ENVIRONMENT_LABELS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
+  buildCandidates, buildImportRows, byteLength, isKeyName, mergeRefresh, resultText, selectAllNew, settle, tooBigToSend, toSaveRows,
+  type Environment, type ImportRow, type StoredVersion,
 } from '@/lib/credential-rules'
 
 type Project = { id: string; name: string }
@@ -22,6 +22,25 @@ const darkOption = { backgroundColor: '#111827', color: 'white' }
 export const MASKED_STYLE = { WebkitTextSecurity: 'disc' } as CSSProperties
 
 const projectIdFor = (scope: string) => (scope === 'global' ? null : scope)
+
+// Shown under a typed value: what saving will change, a test/live mix-up, and a browser that cannot mask.
+export function ValueNotes({ value, environment }: { value: string; environment: Environment | '' }) {
+  if (!value) return null
+  const warning = environment ? environmentWarning(value, environment) : null
+  return (
+    <>
+      {value !== value.trim() && (
+        <p className="text-xs text-amber-400">
+          The spaces or line breaks at the start or end will be removed. If the value really needs them, put it in quotes in a .env file and use Import .env.
+        </p>
+      )}
+      {warning && <p className="text-xs text-amber-400">{warning.message}</p>}
+      {typeof CSS !== 'undefined' && !CSS.supports('-webkit-text-security', 'disc') && (
+        <p className="text-xs text-amber-400">This browser cannot hide the value: it shows as you type.</p>
+      )}
+    </>
+  )
+}
 
 function TargetFields({ projects, scope, environment, onScope, onEnvironment }: {
   projects: Project[]
@@ -61,6 +80,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   const [file, setFile] = useState<{ name: string; text: string } | null>(null)
   const [rows, setRows] = useState<ImportRow[]>([])
   const [problems, setProblems] = useState<EnvProblem[]>([])
+  const [problemCount, setProblemCount] = useState(0)
   const [busy, setBusy] = useState<'preview' | 'save' | null>(null)
   const [error, setError] = useState('')
   const [result, setResult] = useState('')
@@ -75,6 +95,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     setFile(null)
     setRows([])
     setProblems([])
+    setProblemCount(0)
     if (fileInput.current) fileInput.current.value = ''
   }
 
@@ -86,13 +107,15 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     onClose()
   }
   const closeRef = useRef(close)
-  useEffect(() => { closeRef.current = close })
+  const clearRef = useRef(clearSecrets)
+  useEffect(() => { closeRef.current = close; clearRef.current = clearSecrets })
 
   useEffect(() => {
     const counters = latest.current
     dialogRef.current?.focus()
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeRef.current() }
-    const onLeave = () => closeRef.current()
+    // Leaving the page drops the values even while a save is in flight; its result still shows if the page returns.
+    const onLeave = () => { clearRef.current(); closeRef.current() }
     window.addEventListener('keydown', onKey)
     window.addEventListener('pagehide', onLeave)
     return () => {
@@ -116,15 +139,16 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   }
 
   async function pickFile(picked: File | undefined) {
+    if (!picked) return // a cancelled dialog changes nothing
     const read = ++latest.current.file
+    // Dropped before reading, so Check keys can never fall back to what was there before this choice.
+    setPasted('')
     setFile(null)
     setError('')
-    if (!picked) return
     if (picked.size > MAX_REQUEST_BYTES) { setError('That file is too large. The limit is about 900 KB.'); return }
     try {
       const text = await picked.text()
       if (read !== latest.current.file) return
-      setPasted('')
       setFile({ name: picked.name, text })
     } catch {
       if (read === latest.current.file) setError('Could not read that file.')
@@ -136,17 +160,19 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     if (!scope || !environment) { setError('Choose a project or Global, and Development, Live or Both.'); return }
     const text = file?.text ?? pasted
     if (byteLength(text) > MAX_REQUEST_BYTES) { setError('That is too much text. The limit is about 900 KB.'); return }
-    const { candidates, problems: found } = buildCandidates(parseEnv(text), environment)
+    const { candidates, total, problems: found, problemCount: count } = buildCandidates(parseEnv(text), environment)
     setProblems(found)
-    if (!candidates.length) { setError('No keys found. Each line should look like NAME=value.'); return }
-    if (candidates.length > MAX_ROWS) { setError(`That has ${candidates.length} keys. The limit is ${MAX_ROWS} at a time.`); return }
+    setProblemCount(count)
+    if (!total) { setError('No keys found. Each line should look like NAME=value.'); return }
+    if (total > MAX_ROWS) { setError(`That has ${total} keys. The limit is ${MAX_ROWS} at a time.`); return }
 
     const id = start('preview')
     const res = await settle(() => previewEnvImport({ project_id: projectIdFor(scope), environment, key_names: candidates.map(c => c.key) }))
     if (id !== latest.current.request) return
     finish()
     if (!('rows' in res) || !res.rows) { setError(res.error ?? 'Could not check the keys.'); return }
-    setRows(buildImportRows(candidates, res.rows, environment))
+    const next = buildImportRows(candidates, res.rows, environment)
+    setRows(prev => (step === 'check' ? mergeRefresh(prev, next) : next))
     setStep('check')
   }
 
@@ -162,14 +188,16 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     finish()
     if (res.error !== undefined || !('added' in res)) { setError(res.error ?? 'Could not save.'); return }
     clearSecrets()
-    setResult(resultText({ added: res.added ?? 0, updated: res.updated ?? 0, unchanged: res.unchanged ?? 0 }))
+    const counts = resultText({ added: res.added ?? 0, updated: res.updated ?? 0, unchanged: res.unchanged ?? 0 })
+    setResult('logFailed' in res && res.logFailed ? `${counts}. Saved, ${LOG_FAILED_NOTE}` : counts)
     setStep('done')
     onImported()
   }
 
   const update = (key: string, change: Partial<ImportRow>) => setRows(prev => prev.map(r => (r.key === key ? { ...r, ...change } : r)))
-  const tickAll = (ticked: boolean) => setRows(prev => prev.map(r => ({ ...r, ticked })))
+  const selectNone = () => setRows(prev => prev.map(r => ({ ...r, ticked: false })))
   const ticked = rows.filter(r => r.ticked).length
+  const changed = rows.filter(r => r.changed).length
   const projectName = scope === 'global' ? 'Global' : projects.find(p => p.id === scope)?.name ?? ''
 
   return (
@@ -214,16 +242,17 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
           <fieldset disabled={busy !== null} className="flex flex-col gap-3">
             <p className="text-sm text-gray-300">Saving to <span className="text-white">{projectName}</span>, {ENVIRONMENT_LABELS[environment]}.</p>
             <div className="flex gap-3 text-xs">
-              <button type="button" onClick={() => tickAll(true)} className="text-violet-300 hover:text-violet-200">Select all</button>
-              <button type="button" onClick={() => tickAll(false)} className="text-violet-300 hover:text-violet-200">Select none</button>
+              <button type="button" onClick={() => setRows(selectAllNew)} className="text-violet-300 hover:text-violet-200">Select all new</button>
+              <button type="button" onClick={selectNone} className="text-violet-300 hover:text-violet-200">Select none</button>
               <button type="button" onClick={preview} className="text-violet-300 hover:text-violet-200">Refresh preview</button>
             </div>
+            {changed > 0 && <p role="status" className="text-xs text-amber-400">{changed === 1 ? 'One key has' : `${changed} keys have`} changed since the last preview and {changed === 1 ? 'was' : 'were'} unticked.</p>}
             <ul className="flex flex-col gap-2">
               {rows.map(row => (
                 <li key={row.key} className="rounded-lg border border-white/10 px-3 py-2">
                   <div className="flex items-center gap-2 flex-wrap">
                     <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
-                      <input type="checkbox" checked={row.ticked} onChange={e => update(row.key, { ticked: e.target.checked })} />
+                      <input type="checkbox" checked={row.ticked} disabled={row.tooBig} onChange={e => update(row.key, { ticked: e.target.checked })} />
                       <span className="text-sm text-white font-mono truncate">{row.key}</span>
                     </label>
                     {row.isPublic && <span className="rounded-full bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30 px-2 py-0.5 text-[10px]">public</span>}
@@ -241,6 +270,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
                       {CATEGORIES.map(c => <option key={c} value={c} style={darkOption}>{c}</option>)}
                     </select>
                   </div>
+                  {row.changed && <p className="text-xs text-amber-400 mt-1">Changed since the last preview, so it was unticked.</p>}
                   {row.note && <p className="text-xs text-gray-400 mt-1">{row.note}</p>}
                   {row.warnings.map((w, i) => <p key={i} className="text-xs text-amber-400/90 mt-1">{w.message}</p>)}
                 </li>
@@ -255,6 +285,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
           <div className="mt-3 text-xs text-gray-400">
             <p>Lines that will not be imported:</p>
             <ul>{problems.map((p, i) => <li key={i}>Line {p.line}: {p.reason}</li>)}</ul>
+            {problemCount > problems.length && <p>and {problemCount - problems.length} more</p>}
           </div>
         )}
         {error && <p role="alert" className="mt-3 text-sm text-red-400">{error}</p>}
@@ -294,7 +325,8 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const [notes, setNotes] = useState('')
   // Both are tagged with the name, project and environment they were answered for, so a change drops them.
   const [lookup, setLookup] = useState<{ for: string; category: Category; stored: boolean } | null>(null)
-  const [confirmFor, setConfirmFor] = useState('') // only the server's refusal to overwrite sets this
+  const [confirm, setConfirm] = useState<{ for: string; stored: StoredVersion } | null>(null) // only the server's refusal to overwrite sets this
+  const [unlogged, setUnlogged] = useState(false) // saved, but not in the activity log: stay open and say so
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -303,7 +335,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const validName = isKeyName(name)
   const target = `${name}|${scope}|${environment}`
   const found = lookup?.for === target ? lookup : null
-  const confirmReplace = confirmFor === target
+  const confirmed = confirm?.for === target ? confirm.stored : null
 
   // Looks up the category last used for this name, and whether it is already stored.
   useEffect(() => {
@@ -317,7 +349,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     return () => { live = false; clearTimeout(timer) }
   }, [name, validName, scope, environment])
 
-  async function save(replace: boolean) {
+  async function save(replace: StoredVersion | null) {
     if (running.current || !environment || !scope) return
     const payload = { project_id: projectIdFor(scope), environment, key_name: name, value, category: category || null, notes, replace }
     if (tooBigToSend(payload)) { setError('That value is too large.'); return }
@@ -329,10 +361,17 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     running.current = false
     setSaving(false)
     onBusy(false)
-    if (res.error) { setError(res.error); return }
-    if ('exists' in res && res.exists) { setConfirmFor(target); return }
+    if (res.error !== undefined) {
+      setError(res.error)
+      // What we asked about is out of date: drop it, and the next Save asks again.
+      if ('stale' in res && res.stale) { setConfirm(null); setLookup(null) }
+      return
+    }
+    if ('exists' in res && res.exists) { setConfirm({ for: target, stored: res.exists }); return }
     setValue('')
+    setConfirm(null)
     if ('result' in res && res.result === 'unchanged') { setMessage('Already stored with the same value. Nothing changed.'); return }
+    if ('logFailed' in res && res.logFailed) { setUnlogged(true); setLookup(null); setMessage(`Saved, ${LOG_FAILED_NOTE}`); return }
     onSaved()
   }
 
@@ -350,6 +389,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
           Value (hidden, encrypted when saved)
           <textarea {...SECRET_INPUT_PROPS} className={`${inputCls} resize-y`} style={MASKED_STYLE} rows={2} value={value} onChange={e => { setValue(e.target.value); setMessage('') }} />
         </label>
+        <ValueNotes value={value} environment={environment} />
         <TargetFields projects={projects} scope={scope} environment={environment} onScope={setScope} onEnvironment={setEnvironment} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Category
@@ -363,11 +403,11 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
           <input className={inputCls} value={notes} onChange={e => setNotes(e.target.value)} />
         </label>
         <p className="text-xs text-amber-400/80">Agents cannot read new keys. Replacing a value keeps that key&apos;s current agent access.</p>
-        {(found?.stored || confirmReplace) && (
+        {(found?.stored || confirmed) && (
           <div role="alert" className="flex flex-col items-start gap-2 text-sm text-amber-300">
             <p>This key is already stored for that project and environment.</p>
-            {confirmReplace && (
-              <button type="button" onClick={() => save(true)} className="px-3 py-1.5 text-xs border border-amber-500/40 hover:border-amber-400 rounded">
+            {confirmed && (
+              <button type="button" onClick={() => save(confirmed)} className="px-3 py-1.5 text-xs border border-amber-500/40 hover:border-amber-400 rounded">
                 Replace the stored value
               </button>
             )}
@@ -377,8 +417,8 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
         {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
       </fieldset>
       <div className="flex justify-end gap-3 mt-5">
-        <button type="button" onClick={onClose} disabled={saving} className={quietCls}>Cancel</button>
-        <button type="button" onClick={() => save(false)} disabled={saving || !ready} className={primaryCls}>
+        <button type="button" onClick={unlogged ? onSaved : onClose} disabled={saving} className={quietCls}>{unlogged ? 'Close' : 'Cancel'}</button>
+        <button type="button" onClick={() => save(null)} disabled={saving || !ready} className={primaryCls}>
           {saving ? 'Saving…' : 'Save'}
         </button>
       </div>

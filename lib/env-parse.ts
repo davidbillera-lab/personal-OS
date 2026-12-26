@@ -1,8 +1,9 @@
-// Reads pasted env text the way @next/env 16.2.6 does (dotenv 16.3.1 plus its expand step), for the browser.
+// Reads pasted env text for the browser. It follows @next/env 16.2.6 (dotenv 16.3.1 plus its expand step) for the
+// syntax covered in tests/env-parse.test.ts; that is not a claim of full compatibility.
 // Hand-written instead of dotenv's regex: that one backtracks quadratically on blank lines and open quotes.
 // Nothing here may put a value, or any part of a line's text, into a message.
 
-export type EnvWarningCode = 'duplicate' | 'dollar' | 'unterminated_quote' | 'cut_at_hash' | 'placeholder' | 'wrong_environment'
+export type EnvWarningCode = 'duplicate' | 'dollar' | 'unterminated_quote' | 'cut_at_hash' | 'placeholder' | 'wrong_environment' | 'too_big'
 export type EnvWarning = { code: EnvWarningCode; message: string; untick: boolean }
 export type EnvEntry = { key: string; value: string; line: number; warnings: EnvWarning[] }
 export type EnvProblem = { line: number; reason: string }
@@ -130,33 +131,45 @@ function isPlaceholder(value: string): boolean {
   return PLACEHOLDERS.some(p => p.test(v))
 }
 
-export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProblem[] } {
+// How many problems and line numbers are listed; the rest are only counted.
+const EXAMPLES = 20
+
+const listed = (lines: number[], total: number) =>
+  total > lines.length ? `${lines.join(', ')} and ${total - lines.length} more` : lines.join(', ')
+
+export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProblem[]; problemCount: number } {
   const s = text.replace(/\r\n?/g, '\n')
   const { skip, lineEnd, match } = scanner(s)
   const breaks: number[] = []
   for (let x = s.indexOf('\n'); x !== -1; x = s.indexOf('\n', x + 1)) breaks.push(x)
   const lineOf = (i: number) => countUpTo(breaks, i - 1) + 1
 
-  const problems: EnvProblem[] = []
-  const found = new Map<string, { raw: string; cutAtHash?: boolean; lines: number[] }>()
+  const skipped: EnvProblem[] = []
+  const empty: EnvProblem[] = []
+  let problemCount = 0
+  // Per key: the winning value, its line, how often it was set, and the first lines that set it.
+  const found = new Map<string, { raw: string; cutAtHash?: boolean; line: number; count: number; first: number[] }>()
   for (let p = 0; p < s.length; ) {
     const i = skip(p)
     if (i >= s.length) break
     const m = match(i)
     if (m) {
-      const lines = found.get(m.key)?.lines ?? []
-      lines.push(lineOf(m.keyAt))
+      const before = found.get(m.key)
+      const line = lineOf(m.keyAt)
+      const first = before?.first ?? []
+      if (first.length < EXAMPLES) first.push(line)
       found.delete(m.key) // re-insert so entries follow the line that wins
-      found.set(m.key, { raw: m.raw, cutAtHash: m.cutAtHash, lines })
+      found.set(m.key, { raw: m.raw, cutAtHash: m.cutAtHash, line, count: (before?.count ?? 0) + 1, first })
     } else if (s[i] !== '#') {
-      problems.push({ line: lineOf(i), reason: 'not a KEY=value line, ignored' })
+      problemCount++
+      if (skipped.length < EXAMPLES) skipped.push({ line: lineOf(i), reason: 'not a KEY=value line, ignored' })
     }
     const end = m ? m.end : lineEnd(i)
     p = isBreak(s[end]) ? end + 1 : end
   }
 
   const entries: EnvEntry[] = []
-  for (const [key, { raw, cutAtHash, lines }] of found) {
+  for (const [key, { raw, cutAtHash, line, count, first }] of found) {
     // minimal: Next also strips quotes around an inner U+2028 line of an unquoted value; we leave that value as is.
     let v = raw.trim()
     const quote = v[0] === '"' || v[0] === "'" || v[0] === '`' ? v[0] : ''
@@ -164,19 +177,20 @@ export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProb
     if (enclosed) v = v.slice(1, -1)
     if (quote === '"') v = v.replace(/\\n/g, '\n').replace(/\\r/g, '\r')
 
-    const line = lines[lines.length - 1]
     if (v === '') {
-      const earlier = lines.slice(0, -1)
+      problemCount++
+      if (empty.length >= EXAMPLES) continue
+      const earlier = first.filter(n => n !== line)
       let reason = 'empty value, skipped'
       if (cutAtHash) reason += ': the text after = was read as a comment (quote the value if # is part of it)'
-      if (earlier.length) reason += ` (it also overrides line ${earlier.join(', ')})`
-      problems.push({ line, reason })
+      if (count > 1) reason += ` (it also overrides line ${listed(earlier, count - 1)})`
+      empty.push({ line, reason })
       continue
     }
 
     const warnings: EnvWarning[] = []
-    if (lines.length > 1) {
-      warnings.push({ code: 'duplicate', message: `${key} is set on lines ${lines.join(', ')}; line ${line} is used`, untick: false })
+    if (count > 1) {
+      warnings.push({ code: 'duplicate', message: `${key} is set on lines ${listed(first, count)}; line ${line} is used`, untick: false })
     }
     if (quote && !enclosed) {
       warnings.push({ code: 'unterminated_quote', message: 'Quote is not closed properly; the value may be cut off', untick: true })
@@ -185,7 +199,7 @@ export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProb
       warnings.push({ code: 'cut_at_hash', message: 'Everything from # on was treated as a comment; put the value in quotes if # is part of it', untick: true })
     }
     if (nextWouldExpand(v)) {
-      warnings.push({ code: 'dollar', message: 'Contains $NAME: stored exactly as written, not expanded', untick: false })
+      warnings.push({ code: 'dollar', message: 'Contains $NAME: stored exactly as written, not expanded', untick: true })
     } else {
       v = v.replace(/\\\$/g, '$')
     }
@@ -195,8 +209,8 @@ export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProb
     entries.push({ key, value: v, line, warnings })
   }
 
-  problems.sort((a, b) => a.line - b.line)
-  return { entries, problems }
+  const problems = [...skipped, ...empty].sort((a, b) => a.line - b.line).slice(0, EXAMPLES)
+  return { entries, problems, problemCount }
 }
 
 export function environmentWarning(value: string, environment: 'development' | 'live' | 'both'): EnvWarning | null {

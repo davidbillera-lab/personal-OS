@@ -194,6 +194,11 @@ export interface CredentialAccessLog {
   key_name: string
   accessed_by: string
   accessed_at: string
+  credential_id?: string | null
+  project_id?: string | null
+  environment?: string | null
+  action?: string | null
+  claimed_name?: string | null
 }
 
 export interface ModelCost {

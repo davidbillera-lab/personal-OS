@@ -1,0 +1,90 @@
+-- 041: versioned, all-or-nothing credential saves. Safe to run again.
+-- updated_at is the row's version: a replacement, edit or delete only applies to the version the user saw.
+
+UPDATE public.credentials SET updated_at = coalesce(created_at, now()) WHERE updated_at IS NULL;
+
+-- The database sets it, so every writer changes it, even twice within one millisecond.
+CREATE OR REPLACE FUNCTION public.credentials_bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+  NEW.updated_at := greatest(clock_timestamp(), OLD.updated_at + interval '1 microsecond');
+  RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS credentials_bump_updated_at ON public.credentials;
+CREATE TRIGGER credentials_bump_updated_at BEFORE UPDATE ON public.credentials
+  FOR EACH ROW EXECUTE FUNCTION public.credentials_bump_updated_at();
+
+-- p_inserts: new rows. p_updates: {id, updated_at, value, category, notes}. p_checks: {id, updated_at} of rows left as they are.
+-- MC001 = a row is no longer the approved version. Errors are re-raised with our own text: the database's
+-- detail can quote the failing row, ciphertext included.
+CREATE OR REPLACE FUNCTION public.save_credentials(p_inserts jsonb, p_updates jsonb, p_checks jsonb) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN SELECT * FROM jsonb_to_recordset(p_checks) AS x(id uuid, updated_at timestamptz) ORDER BY id LOOP
+    PERFORM 1 FROM public.credentials c WHERE c.id = r.id AND c.updated_at = r.updated_at FOR SHARE;
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = 'MC001'; END IF;
+  END LOOP;
+
+  FOR r IN SELECT * FROM jsonb_to_recordset(p_updates)
+    AS x(id uuid, updated_at timestamptz, value text, category text, notes text) ORDER BY id LOOP
+    UPDATE public.credentials c SET value = r.value, category = r.category, notes = r.notes, updated_at = now()
+      WHERE c.id = r.id AND c.updated_at = r.updated_at;
+    IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = 'MC001'; END IF;
+  END LOOP;
+
+  INSERT INTO public.credentials (id, name, key_name, value, tier, project_id, is_default, is_mcp_accessible, notes, category, environment)
+  SELECT id, name, key_name, value, tier, project_id, false, false, notes, category, environment
+  FROM jsonb_populate_recordset(NULL::public.credentials, p_inserts);
+EXCEPTION WHEN OTHERS THEN
+  RAISE EXCEPTION 'credential save refused' USING ERRCODE = SQLSTATE;
+END $$;
+
+REVOKE ALL ON FUNCTION public.save_credentials(jsonb, jsonb, jsonb) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.save_credentials(jsonb, jsonb, jsonb) TO service_role;
+
+-- Moves the name-only default to one row, in one transaction. Agent access is not touched.
+CREATE OR REPLACE FUNCTION public.make_default_credential(p_id uuid, p_updated_at timestamptz) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  wanted text;
+BEGIN
+  SELECT key_name INTO wanted FROM public.credentials WHERE id = p_id;
+  -- Every row of the name is locked in one order, so two moves at once wait for each other.
+  PERFORM 1 FROM public.credentials WHERE key_name = wanted ORDER BY id FOR UPDATE;
+  PERFORM 1 FROM public.credentials WHERE id = p_id AND updated_at = p_updated_at;
+  IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = 'MC001'; END IF;
+  UPDATE public.credentials SET is_default = false WHERE key_name = wanted AND is_default AND id <> p_id;
+  UPDATE public.credentials SET is_default = true WHERE id = p_id;
+EXCEPTION WHEN OTHERS THEN
+  RAISE EXCEPTION 'default change refused' USING ERRCODE = SQLSTATE;
+END $$;
+
+REVOKE ALL ON FUNCTION public.make_default_credential(uuid, timestamptz) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.make_default_credential(uuid, timestamptz) TO service_role;
+
+-- The category last saved for each name, in any project.
+CREATE INDEX IF NOT EXISTS credentials_category_recent_idx
+  ON public.credentials (key_name, updated_at DESC) WHERE category IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION public.latest_credential_categories(p_names text[]) RETURNS TABLE (key_name text, category text)
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+  SELECT DISTINCT ON (c.key_name) c.key_name, c.category
+  FROM public.credentials c
+  WHERE c.key_name = ANY (p_names) AND c.category IS NOT NULL
+  ORDER BY c.key_name, c.updated_at DESC, c.id
+$$;
+
+REVOKE ALL ON FUNCTION public.latest_credential_categories(text[]) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.latest_credential_categories(text[]) TO service_role;
+
+-- What happened to which row. Nullable, so code that writes only key_name and accessed_by keeps working.
+-- No foreign keys: the row or project may be deleted, and the history stays.
+ALTER TABLE public.credential_access_log
+  ADD COLUMN IF NOT EXISTS credential_id uuid,
+  ADD COLUMN IF NOT EXISTS project_id uuid,
+  ADD COLUMN IF NOT EXISTS environment text,
+  ADD COLUMN IF NOT EXISTS action text,
+  ADD COLUMN IF NOT EXISTS claimed_name text; -- what a caller called itself; accessed_by is who was authenticated
