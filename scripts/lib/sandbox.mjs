@@ -1,5 +1,5 @@
 // Pure rules for scripts/sandbox.mjs. Nothing here touches files, processes or the network.
-import { createDecipheriv } from 'node:crypto'
+import { createDecipheriv, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
 import { isLoopbackUrl } from './sandbox-guard.mjs'
 
 // Never a folder name: without a config file the Supabase CLI names a project after its folder, so `supabase db reset`
@@ -21,6 +21,72 @@ export function placeProblem({ cwd, top, gitDir, commonDir }) {
   if (lastPart(cwd) !== 'mc-sandbox' || !same(cwd, top)) return 'Run this from the top of the mc-sandbox folder.'
   if (same(gitDir, commonDir)) return 'This folder is a full checkout, not a separate git worktree.'
   return null
+}
+
+/**
+ * A sandbox's own API secrets. The CLI's defaults are the same on every PC, and a web page open in this PC's
+ * browser can call the local API, so with those it could read and change the sandbox.
+ */
+export function makeApiSecrets() {
+  const random = () => randomBytes(32).toString('base64url')
+  const jwk = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' })
+  return {
+    jwtSecret: random(),
+    publishableKey: `sb_publishable_${random()}`,
+    secretKey: `sb_secret_${random()}`,
+    signingKey: { ...jwk, kid: randomUUID(), alg: 'ES256', use: 'sig', key_ops: ['sign', 'verify'], ext: true },
+  }
+}
+
+/** config.toml with those secrets set. The signing key is read from signing_keys.json beside it. */
+export function withApiSecrets(config, { jwtSecret, publishableKey, secretKey }) {
+  const lines = [`jwt_secret = "${jwtSecret}"`, `publishable_key = "${publishableKey}"`, `secret_key = "${secretKey}"`, 'signing_keys_path = "./signing_keys.json"']
+  const out = config.replace(/^\[auth\][ \t]*$/m, (header) => [header, ...lines].join('\n'))
+  if (out === config) throw new Error('sandbox/config.toml has no [auth] section.')
+  return out
+}
+
+/** True only if the running API signs with this sandbox's key and no other. */
+export const signsWith = (jwks, kid) => Array.isArray(jwks?.keys) && jwks.keys.length > 0 && jwks.keys.every((k) => k.kid === kid)
+
+/**
+ * Sandbox only, run after every migration pass: the app reads no data as `anon` (sign-in goes through the auth API,
+ * data through the server key), so a request that arrives with no key or a public one gets nothing. Never for live.
+ * Functions are also executable through PUBLIC, hence the grant to service_role before that is taken away.
+ * The check at the end fails the whole step if anything of ours is still open.
+ */
+export const ANON_LOCK_SQL = `BEGIN;
+GRANT USAGE ON SCHEMA public TO authenticated, service_role;
+GRANT EXECUTE ON ALL ROUTINES IN SCHEMA public TO service_role;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, PUBLIC;
+REVOKE ALL ON ALL ROUTINES IN SCHEMA public FROM anon, PUBLIC;
+REVOKE USAGE ON SCHEMA public FROM anon, PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon;
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
+DO $$ BEGIN
+  IF has_schema_privilege('anon', 'public', 'USAGE')
+    OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND has_table_privilege('anon', c.oid, 'SELECT, INSERT, UPDATE, DELETE'))
+    OR EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND has_function_privilege('anon', p.oid, 'EXECUTE')
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e'))
+  THEN RAISE EXCEPTION 'anon can still reach the public schema';
+  END IF;
+END $$;
+NOTIFY pgrst, 'reload schema';
+COMMIT;
+`
+
+/** Whether a key (a JWT) names this signing key. It reads the header only: the database checks the signature. */
+export function signedBy(token, kid) {
+  try {
+    return JSON.parse(Buffer.from(String(token).split('.')[0], 'base64url').toString()).kid === kid
+  } catch {
+    return false
+  }
 }
 
 function coversPorts(parts) {

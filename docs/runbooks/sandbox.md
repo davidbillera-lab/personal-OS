@@ -88,7 +88,7 @@ npm run sandbox:setup "$HOME\Documents\mc-projects.json"
 npm run sandbox:start
 ```
 
-Open http://127.0.0.1:44330 and sign in as `owner@sandbox.local` with the password you chose.
+Open http://127.0.0.1:44330 in your browser and sign in as `owner@sandbox.local` with the password you chose. The PowerShell window stays busy while the app runs: that is normal, not a stall.
 
 ## Back up the encryption key
 
@@ -109,7 +109,7 @@ Do this once after first setup, and again after upgrading Docker Desktop or the 
 | # | Do | Expect |
 |---|---|---|
 | 1 | `npm run sandbox:setup "$HOME\Documents\mc-projects.json"` (press Enter at the password question to keep it) | Says `Setup is done.` |
-| 2 | `npm run sandbox:start` | Shows `Sandbox: http://127.0.0.1:44330`, then `Ready` |
+| 2 | `npm run sandbox:start` | Shows `Sandbox: open http://127.0.0.1:44330 in your browser`, then `Ready`. The window then waits |
 | 3 | Open that address, sign in, then click **Vault** in the menu | The vault page loads, with the SANDBOX bar |
 | 4 | **+ New Item**. In the top list pick **Credential (encrypted)**. Key name `SMOKE_TEST`, value `made-up-value`, Project **Global (all projects)**, Used for **Development**, then **Save** | It appears under "Credentials" at the bottom of the page |
 | 5 | Ctrl+C in the start window, then `npm run sandbox:stop` | `The sandbox has stopped. Its data is kept.` |
@@ -157,7 +157,7 @@ npm ci
 npm run sandbox:start
 ```
 
-It rebuilds the app and updates the database by itself.
+It rebuilds the app and updates the database by itself. If start says the env file has other API keys than the sandbox uses (a sandbox set up before it had its own, see "Web pages on this PC"), run setup again: `npm run sandbox:setup "$HOME\Documents\mc-projects.json"`, then start. Stored keys, projects and your password stay.
 
 ## Upgrading a sandbox made before 2026-12-26
 
@@ -299,6 +299,16 @@ All three must say `False` (the "TCP connect ... failed" warnings are expected).
 **From a phone** on the same Wi-Fi, open `http://THAT-ADDRESS:44321` and `http://THAT-ADDRESS:44330`. Both must fail to load. A phone browser cannot test the database port, 44322: with only a phone, that port rests on the firewall settings check and is not proven from outside.
 
 If anything connects, or a page shows anything at all, even an error message in text, stop the sandbox and call for help before storing real keys.
+
+### Web pages on this PC
+
+The firewall does not stop a page open in this PC's own browser: the web API on 44321 answers requests from any web page. With the Supabase CLI's default keys, which are the same on every PC, such a page could read and change the sandbox. So setup gives each sandbox its own API keys, kept in `sandbox\work` (never committed, never printed), and setup and start restart the database if it is running with other keys. Deleting `sandbox\work` loses no data: run setup again and it makes new ones.
+
+The database's own keys are not the only guard: the data API also takes requests with no real key, as the role `anon`. The app never reads as `anon`, so after every update of the database setup and start take away everything `anon` had on the app's tables and functions, and stop if that fails. This is done to the sandbox only, never to live.
+
+Tested with CLI 2.117.0: the default anon and service keys, tokens signed with the default secret and a sign-in token from a default stack are refused. Reading `projects` with no key, or with the CLI's default `sb_publishable_` or `sb_secret_` key, is refused (HTTP 401; the same requests got 200 on a stock stack). Sign-in, the vault list, saving, revealing and an agent's key lookup still work, also after a restart.
+
+What remains true: a web page can still reach the port. It gets no data, but it could try passwords on the login address, so keep a strong password and stop the sandbox when you are not using it.
 
 ## Check that the disk is encrypted
 

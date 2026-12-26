@@ -8,6 +8,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest'
 import { resolveCredential } from '../scripts/lib/credential-lookup.mjs'
+import { ANON_LOCK_SQL } from '../scripts/lib/sandbox.mjs'
 
 const root = join(__dirname, '..')
 const url = process.env.MC_TEST_PG_URL
@@ -376,5 +377,34 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     psql(db, insert({ key_name: 'OLD_GLOBAL', project_id: P1 }))
     expect(psql(db, `SELECT count(*) FROM credentials WHERE key_name = 'OLD_GLOBAL'`)).toBe('2')
     expect(() => psql(db, insert({ key_name: 'OLD_GLOBAL', project_id: P2, is_default: true }))).toThrow('credentials_default_key_name_uidx')
+  })
+
+  it('the sandbox-only step leaves anon nothing, the server role everything, and is safe to repeat', (ctx) => {
+    needPg(ctx)
+    const db = clone('anon')
+    migrate(db)
+    // What Supabase grants beyond the tables the bootstrap covers, and a function open only through PUBLIC.
+    psql(db, `GRANT ALL ON ALL ROUTINES IN SCHEMA public TO anon;
+      CREATE FUNCTION public_only() RETURNS int LANGUAGE sql AS 'SELECT 1';`)
+    const as = (role: string, sql: string) => psql(db, `SET ROLE ${role}; ${sql}`)
+    expect(() => as('anon', 'SELECT count(*) FROM projects')).not.toThrow() // open before (only row security in the way)
+    psql(db, ANON_LOCK_SQL)
+    psql(db, ANON_LOCK_SQL)
+    psql(db, `CREATE TABLE later (id serial); CREATE FUNCTION later_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';`)
+    for (const sql of ['SELECT count(*) FROM projects', 'INSERT INTO later DEFAULT VALUES', 'SELECT later_fn()', 'SELECT public_only()']) {
+      // Refused outright, or (with no use of the schema) not even found.
+      expect(() => as('anon', sql)).toThrow(/42501|42P01|42883/)
+    }
+    expect(as('service_role', 'SELECT count(*) FROM projects')).toBe(psql(db, 'SELECT count(*) FROM projects'))
+    expect(as('service_role', 'SELECT public_only() + later_fn()')).toBe('2')
+    expect(as('service_role', `INSERT INTO later DEFAULT VALUES; SELECT count(*) FROM latest_credential_categories(ARRAY['OLD_GLOBAL'])`)).toBe('0')
+    // A grant the step cannot see coming back must stop it: here through a role anon belongs to.
+    psql(db, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mc_test_reader') THEN CREATE ROLE mc_test_reader NOLOGIN; END IF; END $$;
+      GRANT mc_test_reader TO anon; GRANT SELECT ON projects TO mc_test_reader;`)
+    try {
+      expect(() => psql(db, ANON_LOCK_SQL)).toThrow('anon can still reach')
+    } finally {
+      psql(db, 'REVOKE mc_test_reader FROM anon;')
+    }
   })
 })

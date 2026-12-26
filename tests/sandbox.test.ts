@@ -7,7 +7,7 @@ import { assertSandboxStart, assertSandboxUrl, isLoopbackUrl } from '../scripts/
 import {
   SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
   firewallProblem, noDatabaseProblem, oldStackProblem,placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings,
-  settingsProblem,
+  settingsProblem, makeApiSecrets, signedBy, signsWith, withApiSecrets,
 } from '../scripts/lib/sandbox.mjs'
 
 const KEY = 'ab'.repeat(32)
@@ -43,6 +43,33 @@ describe('loopback guard', () => {
       expect(() => createAdminSupabaseClient()).toThrow('Refusing to run')
     } finally {
       vi.unstubAllEnvs()
+    }
+  })
+})
+
+describe('the sandbox\'s own API keys', () => {
+  it('are new each time and set in the [auth] section, whatever the line endings', () => {
+    const [one, two] = [makeApiSecrets(), makeApiSecrets()]
+    for (const field of ['jwtSecret', 'publishableKey', 'secretKey'] as const) expect(one[field]).not.toBe(two[field])
+    expect(one.signingKey).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256', kid: expect.any(String), d: expect.any(String) })
+    const config = readFileSync('sandbox/config.toml', 'utf8')
+    for (const text of [config.replace(/\r\n/g, '\n'), config.replace(/\r?\n/g, '\r\n')]) {
+      const auth = withApiSecrets(text, one).split(/^\[auth\]/m)[1].split(/^\[/m)[0]
+      for (const value of [one.jwtSecret, one.publishableKey, one.secretKey, './signing_keys.json']) expect(auth).toContain(`"${value}"`)
+    }
+    expect(() => withApiSecrets('[api]\nport = 1\n', one)).toThrow('[auth]')
+  })
+  it('knows its own keys by the signing key they name', () => {
+    const token = (header: object) => `${Buffer.from(JSON.stringify(header)).toString('base64url')}.made.up`
+    expect(signedBy(token({ alg: 'ES256', kid: 'mine' }), 'mine')).toBe(true)
+    for (const other of [token({ alg: 'HS256' }), token({ kid: 'other' }), 'sb_secret_made_up', '', undefined]) {
+      expect(signedBy(other, 'mine')).toBe(false)
+    }
+  })
+  it('accepts a running API only if it signs with this key and no other', () => {
+    expect(signsWith({ keys: [{ kid: 'mine' }] }, 'mine')).toBe(true)
+    for (const jwks of [null, {}, { keys: [] }, { keys: [{ kid: 'other' }] }, { keys: [{ kid: 'mine' }, { kid: 'other' }] }]) {
+      expect(signsWith(jwks, 'mine')).toBe(false)
     }
   })
 })

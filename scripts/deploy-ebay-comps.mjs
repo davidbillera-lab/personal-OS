@@ -3,8 +3,8 @@
 // that does not ask for the default row, and it does not pass until the deployed function says which reader it runs.
 // It reads and prints no key. Running `supabase functions deploy` by hand skips all of this.
 import { spawnSync } from 'node:child_process'
-import { readFileSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const SERVICE = 'ebay-sold-comps'
@@ -21,6 +21,19 @@ export function sourceProblem(source) {
     return 'its query on the credentials table does not filter on the default row'
   }
   return null
+}
+
+/**
+ * Starts the CLI. An npm-installed one on Windows is a `.cmd`, which only cmd.exe can start: its path is looked up
+ * in PATH here, never in the current folder. Every argument must be fixed text or a checked value, as cmd reads them.
+ */
+function runCli([command, ...first], args, options) {
+  const direct = spawnSync(command, [...first, ...args], options)
+  if (process.platform !== 'win32' || !['ENOENT', 'EINVAL'].includes(direct.error?.code)) return direct
+  const script = /\.(cmd|bat)$/i.test(command)
+    ? command
+    : (process.env.PATH ?? '').split(delimiter).filter(Boolean).map((dir) => join(dir, `${command}.cmd`)).find((path) => existsSync(path))
+  return script ? spawnSync(`"${script}" ${[...first, ...args].join(' ')}`, { ...options, shell: true }) : direct
 }
 
 /** Null once the function answers GET with the new reader; otherwise what it last answered. */
@@ -62,8 +75,10 @@ export async function deployEbayComps(args, {
   if (!check) {
     const problem = sourceProblem(readFileSync(join(root, 'supabase', 'functions', SERVICE, 'index.ts'), 'utf8'))
     if (problem) throw new Error(`The eBay function in this folder must not be deployed: ${problem}. Update this checkout. Nothing was deployed.`)
-    const deploy = ['functions', 'deploy', SERVICE, '--no-verify-jwt', '--project-ref', ref, '--workdir', root]
-    const result = spawnSync(cli[0], [...cli.slice(1), ...deploy], { cwd: root, stdio: 'inherit', windowsHide: true, timeout: 10 * 60_000 })
+    // `.` and not the folder's path: no argument may hold anything cmd.exe would read as more than text.
+    const deploy = ['functions', 'deploy', SERVICE, '--no-verify-jwt', '--project-ref', ref, '--workdir', '.']
+    const result = runCli(cli, deploy, { cwd: root, stdio: 'inherit', windowsHide: true, timeout: 10 * 60_000 })
+    if (result.error) throw new Error(`The Supabase CLI did not run: ${result.error.message}. Nothing is confirmed deployed. Do NOT apply migration 042.`)
     if (result.status !== 0) throw new Error('supabase functions deploy failed (its messages are above). Do NOT apply migration 042. Fix that, then run this again.')
   }
 

@@ -2,16 +2,16 @@
 // `supabase start` and `supabase status` print keys: their output is captured and never shown as it is.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFileSync, cpSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { createClient } from '@supabase/supabase-js'
 import {
-  ADD_RULE, FIREWALL_QUERY, OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion,
-  dockerEndpointProblem, envFileText, firewallProblem, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport, projectImportSql,
-  readProjectList, readSettings, sandboxSettings, settingsProblem,
+  ADD_RULE, ANON_LOCK_SQL, FIREWALL_QUERY,OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion,
+  dockerEndpointProblem, envFileText, firewallProblem, makeApiSecrets, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport,
+  projectImportSql, readProjectList, readSettings, sandboxSettings, settingsProblem, signedBy, signsWith, withApiSecrets,
 } from './lib/sandbox.mjs'
 
 const MIN_PASSWORD = 10
@@ -41,13 +41,49 @@ export function prepareWorkdir(root, work = join(root, 'sandbox', 'work')) {
   const migrations = join(work, 'supabase', 'migrations')
   rmSync(migrations, { recursive: true, force: true })
   cpSync(join(root, 'supabase', 'migrations'), migrations, { recursive: true })
-  copyFileSync(join(root, 'sandbox', 'config.toml'), join(work, 'supabase', 'config.toml'))
+  const secrets = apiSecrets(work)
+  writeFileSync(join(work, 'supabase', 'signing_keys.json'), JSON.stringify([secrets.signingKey]), { mode: 0o600 })
+  writeFileSync(join(work, 'supabase', 'config.toml'), withApiSecrets(readFileSync(join(root, 'sandbox', 'config.toml'), 'utf8'), secrets), { mode: 0o600 })
   return work
 }
 
-export function startStack(work) {
+// Made once and kept in the gitignored work folder. Losing them loses no data: setup writes the new ones to the env file.
+function apiSecrets(work) {
+  const path = join(work, 'supabase', 'api-secrets.json')
+  try {
+    const kept = JSON.parse(readFileSync(path, 'utf8'))
+    if (kept.jwtSecret && kept.publishableKey && kept.secretKey && kept.signingKey?.kid) return kept
+  } catch {} // missing or damaged: make new ones
+  const made = makeApiSecrets()
+  writeFileSync(path, JSON.stringify(made), { mode: 0o600 })
+  return made
+}
+
+/** True if both API keys in the settings were signed for this sandbox. The CLI signs them anew on every `status`. */
+export const hasOwnKeys = (work, settings) => [settings.NEXT_PUBLIC_SUPABASE_ANON_KEY, settings.SUPABASE_SERVICE_ROLE_KEY]
+  .every((key) => signedBy(key, apiSecrets(work).signingKey.kid))
+
+const fromConfig = (work, pattern) => pattern.exec(readFileSync(join(work, 'supabase', 'config.toml'), 'utf8'))[1]
+
+async function usesOwnSecrets(work) {
+  const port = fromConfig(work, /^\[api\][^[]*?^port = (\d+)/m)
+  // A new connection each time: one kept from before a restart is dead.
+  const jwks = await fetch(`http://127.0.0.1:${port}/auth/v1/.well-known/jwks.json`, { headers: { connection: 'close' }, signal: AbortSignal.timeout(30_000) })
+    .then((r) => r.json(), () => null)
+  return signsWith(jwks, apiSecrets(work).signingKey.kid)
+}
+
+export async function startStack(work) {
   supabase(work, ['start'])
+  // `start` leaves a running stack as it was, so one started with other keys has to be stopped first.
+  if (!await usesOwnSecrets(work)) {
+    console.log('Restarting the local Supabase so that it uses this sandbox\'s own API keys. The data is kept.')
+    supabase(work, ['stop'])
+    supabase(work, ['start'])
+    if (!await usesOwnSecrets(work)) throw new Error('The local Supabase does not use this sandbox\'s own API keys, so it is not safe to use. Run npm run sandbox:stop.')
+  }
   supabase(work, ['migration', 'up', '--local']) // `start` applies migrations only to a brand new database
+  query(fromConfig(work, /^project_id = "(.+)"/m), ANON_LOCK_SQL) // after the migrations: new tables are granted to anon again
 }
 
 export function stackKeys(work) {
@@ -229,7 +265,7 @@ async function setup(root, listPath, removeMissing) {
   try {
     console.log('Starting the local Supabase. The first time takes several minutes.')
     const work = prepareWorkdir(root)
-    startStack(work)
+    await startStack(work)
     done.push('the local database was started and brought up to date')
     const stored = storedCount(SANDBOX.projectId)
     const encryptionKey = chooseEncryptionKey(existing, stored, () => randomBytes(32).toString('hex'))
@@ -306,8 +342,13 @@ async function start(root) {
 
 async function serve(root, settings, done) {
   console.log('Starting the local Supabase.')
-  startStack(prepareWorkdir(root))
+  const work = prepareWorkdir(root)
+  await startStack(work)
   done.push('the local database was started and brought up to date')
+  if (!hasOwnKeys(work, settings)) {
+    throw new Error('The env file has other API keys than this sandbox uses (an older sandbox had the public default keys, or sandbox/work was deleted). ' +
+      'Run npm run sandbox:setup again: it keeps the encryption key and the stored keys.')
+  }
   checkStoredKey(SANDBOX.projectId, settings.CREDENTIAL_ENCRYPTION_KEY)
   if (ownerId(SANDBOX.projectId) !== settings.MC_OWNER_USER_ID) {
     throw new Error('The env file and the sandbox database do not belong together (the database has no such login). Run npm run sandbox:setup again: it keeps the encryption key.')
@@ -327,7 +368,7 @@ async function serve(root, settings, done) {
     done.push('the app was built')
   }
 
-  console.log(`\nSandbox: http://127.0.0.1:${SANDBOX.appPort}\nPress Ctrl+C to stop the app. Stored keys stay.\n`)
+  console.log(`\nSandbox: open http://127.0.0.1:${SANDBOX.appPort} in your browser.\nThis window stays busy while the app runs. Press Ctrl+C here to stop it. Stored keys stay.\n`)
   let interrupted = false
   process.on('SIGINT', () => { interrupted = true }) // the app gets Ctrl+C too; wait for it to close
   const { code, signal } = await finished(next(root, ['start', '-H', '127.0.0.1', '-p', String(SANDBOX.appPort)], env))
