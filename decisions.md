@@ -1183,7 +1183,10 @@ Deleting a project leaves its keys, and a default stays the default ("Project de
 Until 042, a row written by old code is a default (column default true from 040; 042 sets it false).
 
 **Writing rules:** a value is stored exactly as sent; the forms offer a ticked "remove spaces or line breaks at the start and end".
-MCP capture and the seed script refuse the same key names and sizes as the vault page. The seed script changes only rows with its entry's own tier and project.
+MCP capture refuses the same key names and sizes as the vault page.
 Make default is refused if the current default is no longer the one the dialog named.
+For the two eBay comps names only the owner's "Make default" fills an empty default; capture never does.
+Reveal only answers for the row version on screen. Changing just the Development/Live label of a test or live key needs a confirmation. A read or reveal is logged as one only when decryption worked.
+`scripts/seed-vault.mjs` is retired: it was a run-once loader, and the import screen replaces it.
 
 **Made by:** David, 2026-12-22.

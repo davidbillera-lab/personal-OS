@@ -3,7 +3,7 @@ import { parseEnv } from '../lib/env-parse'
 import {
   buildCandidates, buildImportRows, isKeyName, noteText, resultText, toSaveRows, tooBigToSend,
   copyValue, dropFlight, landFlight, newFlight, startFlight, valueToSend,
-  deleteText, makeDefaultText, mergeRefresh, selectAllNew, MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
+  deleteText, makeDefaultText, mergeRefresh, selectAllNew, tickRow,MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
 } from '../lib/credential-rules'
 import { valueProblem } from '../scripts/lib/credential-rules.mjs'
 
@@ -50,6 +50,7 @@ describe('import screen rules', () => {
     expect(noteText({ status: 'new', others: [null] }, 'live')).toBe('An unlabeled copy is already stored and is left alone. This adds a Live copy.')
     expect(noteText({ status: 'new', others: ['development', null] }, 'live')).toBe('Development and unlabeled copies are already stored and are left alone. This adds a Live copy.')
     expect(noteText({ status: 'existing', others: ['live'] }, 'development')).toBe('')
+    expect(noteText({ status: 'new', others: ['live'], choose: 'project' }, 'development')).toMatch(/This adds a Development copy\. Agents that name this project .* asked to choose one\.$/)
     expect(resultText({ added: 12, updated: 2, unchanged: 1 })).toBe('12 added, 2 updated, 1 unchanged')
   })
 
@@ -82,6 +83,16 @@ describe('ticks', () => {
     expect(after.map(r => [r.key, r.ticked, r.category, !!r.changed])).toEqual([
       ['A', false, 'Database', true], ['B', true, 'Database', false], ['C', false, 'Database', true],
     ])
+  })
+
+  it('a changed row stays flagged and unticked until the user ticks it, and "Select all new" skips it', () => {
+    const first = rowsFor('A=1\n', ['A'])
+    const next = () => rowsFor('A=1\n') // deleted meanwhile: it is new now
+    const changed = mergeRefresh(first, next())
+    const again = selectAllNew(mergeRefresh(changed, next()))
+    expect(again.map(r => [r.ticked, r.changed])).toEqual([[false, true]])
+    const reviewed = mergeRefresh(again.map(r => tickRow(r, true)), next())
+    expect(reviewed.map(r => [r.ticked, !!r.changed])).toEqual([[true, false]])
   })
 
   it('a row stored since the last preview shows its own category unless one was picked by hand', () => {
@@ -136,13 +147,13 @@ describe('requests in flight', () => {
 describe('what is said before a change', () => {
   it('names what changes for agents, refused access and eBay', () => {
     const text = makeDefaultText('APIFY_API_TOKEN', 'Global, Live', 'Alpha, unlabeled', false)
-    for (const part of [/will get the Global, Live value instead of the Alpha, unlabeled one/, /refused until you turn it on/, /eBay comps/]) expect(text).toMatch(part)
+    for (const part of [/will get the Global, Live value instead of the Alpha, unlabeled one/, /refused until you turn it on/, /eBay comps will use this value too, within 5 minutes\./]) expect(text).toMatch(part)
     expect(makeDefaultText('OTHER', 'Global, Live', null, true)).not.toMatch(/instead|refused|eBay/)
   })
 
   it('says what stops working when a default is deleted', () => {
     const row = { name: 'n', key_name: 'EBAY_COMPS_SERVICE_TOKEN', is_default: true }
-    expect(deleteText(row)).toMatch(/by name only will stop working[\s\S]*eBay comps stops working/)
+    expect(deleteText(row)).toMatch(/by name only will stop working[\s\S]*eBay comps stops within 5 minutes and stays stopped until you use Make default on another row\. Nothing else fills it\./)
     expect(deleteText({ ...row, is_default: false })).toBe('Delete "n"? This cannot be undone.')
   })
 })

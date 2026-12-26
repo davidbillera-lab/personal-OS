@@ -1,10 +1,11 @@
 // The one credential lookup and capture rule, shared by lib/mcp-tools.ts and mcp-server.mjs.
 // Every message thrown here is safe to show: no values, no raw database text, no other project.
 
-import { isKeyName, valueProblem } from './credential-rules.mjs'
+import { EBAY_COMPS_KEYS, isKeyName, valueProblem } from './credential-rules.mjs'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const LOOKUP_COLUMNS = 'id, key_name, value, environment, is_mcp_accessible, is_default, tier, project_id'
+// Never the value: it is fetched only for the row that was chosen and allowed.
+const LOOKUP_COLUMNS = 'id, key_name, environment, is_mcp_accessible, is_default, tier, project_id, updated_at'
 
 const given = (v) => (v === undefined || v === null || v === '' ? undefined : v)
 
@@ -36,14 +37,21 @@ export async function resolveCredential(supabase, { key_name, project_id, enviro
     return data
   }
 
-  let row = !pid && !env ? (await fetchRows('is_default', true))[0] : undefined
-  if (!row) {
-    const rows = [...(await fetchRows('tier', 'global')), ...(pid ? await fetchRows('project_id', pid) : [])]
-    row = choose(rows, key_name, pid, env)
+  // Twice: if the chosen row changes before its value is read, the choice is made again, once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let row = !pid && !env ? (await fetchRows('is_default', true))[0] : undefined
+    if (!row) {
+      const rows = [...(await fetchRows('tier', 'global')), ...(pid ? await fetchRows('project_id', pid) : [])]
+      row = choose(rows, key_name, pid, env)
+    }
+    // Checked after choosing: a blocked row is refused, never swapped for another.
+    if (row.is_mcp_accessible !== true) throw new Error(`Credential ${key_name} is not MCP-accessible`)
+    const { data, error } = await supabase
+      .from('credentials').select('value').eq('id', row.id).eq('updated_at', row.updated_at).eq('is_mcp_accessible', true)
+    if (error || !data) throw new Error(`Credential lookup failed for ${key_name}: database error`)
+    if (data.length) return { ...row, value: data[0].value }
   }
-  // Checked after choosing: a blocked row is refused, never swapped for another.
-  if (row.is_mcp_accessible !== true) throw new Error(`Credential ${key_name} is not MCP-accessible`)
-  return row
+  throw new Error(`Credential ${key_name} changed while it was being read. Try again.`)
 }
 
 function choose(rows, key_name, pid, env) {
@@ -72,7 +80,8 @@ function choose(rows, key_name, pid, env) {
 /**
  * Encrypts and stores a value with agent access off. It becomes the name-only default only if
  * nothing answers that name yet: no default, and no global row (which name-only lookups fall back to).
- * @returns {Promise<{ id: string, name: string, key_name: string, project_id: string | null, environment: string | null }>}
+ * Never for the eBay names: there the owner chooses, and `note` says so.
+ * @returns {Promise<{ id: string, name: string, key_name: string, project_id: string | null, environment: string | null, note?: string }>}
  */
 export async function captureCredential(supabase, { name, value, encrypt, description, project_id, environment }) {
   const pid = projectId(project_id) ?? null
@@ -110,7 +119,8 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
       .select('id, name')
       .single()
 
-  const first = !(await rowsWhere('is_default', true)).length && !(await rowsWhere('tier', 'global')).length
+  const ownerChooses = EBAY_COMPS_KEYS.includes(key_name)
+  const first = !ownerChooses && !(await rowsWhere('is_default', true)).length && !(await rowsWhere('tier', 'global')).length
   let { data, error } = await insert(first)
   // Another capture may have taken the default between the check and the insert: retry once without it.
   if (first && error?.code === '23505') ({ data, error } = await insert(false))
@@ -124,5 +134,8 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
   }
   if (error?.code === '23503') throw new Error('Project not found')
   if (error || !data) throw new Error(`Could not store ${key_name}: database error`)
-  return { ...data, key_name, project_id: pid, environment: env }
+  const note = ownerChooses
+    ? `${key_name} was stored but not made the default. eBay comps will not use it until the owner chooses Make default in the Vault.`
+    : undefined
+  return { ...data, key_name, project_id: pid, environment: env, ...(note ? { note } : {}) }
 }

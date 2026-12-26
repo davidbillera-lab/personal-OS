@@ -6,7 +6,7 @@ import { listVaultItems, listCredentials, listProjectNames, createVaultItem, rev
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
 import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, makeDefaultText, settle, valueToSend, type Environment } from '@/lib/credential-rules'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, makeDefaultText, settle, valueToSend, type Environment, type Saved } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -21,7 +21,11 @@ const TYPE_OPTIONS: { value: NewItemOption; label: string }[] = [
   { value: 'credential', label: 'Credential (encrypted)' },
 ]
 
-function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; name: string }[]; onClose: () => void; onSaved: () => void }) {
+type Tone = 'ok' | 'warning' | 'error'
+type Report = (tone: Tone, text: string) => void
+const TONE: Record<Tone, string> = { ok: 'text-green-300', warning: 'text-amber-400', error: 'text-red-400' }
+
+function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; name: string }[]; onClose: () => void; onSaved: (saved?: Saved) => void }) {
   const [type, setType] = useState<NewItemOption>('knowledge')
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
@@ -124,32 +128,35 @@ const ENV_BADGE: Record<Environment | 'unlabeled', string> = {
   unlabeled:   'bg-slate-500/15 text-slate-300 ring-slate-500/30',
 }
 
-function CredentialsSection({ credentials, search, projects, projectFilter, onReload }: {
+// Stays mounted while hidden, so a change in flight and an open form survive the type filter.
+// Results go to `report`, at page level: the row they are about may be filtered out or gone.
+function CredentialsSection({ credentials, search, projects, projectFilter, hidden, onReload, report }: {
   credentials: CredentialListItem[]
   search: string
   projects: { id: string; name: string }[]
   projectFilter: string
+  hidden: boolean
   onReload: () => Promise<void>
+  report: Report
 }) {
   // Keyed by version too: after an import or replace, the old value must not stay on screen as if nothing was saved.
   const [revealed, setRevealed] = useState<Record<string, string>>({})
   const version = (c: CredentialListItem) => `${c.id} ${c.updated_at}`
   const [revealing, setRevealing] = useState<Record<string, boolean>>({})
-  const [revealErrors, setRevealErrors] = useState<Record<string, string>>({})
+  const [revealErrors, setRevealErrors] = useState<Record<string, { text: string; stale?: boolean }>>({}) // by version too
   const [copied, setCopied] = useState<Record<string, string>>({})
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editVersion, setEditVersion] = useState('') // as the form was opened, so a later change is not overwritten
   const [editAccess, setEditAccess] = useState(false)
-  const [notice, setNotice] = useState('') // something happened, but not everything went well
+  // The server's warning about a label change, tied to the version and label it was given for.
+  const [labelConfirm, setLabelConfirm] = useState<{ for: string; message: string } | null>(null)
   const [editValue, setEditValue] = useState('')
   const [editTrim, setEditTrim] = useState(true)
   const [editNotes, setEditNotes] = useState('')
   const [editEnvironment, setEditEnvironment] = useState<Environment | ''>('')
   const [envFilter, setEnvFilter] = useState<'all' | Environment | 'unlabeled'>('all')
-  const [deleteError, setDeleteError] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
-  const [saved, setSaved] = useState('') // shown outside the form, which closes as soon as a save succeeds
   const [deleting, setDeleting] = useState<Record<string, boolean>>({})
 
   const inScope = credentials.filter(c =>
@@ -164,15 +171,17 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
   const placeLabel = (c: CredentialListItem) => `${projectLabel(c)}, ${c.environment ? ENVIRONMENT_LABELS[c.environment] : 'unlabeled'}`
 
   async function handleReveal(cred: CredentialListItem) {
-    const { id } = cred
+    const { id, updated_at } = cred
+    const key = version(cred)
+    const show = (text: string, stale?: boolean) => setRevealErrors(prev => ({ ...prev, [key]: { text, stale } }))
     setRevealing(prev => ({ ...prev, [id]: true }))
-    setRevealErrors(prev => ({ ...prev, [id]: '' }))
+    show('')
     try {
-      const res = await revealCredential(id)
-      if (res.value) setRevealed(prev => ({ ...prev, [version(cred)]: res.value! }))
-      if (res.error || res.warning) setRevealErrors(prev => ({ ...prev, [id]: res.error ?? res.warning! }))
+      const res = await revealCredential(id, updated_at)
+      if (res.value) setRevealed(prev => ({ ...prev, [key]: res.value! }))
+      if (res.error || res.warning) show(res.error ?? res.warning!, res.stale)
     } catch (err) {
-      setRevealErrors(prev => ({ ...prev, [id]: err instanceof Error ? err.message : 'Reveal failed' }))
+      show(err instanceof Error ? err.message : 'Reveal failed')
     } finally {
       setRevealing(prev => ({ ...prev, [id]: false }))
     }
@@ -187,7 +196,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setEditNotes(cred.notes ?? '')
     setEditEnvironment(cred.environment ?? '')
     setSaveError('')
-    setSaved('')
+    setLabelConfirm(null)
   }
 
   function cancelEdit() {
@@ -195,39 +204,43 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     setEditValue('')
     setEditNotes('')
     setSaveError('')
+    setLabelConfirm(null)
   }
 
-  async function handleSave({ id, name }: CredentialListItem) {
+  const labelKey = `${editVersion}|${editEnvironment}`
+  const labelWarning = labelConfirm?.for === labelKey ? labelConfirm.message : ''
+
+  async function handleSave({ id, name }: CredentialListItem, confirmed?: Environment) {
     setSaving(true)
     setSaveError('')
+    setLabelConfirm(null)
     // Blank means keep the stored value.
     const res = await settle(() => updateCredential(id, editVersion, {
       value: editValue ? valueToSend(editValue, editTrim) : undefined,
       notes: editNotes.trim() || null,
       environment: editEnvironment || null,
       is_mcp_accessible: editAccess,
-    }))
-    if (res.error) { setSaving(false); setSaveError(res.error); return }
-    setNotice('warning' in res ? res.warning ?? '' : '')
+    }, confirmed))
+    if (res.error) { setSaving(false); setSaveError(res.error); report('error', `${name}: ${res.error}`); return }
+    if ('confirm' in res && res.confirm) { setSaving(false); setLabelConfirm({ for: labelKey, message: res.confirm }); return }
     setEditValue('')
     setEditingId(current => (current === id ? null : current))
-    setSaved(`Saved ${name}.`)
+    report('ok', `Saved ${name}.`)
+    if ('warning' in res && res.warning) report('warning', `${name}: ${res.warning}`)
     // The row buttons stay off until the new version is loaded, so no form opens on the old one.
     await onReload()
     setSaving(false)
   }
 
   async function handleDelete(cred: CredentialListItem) {
-    const { id, updated_at } = cred
+    const { id, name, updated_at } = cred
     if (!confirm(deleteText(cred))) return
     setDeleting(prev => ({ ...prev, [id]: true }))
-    setDeleteError('')
-    setNotice('')
-    setSaved('')
     const res = await settle(() => deleteCredential(id, updated_at))
-    if (res.error) setDeleteError(res.error)
+    if (res.error) report('error', `${name}: ${res.error}`)
     else {
-      setNotice('warning' in res ? res.warning ?? '' : '')
+      report('ok', `Deleted ${name}.`)
+      if ('warning' in res && res.warning) report('warning', `${name}: ${res.warning}`)
       await onReload()
     }
     setDeleting(prev => ({ ...prev, [id]: false }))
@@ -237,19 +250,17 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
     const current = credentials.find(c => c.key_name === cred.key_name && c.is_default)
     if (!confirm(makeDefaultText(cred.key_name, placeLabel(cred), current ? placeLabel(current) : null, cred.is_mcp_accessible))) return
     setSaving(true)
-    setDeleteError('')
-    setNotice('')
-    setSaved('')
     const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at, current?.id ?? null))
-    if (res.error) setDeleteError(res.error)
+    if (res.error) report('error', `${cred.name}: ${res.error}`)
     else {
-      setNotice('warning' in res ? res.warning ?? '' : '')
+      report('ok', `${placeLabel(cred)} is now the default for ${cred.key_name}.`)
+      if ('warning' in res && res.warning) report('warning', `${cred.name}: ${res.warning}`)
       await onReload()
     }
     setSaving(false)
   }
 
-  if (inScope.length === 0) return null
+  if (hidden || inScope.length === 0) return null
 
   const inputCls = 'w-full bg-white/5 border border-white/10 rounded px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-violet-500'
 
@@ -272,9 +283,6 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
           ))}
         </select>
       </div>
-      {deleteError && <p role="alert" className="text-xs text-red-400">{deleteError}</p>}
-      {saved && <p role="status" className="text-xs text-green-300">{saved}</p>}
-      {notice && <p role="status" className="text-xs text-amber-400">{notice}</p>}
       {filtered.length === 0 && <p className="text-xs text-gray-500">No keys match this filter.</p>}
       {filtered.map(cred => (
         <div key={cred.id} className="rounded-xl border border-white/10 bg-white/3 px-4 py-3">
@@ -305,7 +313,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 className={inputCls}
                 style={{ colorScheme: 'dark' }}
                 value={editEnvironment}
-                onChange={e => setEditEnvironment(e.target.value as Environment | '')}
+                onChange={e => { setEditEnvironment(e.target.value as Environment | ''); setLabelConfirm(null) }}
               >
                 <option value="" style={{ backgroundColor: '#111827', color: 'white' }}>Unlabeled</option>
                 {ENVIRONMENTS.map(v => <option key={v} value={v} style={{ backgroundColor: '#111827', color: 'white' }}>{ENVIRONMENT_LABELS[v]}</option>)}
@@ -317,6 +325,14 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 onChange={e => setEditNotes(e.target.value)}
               />
               {saveError && <p role="alert" className="text-xs text-red-400">{saveError}</p>}
+              {labelWarning && (
+                <div role="alert" className="flex flex-col items-start gap-2 text-xs text-amber-400">
+                  <p>{labelWarning}. Nothing was saved.</p>
+                  <button type="button" disabled={saving} onClick={() => handleSave(cred, editEnvironment || undefined)} className="px-3 py-1.5 border border-amber-500/40 hover:border-amber-400 rounded disabled:opacity-40">
+                    Save with this label anyway
+                  </button>
+                </div>
+              )}
               <div className="flex gap-2 justify-end">
                 <button onClick={cancelEdit} disabled={saving} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded disabled:opacity-40">Cancel</button>
                 <button
@@ -340,7 +356,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                     {cred.environment ? ENVIRONMENT_LABELS[cred.environment] : 'Unlabeled'}
                   </span>
                   {cred.is_default && (
-                    <span title="Agents asking for this key by name only get this one." className="rounded-full bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30 px-1.5 py-0.5 text-[9px] font-medium">Default</span>
+                    <span title="Selected for requests by key name only. Agents are refused while agent access is off." className="rounded-full bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30 px-1.5 py-0.5 text-[9px] font-medium">Default</span>
                   )}
                   <span className="text-[10px] text-gray-500">🔒</span>
                   {cred.is_mcp_accessible && (
@@ -352,8 +368,13 @@ function CredentialsSection({ credentials, search, projects, projectFilter, onRe
                 {revealed[version(cred)] && (
                   <p className="text-xs text-amber-300 font-mono mt-1 break-all whitespace-pre-wrap">{revealed[version(cred)]}</p>
                 )}
-                {revealErrors[cred.id] && (
-                  <p className="text-xs text-red-400 mt-1">{revealErrors[cred.id]}</p>
+                {revealErrors[version(cred)]?.text && (
+                  <p className="text-xs text-red-400 mt-1">
+                    {revealErrors[version(cred)].text}
+                    {revealErrors[version(cred)].stale && (
+                      <button type="button" onClick={onReload} className="ml-2 underline hover:text-red-300">Reload</button>
+                    )}
+                  </p>
                 )}
                 {cred.notes && !revealed[version(cred)] && (
                   <p className="text-xs text-gray-600 mt-1 truncate">{cred.notes}</p>
@@ -426,6 +447,12 @@ export default function VaultPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [, startLoad] = useTransition()
+  const [reports, setReports] = useState<{ tone: Tone; text: string }[]>([])
+  const report: Report = (tone, text) => setReports(prev => [...prev, { tone, text }].slice(-6))
+  const reportSaved = ({ ok, warning }: Saved) => {
+    report('ok', ok)
+    if (warning) report('warning', warning)
+  }
 
   async function load() {
     setLoading(true)
@@ -559,14 +586,21 @@ export default function VaultPage() {
         </>
       )}
 
-      {(typeFilter === 'all' || typeFilter === 'credential') && credentials.length > 0 && (
-        <CredentialsSection
-          credentials={credentials}
-          search={search}
-          projects={projects}
-          projectFilter={projectFilter}
-          onReload={load}
-        />
+      <CredentialsSection
+        credentials={credentials}
+        search={search}
+        projects={projects}
+        projectFilter={projectFilter}
+        hidden={typeFilter !== 'all' && typeFilter !== 'credential'}
+        onReload={load}
+        report={report}
+      />
+
+      {reports.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-40 max-w-md rounded-xl border border-white/15 bg-gray-900 px-4 py-3 shadow-2xl flex flex-col gap-1">
+          {reports.map((r, i) => <p key={i} role={r.tone === 'error' ? 'alert' : 'status'} className={`text-xs ${TONE[r.tone]}`}>{r.text}</p>)}
+          <button type="button" onClick={() => setReports([])} className="self-end text-xs text-gray-400 hover:text-white">Dismiss</button>
+        </div>
       )}
 
       {selectedItem && (
@@ -583,12 +617,12 @@ export default function VaultPage() {
         <AddItemModal
           projects={projects}
           onClose={() => setModalOpen(false)}
-          onSaved={() => { setModalOpen(false); load() }}
+          onSaved={saved => { setModalOpen(false); if (saved) reportSaved(saved); load() }}
         />
       )}
 
       {importOpen && (
-        <EnvImport projects={projects} onClose={() => setImportOpen(false)} onImported={load} />
+        <EnvImport projects={projects} onClose={() => setImportOpen(false)} onImported={saved => { reportSaved(saved); load() }} />
       )}
     </div>
   )

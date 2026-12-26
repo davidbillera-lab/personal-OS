@@ -4,7 +4,7 @@ import { fetchGitHubDiff } from '@/lib/github'
 import { runCodexQCCore, rerunCodexQCCore } from '@/lib/codex-qc'
 import { captureToVault } from '@/lib/vault'
 import { captureCredential, resolveCredential } from '@/scripts/lib/credential-lookup.mjs'
-import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
+import { LOG_WARNING, decryptAndLog, logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
 import { buildPlanReadyMessage } from '@/lib/alerts/plan-ready'
 import { MC_SUBMIT_PLAN_MAX_LENGTH, validatePlanArg, validatePlanPrecondition, writePlan } from '@/lib/plan-write'
 import {
@@ -855,10 +855,9 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
     const { key_name, agent_name, project_id, environment } = args
     const row = await resolveCredential(supabase, { key_name, project_id, environment })
 
-    await writeLog(supabase, [logEntry('read', actor, row, agent_name)])
-
-    const value = decrypt(row.value)
-    return JSON.stringify({ key_name, value, environment: row.environment })
+    const { value, logged } = await decryptAndLog(supabase, decrypt, 'read', actor, row, agent_name)
+    if (value === undefined) throw new Error(`Could not decrypt ${key_name}. Check the encryption key.`)
+    return JSON.stringify({ key_name, value, environment: row.environment, ...(logged ? {} : { warning: LOG_WARNING }) })
   }
 
   if (name === 'mc_get_vault_context') {
@@ -1008,6 +1007,8 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
   if (name === 'mc_write_vault') {
     const { title, content, type: itemType } = args
     if (!title || !content || !itemType) throw new Error('title, content, and type are required')
+    // Vault items are stored in the clear and embedded: a secret belongs in the credentials table.
+    if (itemType === 'credential') throw new Error('Store credentials with mc_capture_credential.')
 
     let tags: string[] = []
     let metadata: Record<string, unknown> = {}
@@ -1075,6 +1076,7 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
       .from('vault_items')
       .update(updates)
       .eq('id', targetId)
+      .neq('type', 'credential')
       .select('id, title, type')
       .single()
 
@@ -1101,9 +1103,9 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
     const data = await captureCredential(supabase, {
       name: credName, value, encrypt, description, project_id, environment,
     })
-    await writeLog(supabase, [logEntry('capture', actor, data, agent_name)])
+    const logged = await writeLog(supabase, [logEntry('capture', actor, data, agent_name)])
 
-    return JSON.stringify({ id: data.id, name: data.name })
+    return JSON.stringify({ id: data.id, name: data.name, note: data.note, ...(logged ? {} : { warning: LOG_WARNING }) })
   }
 
   if (name === 'mc_list_projects') {

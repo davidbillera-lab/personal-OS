@@ -91,16 +91,29 @@ async function projectExists(db: Db, id: string | null): Promise<Failure | null>
 const batches = (names: string[]) =>
   Array.from({ length: Math.ceil(names.length / NAMES_PER_QUERY) }, (_, i) => names.slice(i * NAMES_PER_QUERY, (i + 1) * NAMES_PER_QUERY))
 
-// Every stored row for these names in this project (or global), in any environment. Only `columns` are read.
-async function storedRows<T = Meta>(db: Db, project_id: string | null, names: string[], columns: string = META): Promise<T[]> {
+// The stored rows for these names in this project (or global): one environment's, or every one if none is given.
+async function storedRows<T = Meta>(db: Db, project_id: string | null, names: string[], columns: string = META, environment?: Environment): Promise<T[]> {
   const all: T[] = []
   for (const batch of batches(names)) {
     all.push(...await fetchAllRows<T>('credentials', (from, to) => {
-      const query = db.from('credentials').select(columns).in('key_name', batch)
-      return (project_id === null ? query.eq('tier', 'global') : query.eq('project_id', project_id)).order('id').range(from, to) as unknown as PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+      let query = db.from('credentials').select(columns).in('key_name', batch)
+      query = project_id === null ? query.eq('tier', 'global') : query.eq('project_id', project_id)
+      if (environment) query = query.eq('environment', environment)
+      return query.order('id').range(from, to) as unknown as PromiseLike<{ data: T[] | null; error: { message: string } | null }>
     }))
   }
   return all
+}
+
+// The names that already have a name-only default, in any project.
+async function namesWithDefault(db: Db, names: string[]): Promise<Set<string>> {
+  const found = new Set<string>()
+  for (const batch of batches(names)) {
+    const { data, error } = await db.from('credentials').select('key_name').in('key_name', batch).eq('is_default', true)
+    if (error) throw new Error('read failed (credential defaults)')
+    for (const row of data ?? []) found.add(row.key_name)
+  }
+  return found
 }
 
 // The category last saved for each name, in any project. The database picks it (migration 041): one row a name.
@@ -127,17 +140,22 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
 
   const stored = await storedRows<Meta & { category: string | null }>(db, target.project_id, names, `${META}, category`)
   const remembered = await rememberedCategories(db, names)
+  const defaulted = target.project_id ? null : await namesWithDefault(db, names)
   return {
     rows: names.map(key_name => {
       const mine = stored.filter(r => r.key_name === key_name)
       const own = mine.find(r => r.environment === target.environment)
+      const others = mine.filter(r => r.environment !== target.environment).map(r => r.environment)
+      // A second copy in the slot makes a lookup without an environment ambiguous; a global default still answers the bare name.
+      const choose = own || !others.length ? undefined : !defaulted ? 'project' as const : defaulted.has(key_name) ? 'global' as const : 'global_no_default' as const
       return {
         key_name,
         status: own ? 'existing' as const : 'new' as const,
         // A stored row keeps its own category; the one remembered from elsewhere is only for new rows.
         category: isCategory(own?.category) ? own.category : remembered.get(key_name) ?? suggestCategory(key_name),
-        others: mine.filter(r => r.environment !== target.environment).map(r => r.environment),
+        others,
         stored: versionOf(own),
+        ...(choose ? { choose } : {}),
       }
     }),
   }
@@ -168,7 +186,8 @@ type Written = { key_name: string; id: string; action: string }
 // The checked batch, ready for save_credentials (migration 041).
 async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'import') {
   const names = rows.map(r => r.key_name)
-  const stored = (await storedRows<Credential>(db, target.project_id, names, '*')).filter(r => r.environment === target.environment)
+  // Ciphertext is read for the exact slot being written, never for another environment's copy.
+  const stored = await storedRows<Credential>(db, target.project_id, names, `${META}, value, category, notes`, target.environment)
   const match = new Map(stored.map(r => [r.key_name, r]))
   for (const row of rows) {
     const old = match.get(row.key_name)

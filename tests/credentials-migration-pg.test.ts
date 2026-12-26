@@ -115,7 +115,7 @@ beforeAll(() => {
 afterAll(() => {
   if (!url) { docker(['rm', '-f', name], 30_000); return }
   for (const db of dbs.reverse()) {
-    try { psql('postgres', `DROP DATABASE IF EXISTS ${db};`) } catch (e) { console.error((e as Error).message) }
+    try { psql('postgres', `DROP DATABASE IF EXISTS ${db} WITH (FORCE);`) } catch (e) { console.error((e as Error).message) }
   }
 }, 60_000)
 
@@ -229,7 +229,8 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     expect(() => move(target, null)).toThrow('MC001')
     expect(() => move(target, target.id)).toThrow('MC001')
     expect(defaults()).toBe(`${P1}|t`)
-    move(target)
+    // It answers with the row it committed.
+    expect(JSON.parse(move(target))).toEqual({ id: target.id, key_name: 'OLD_PROJECT', project_id: P2, environment: null })
     expect(defaults()).toBe(`${P2}|t`)
     expect(() => move(target)).toThrow('MC001')
   })
@@ -274,20 +275,27 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
 
   // A third session holds a share lock, so both callers are provably inside their functions before either can finish.
   const race = async (db: string, holdId: string, first: string, second: string) => {
-    const gate = session(db)
-    gate.send(`BEGIN; SELECT 1 FROM credentials WHERE id = '${holdId}' FOR SHARE; SELECT 'held';`)
-    await until('the gate lock', () => gate.output().includes('held'))
-    const a = session(db)
-    a.send(first)
-    const doneA = a.end()
-    await until('the first caller to wait', () => waitingOnLocks(db) === 1)
-    const b = session(db)
-    b.send(second)
-    const doneB = b.end()
-    await until('the second caller to wait', () => waitingOnLocks(db) === 2)
-    gate.send('COMMIT;')
-    await gate.end()
-    return Promise.all([doneA, doneB])
+    const open: ReturnType<typeof session>[] = []
+    const connect = (sql: string) => {
+      const s = session(db)
+      open.push(s)
+      s.send(sql)
+      return s
+    }
+    try {
+      const gate = connect(`BEGIN; SELECT 1 FROM credentials WHERE id = '${holdId}' FOR SHARE; SELECT 'held';`)
+      await until('the gate lock', () => gate.output().includes('held'))
+      const doneA = connect(first).end()
+      await until('the first caller to wait', () => waitingOnLocks(db) === 1)
+      const doneB = connect(second).end()
+      await until('the second caller to wait', () => waitingOnLocks(db) === 2)
+      gate.send('COMMIT;')
+      await gate.end()
+      return await Promise.all([doneA, doneB])
+    } finally {
+      // The gate first: closing it releases the lock the others wait on. Also after a timed-out wait.
+      for (const s of open) await s.end()
+    }
   }
 
   const oneWinnerOneStale = (results: { status: number | null; err: string }[]) => {
@@ -360,9 +368,11 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     needPg(ctx)
     const db = clone('drift')
     psql(db, `ALTER TABLE credentials RENAME CONSTRAINT credentials_key_name_key TO drifted_name;
-      CREATE UNIQUE INDEX "Drifted Index" ON credentials (key_name);`)
+      CREATE UNIQUE INDEX "Drifted Index" ON credentials (key_name);
+      CREATE UNIQUE INDEX someones_partial ON credentials (key_name) WHERE notes = 'theirs';`)
     migrate(db)
     migrate(db)
+    expect(psql(db, `SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'credentials' AND indexname IN ('drifted_name', 'Drifted Index', 'someones_partial')`)).toBe('someones_partial')
     psql(db, insert({ key_name: 'OLD_GLOBAL', project_id: P1 }))
     expect(psql(db, `SELECT count(*) FROM credentials WHERE key_name = 'OLD_GLOBAL'`)).toBe('2')
     expect(() => psql(db, insert({ key_name: 'OLD_GLOBAL', project_id: P2, is_default: true }))).toThrow('credentials_default_key_name_uidx')

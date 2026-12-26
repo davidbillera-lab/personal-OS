@@ -53,8 +53,10 @@ GRANT EXECUTE ON FUNCTION public.save_credentials(jsonb, jsonb, jsonb) TO servic
 
 -- Moves the name-only default to one row, in one transaction. Agent access is not touched.
 -- p_default_id: the default the caller was shown, or null for none. A different one now is refused.
+-- Answers with the row it committed, for the activity log. A return type cannot be replaced in place, so dropped first.
 DROP FUNCTION IF EXISTS public.make_default_credential(uuid, timestamptz);
-CREATE OR REPLACE FUNCTION public.make_default_credential(p_id uuid, p_updated_at timestamptz, p_default_id uuid) RETURNS void
+DROP FUNCTION IF EXISTS public.make_default_credential(uuid, timestamptz, uuid);
+CREATE FUNCTION public.make_default_credential(p_id uuid, p_updated_at timestamptz, p_default_id uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   wanted text;
@@ -69,6 +71,8 @@ BEGIN
   END IF;
   UPDATE public.credentials SET is_default = false WHERE key_name = wanted AND is_default AND id <> p_id;
   UPDATE public.credentials SET is_default = true WHERE id = p_id;
+  RETURN (SELECT jsonb_build_object('id', id, 'key_name', key_name, 'project_id', project_id, 'environment', environment)
+    FROM public.credentials WHERE id = p_id);
 EXCEPTION WHEN OTHERS THEN
   RAISE EXCEPTION 'default change refused' USING ERRCODE = SQLSTATE;
 END $$;

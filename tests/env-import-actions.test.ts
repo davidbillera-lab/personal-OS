@@ -10,6 +10,7 @@ const state = vi.hoisted(() => {
     fail: {} as Record<string, { code?: string; message: string }>, // 'table.operation'
     writes: [] as string[],
     selects: [] as string[], // 'table:columns'
+    filtered: [] as { columns: string; eq: Record<string, unknown> }[], // what each credentials read asked for
     oldRule: false, // the global UNIQUE (key_name) that stands until migration 042
     seq: 0,
     beforeRpc: null as null | (() => void), // another writer getting in between the read and the write
@@ -64,6 +65,9 @@ async function rpc(name: string, args: Record<string, never>) {
     for (const r of next) {
       if (r.key_name === target.key_name && r.is_default !== (r === target)) Object.assign(r, { is_default: r === target, updated_at: stamp() })
     }
+    state.tables.credentials = next
+    const { id, key_name, project_id, environment } = target
+    return { data: { id, key_name, project_id, environment }, error: null }
   } else {
     for (const c of args.p_checks as Row[]) if (!current(c)) return { data: null, error: changed }
     for (const u of args.p_updates as Row[]) {
@@ -83,6 +87,7 @@ function query(table: string) {
   let payload: Row[] = []
   let patch: Row = {}
   let one = false
+  let asked: { columns: string; eq: Record<string, unknown> } | undefined
   let range: [number, number] = [0, 999] // PostgREST returns at most 1000 rows
   const filters: ((r: Row) => boolean)[] = []
   const orders: [string, boolean][] = []
@@ -114,12 +119,12 @@ function query(table: string) {
   }
 
   const q = {
-    select: (columns = '*') => { state.selects.push(`${table}:${columns}`); return q },
+    select: (columns = '*') => { state.selects.push(`${table}:${columns}`); if (table === 'credentials') state.filtered.push(asked = { columns, eq: {} }); return q },
     insert: (r: Row | Row[]) => { op = 'insert'; payload = [r].flat(); return q },
     limit: (n: number) => { range = [0, n - 1]; return q },
     update: (p: Row) => { op = 'update'; patch = p; return q },
     delete: () => { op = 'delete'; return q },
-    eq: (c: string, v: unknown) => { filters.push(r => r[c] === v); return q },
+    eq: (c: string, v: unknown) => { if (asked) asked.eq[c] = v; filters.push(r => r[c] === v); return q },
     in: (c: string, v: unknown[]) => { filters.push(r => v.includes(r[c])); return q },
     not: (c: string) => { filters.push(r => r[c] !== null && r[c] !== undefined); return q },
     order: (c: string, o?: { ascending?: boolean }) => { orders.push([c, o?.ascending ?? true]); return q },
@@ -174,6 +179,7 @@ beforeEach(() => {
   state.fail = {}
   state.writes = []
   state.selects = []
+  state.filtered = []
   state.oldRule = false
   state.beforeRpc = null
 })
@@ -189,7 +195,7 @@ describe('owner gate', () => {
       () => deleteCredential(ROW_ID, V0),
       () => makeDefaultCredential(ROW_ID, V0, null),
       () => listCredentials(),
-      () => revealCredential(ROW_ID),
+      () => revealCredential(ROW_ID, V0),
       () => createVaultItem({ type: 'knowledge', title: 't', content: 'c' }),
     ]
     for (const call of calls) await expect(call()).rejects.toThrow('Not authorized')
@@ -406,7 +412,7 @@ describe('save', () => {
     expect(await single({ key_name: 'B' })).toEqual({ result: 'added', logFailed: true })
     creds().push(stored())
     const note = (done: string) => ({ warning: `${done}, but the activity log entry failed.` })
-    expect(await revealCredential(ROW_ID)).toEqual({ value: 'old-value', ...note('Shown') })
+    expect(await revealCredential(ROW_ID, V0)).toEqual({ value: 'old-value', ...note('Shown') })
     expect(await makeDefaultCredential(ROW_ID, V0, ROW_ID)).toEqual(note('Default changed'))
     expect(await updateCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string, { notes: 'n' })).toEqual(note('Saved'))
     expect(await deleteCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string)).toEqual(note('Deleted'))
@@ -416,7 +422,7 @@ describe('save', () => {
 
   it('logs reveal, add, edit, make default and delete against the row', async () => {
     creds().push(stored({ is_default: false }))
-    await revealCredential(ROW_ID)
+    await revealCredential(ROW_ID, V0)
     await single({ key_name: 'B' })
     await updateCredential(ROW_ID, V0, { notes: 'n' })
     const version = () => creds().find(r => r.id === ROW_ID)!.updated_at as string
@@ -550,6 +556,49 @@ describe('editing a stored credential', () => {
   it('explains an environment clash in its own words', async () => {
     creds().push(stored({ id: OTHER_ID, environment: 'live', is_default: false }))
     expect(await updateCredential(ROW_ID, V0, { environment: 'live' })).toEqual({ error: 'A key with this name and environment is already stored there.' })
+  })
+
+  it('reveals only the version the row on screen shows', async () => {
+    creds()[0].updated_at = '2026-04-04T00:00:00+00:00'
+    const result = await revealCredential(ROW_ID, V0)
+    expect(result).toEqual({ error: expect.stringMatching(/changed or is gone, so nothing was shown\. Reload/), stale: true })
+    expect(log()).toEqual([])
+  })
+
+  it('logs a failed decryption as reveal_failed, never as a reveal', async () => {
+    creds()[0].value = 'not-ciphertext'
+    expect((await revealCredential(ROW_ID, V0)).error).toMatch(/Decryption failed/)
+    expect(log().map(l => l.action)).toEqual(['reveal_failed'])
+  })
+
+  it('a label-only move of a test key to Live is saved only when confirmed', async () => {
+    const value = 'sk_' + 'test_' + 'FAKE0000'
+    creds()[0].value = encrypt(value)
+    const warned = await updateCredential(ROW_ID, V0, { environment: 'live' })
+    expect(warned).toEqual({ confirm: 'This is a Stripe test key, being saved as Live' })
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' }, 'both')).toEqual(warned)
+    expect(state.writes).toEqual([])
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' }, 'live')).toEqual({})
+    expect(creds()[0].environment).toBe('live')
+    // Saving again with the label unchanged asks nothing.
+    expect(await updateCredential(ROW_ID, creds()[0].updated_at as string, { environment: 'live', notes: 'n' })).toEqual({})
+  })
+
+  it('reads ciphertext only for the slot being saved', async () => {
+    creds().push(stored({ id: OTHER_ID, environment: 'live', is_default: false, value: 'other-slot' }))
+    await save([row('API_KEY', 'v2', true)])
+    expect(state.filtered.filter(f => /value/.test(f.columns)).every(f => f.eq.environment === 'development')).toBe(true)
+    expect(state.filtered.some(f => /value/.test(f.columns))).toBe(true)
+  })
+
+  it('the preview says who will be asked to choose an environment, only when that is so', async () => {
+    creds().push(stored({ key_name: 'GLOBAL_NO_DEFAULT', tier: 'global', project_id: null, is_default: false }),
+      stored({ id: OTHER_ID, key_name: 'GLOBAL', tier: 'global', project_id: null }))
+    const choose = async (project_id: string | null, key_names: string[]) =>
+      (await previewEnvImport({ project_id, environment: 'live', key_names })).rows?.map(r => r.choose)
+    expect(await choose(null, ['GLOBAL_NO_DEFAULT', 'GLOBAL', 'BRAND_NEW'])).toEqual(['global_no_default', 'global', undefined])
+    creds().push(stored({ id: 'p', key_name: 'MINE', is_default: false }))
+    expect(await choose(PROJECT, ['MINE', 'GLOBAL'])).toEqual(['project', undefined])
   })
 
   // The edit form used to await the action with no catch: a rejection left "Saving…" and no message.

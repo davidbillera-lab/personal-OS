@@ -2,9 +2,9 @@
 
 import { environmentWarning, type EnvProblem, type EnvWarning, type parseEnv } from './env-parse'
 import { isPublicName, type Category } from './env-categories'
-import { MAX_VALUE_BYTES, byteLength, isKeyName } from '@/scripts/lib/credential-rules.mjs'
+import { EBAY_COMPS_KEYS, MAX_VALUE_BYTES, byteLength, isKeyName } from '@/scripts/lib/credential-rules.mjs'
 
-export { MAX_VALUE_BYTES, byteLength, isKeyName }
+export { EBAY_COMPS_KEYS, MAX_VALUE_BYTES, byteLength, isKeyName }
 
 export const ENVIRONMENTS = ['development', 'live', 'both'] as const
 export type Environment = (typeof ENVIRONMENTS)[number]
@@ -31,11 +31,13 @@ export const SECRET_INPUT_PROPS = {
 
 // The version of a stored row the user was shown: updated_at exactly as the database wrote it, never through a Date.
 export type StoredVersion = { id: string; updated_at: string }
-export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null }
+// choose: who will be asked for development or live once this copy is added (lookup rule in credential-lookup.mjs).
+export type Choose = 'project' | 'global' | 'global_no_default'
+export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null; choose?: Choose }
 export type SaveCounts = { added: number; updated: number; unchanged: number; logFailed?: boolean }
+// What a saved change says at page level, where no filter or closed dialog can hide it.
+export type Saved = { ok: string; warning: string }
 
-// The two keys the ebay-sold-comps function loads by name, from the default rows.
-export const EBAY_COMPS_KEYS = ['EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN']
 export const LOG_FAILED_NOTE = 'but the activity log entry failed.'
 
 // Said before moving the name-only default. `from` is where the current default lives, if there is one.
@@ -44,7 +46,7 @@ export function makeDefaultText(key: string, to: string, from: string | null, ag
     `Make this the default for ${key}?`,
     `Agents asking for ${key} by name only will get the ${to} value${from ? ` instead of the ${from} one` : ''}.`,
     agentsCanRead ? '' : 'Agent access is off on this row, so those requests will be refused until you turn it on.',
-    EBAY_COMPS_KEYS.includes(key) ? 'eBay comps will use this value too.' : '',
+    EBAY_COMPS_KEYS.includes(key) ? 'eBay comps will use this value too, within 5 minutes.' : '',
   ].filter(Boolean).join('\n\n')
 }
 
@@ -52,7 +54,7 @@ export function deleteText(row: { name: string; key_name: string; is_default: bo
   return [
     `Delete "${row.name}"? This cannot be undone.`,
     row.is_default ? `This is the default: agent requests for ${row.key_name} by name only will stop working or get a different value.` : '',
-    row.is_default && EBAY_COMPS_KEYS.includes(row.key_name) ? 'eBay comps stops working until another row is made default.' : '',
+    row.is_default && EBAY_COMPS_KEYS.includes(row.key_name) ? 'eBay comps stops within 5 minutes and stays stopped until you use Make default on another row. Nothing else fills it.' : '',
   ].filter(Boolean).join('\n\n')
 }
 
@@ -104,10 +106,16 @@ export function buildCandidates(parsed: ReturnType<typeof parseEnv>, environment
   return { candidates, total, problems, problemCount }
 }
 
-export function noteText(row: Pick<PreviewRow, 'status' | 'others'>, environment: Environment): string {
+const CHOOSE_TEXT: Record<Choose, string> = {
+  project: 'Agents that name this project without saying development or live will then be asked to choose one.',
+  global: 'Agents that name a project with no copy of its own, without saying development or live, will then be asked to choose one.',
+  global_no_default: 'Agents that give only the key name, or a project with no copy of its own, without saying development or live, will then be asked to choose one.',
+}
+
+export function noteText(row: Pick<PreviewRow, 'status' | 'others' | 'choose'>, environment: Environment): string {
   if (row.status !== 'new' || row.others.length === 0) return ''
   const stored = row.others.map(o => (o ? ENVIRONMENT_LABELS[o] : 'unlabeled')).join(' and ')
-  const adds = `This adds a ${ENVIRONMENT_LABELS[environment]} copy.`
+  const adds = `This adds a ${ENVIRONMENT_LABELS[environment]} copy.${row.choose ? ` ${CHOOSE_TEXT[row.choose]}` : ''}`
   if (row.others.length > 1) return `${stored} copies are already stored and are left alone. ${adds}`
   const article = stored.startsWith('u') ? 'An' : 'A'
   return `${article} ${stored} copy is already stored and is left alone. ${adds}`
@@ -115,19 +123,23 @@ export function noteText(row: Pick<PreviewRow, 'status' | 'others'>, environment
 
 const startsTicked = (status: 'new' | 'existing', warnings: EnvWarning[]) => status === 'new' && !warnings.some(w => w.untick)
 
-// Flagged and already-stored rows are only ever ticked one at a time.
-export const selectAllNew = (rows: ImportRow[]) => rows.map(r => ({ ...r, ticked: r.ticked || startsTicked(r.status, r.warnings) }))
+// Flagged, changed and already-stored rows are only ever ticked one at a time.
+export const selectAllNew = (rows: ImportRow[]) => rows.map(r => ({ ...r, ticked: r.ticked || (!r.changed && startsTicked(r.status, r.warnings)) }))
+
+// The user's own tick on one row. Ticking it is the review that clears "changed".
+export const tickRow = (row: ImportRow, ticked: boolean): ImportRow => ({ ...row, ticked, changed: ticked ? false : row.changed })
 
 // A refreshed preview keeps the user's ticks and categories. A row stored differently now is unticked, and
-// shows its own stored category unless one was picked by hand.
+// shows its own stored category unless one was picked by hand. It stays flagged until the user ticks it.
 export function mergeRefresh(previous: ImportRow[], next: ImportRow[]): ImportRow[] {
   const before = new Map(previous.map(r => [r.key, r]))
   return next.map(row => {
     const old = before.get(row.key)
     if (!old) return row
-    const changed = old.status !== row.status || old.stored?.id !== row.stored?.id || old.stored?.updated_at !== row.stored?.updated_at
-    const kept = { ...row, category: changed && row.status === 'existing' && !old.picked ? row.category : old.category, picked: old.picked }
-    return changed ? { ...kept, ticked: false, changed: true } : { ...kept, ticked: old.ticked }
+    const moved = old.status !== row.status || old.stored?.id !== row.stored?.id || old.stored?.updated_at !== row.stored?.updated_at
+    const kept = { ...row, category: moved && row.status === 'existing' && !old.picked ? row.category : old.category, picked: old.picked }
+    if (moved) return { ...kept, ticked: false, changed: true }
+    return old.changed ? { ...kept, ticked: old.ticked, changed: true } : { ...kept, ticked: old.ticked }
   })
 }
 

@@ -10,8 +10,8 @@ import { CATEGORIES, suggestCategory, type Category } from '@/lib/env-categories
 import {
   ENVIRONMENTS, ENVIRONMENT_LABELS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
   buildCandidates, buildImportRows, byteLength, dropFlight, isKeyName, landFlight, mergeRefresh, newFlight, resultText,
-  selectAllNew, settle, startFlight, tooBigToSend, toSaveRows, valueToSend,
-  type Environment, type ImportRow, type StoredVersion,
+  noteText, selectAllNew, settle, startFlight, tickRow, tooBigToSend, toSaveRows, valueToSend,
+  type Environment, type ImportRow, type Saved, type StoredVersion,
 } from '@/lib/credential-rules'
 
 type Project = { id: string; name: string }
@@ -79,7 +79,7 @@ function TargetFields({ projects, scope, environment, onScope, onEnvironment }: 
   )
 }
 
-export function EnvImport({ projects, onClose, onImported }: { projects: Project[]; onClose: () => void; onImported: () => void }) {
+export function EnvImport({ projects, onClose, onImported }: { projects: Project[]; onClose: () => void; onImported: (saved: Saved) => void }) {
   const [step, setStep] = useState<'load' | 'check' | 'done'>('load')
   const [scope, setScope] = useState('')
   const [environment, setEnvironment] = useState<Environment | ''>('')
@@ -198,9 +198,10 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     if (res.error !== undefined || !('added' in res)) { setError(res.error ?? 'Could not save.'); return }
     clearSecrets()
     const counts = resultText({ added: res.added ?? 0, updated: res.updated ?? 0, unchanged: res.unchanged ?? 0 })
-    setResult('logFailed' in res && res.logFailed ? `${counts}. Saved, ${LOG_FAILED_NOTE}` : counts)
+    const warning = 'logFailed' in res && res.logFailed ? `Saved, ${LOG_FAILED_NOTE}` : ''
+    setResult(warning ? `${counts}. ${warning}` : counts)
     setStep('done')
-    onImported()
+    onImported({ ok: `Import: ${counts}.`, warning })
   }
 
   const update = (key: string, change: Partial<ImportRow>) => setRows(prev => prev.map(r => (r.key === key ? { ...r, ...change } : r)))
@@ -261,7 +262,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
                 <li key={row.key} className="rounded-lg border border-white/10 px-3 py-2">
                   <div className="flex items-center gap-2 flex-wrap">
                     <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
-                      <input type="checkbox" checked={row.ticked} disabled={row.tooBig} onChange={e => update(row.key, { ticked: e.target.checked })} />
+                      <input type="checkbox" checked={row.ticked} disabled={row.tooBig} onChange={e => setRows(prev => prev.map(r => (r.key === row.key ? tickRow(r, e.target.checked) : r)))} />
                       <span className="text-sm text-white font-mono truncate">{row.key}</span>
                     </label>
                     {row.isPublic && <span className="rounded-full bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30 px-2 py-0.5 text-[10px]">public</span>}
@@ -323,7 +324,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
 export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   projects: Project[]
   onClose: () => void
-  onSaved: () => void
+  onSaved: (saved: Saved) => void
   onBusy: (busy: boolean) => void
 }) {
   const [keyName, setKeyName] = useState('')
@@ -334,9 +335,9 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const [category, setCategory] = useState<Category | ''>('')
   const [notes, setNotes] = useState('')
   // Both are tagged with the name, project and environment they were answered for, so a change drops them.
-  const [lookup, setLookup] = useState<{ for: string; category: Category; stored: boolean } | null>(null)
-  const [confirm, setConfirm] = useState<{ for: string; stored: StoredVersion } | null>(null) // only the server's refusal to overwrite sets this
-  const [unlogged, setUnlogged] = useState(false) // saved, but not in the activity log: stay open and say so
+  const [lookup, setLookup] = useState<{ for: string; category: Category; stored: boolean; note: string } | null>(null)
+  // Only the server's refusal to overwrite sets this. Also cleared by the three fields, so going back does not revive it.
+  const [confirm, setConfirm] = useState<{ for: string; stored: StoredVersion } | null>(null)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -354,7 +355,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     const timer = setTimeout(async () => {
       const res = await settle(() => previewEnvImport({ project_id: projectIdFor(scope), environment, key_names: [name] }))
       if (!live || !('rows' in res) || !res.rows) return // the save reports real failures
-      setLookup({ for: `${name}|${scope}|${environment}`, category: res.rows[0].category, stored: res.rows[0].status === 'existing' })
+      setLookup({ for: `${name}|${scope}|${environment}`, category: res.rows[0].category, stored: res.rows[0].status === 'existing', note: noteText(res.rows[0], environment) })
     }, 400)
     return () => { live = false; clearTimeout(timer) }
   }, [name, validName, scope, environment])
@@ -383,8 +384,8 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     setTrim(true)
     setConfirm(null)
     if ('result' in res && res.result === 'unchanged') { setMessage('Already stored with the same value. Nothing changed.'); return }
-    if ('logFailed' in res && res.logFailed) { setUnlogged(true); setLookup(null); setMessage(`Saved, ${LOG_FAILED_NOTE}`); return }
-    onSaved()
+    // Closes and reloads at once; the page keeps the result and any warning.
+    onSaved({ ok: `Saved ${name}.`, warning: 'logFailed' in res && res.logFailed ? `${name}: Saved, ${LOG_FAILED_NOTE}` : '' })
   }
 
   const ready = validName && value.trim() !== '' && scope !== '' && environment !== ''
@@ -394,7 +395,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
       <fieldset disabled={saving} className="flex flex-col gap-3">
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Key name
-          <input {...SECRET_INPUT_PROPS} className={`${inputCls} font-mono`} placeholder="STRIPE_SECRET_KEY" value={keyName} onChange={e => setKeyName(e.target.value)} />
+          <input {...SECRET_INPUT_PROPS} className={`${inputCls} font-mono`} placeholder="STRIPE_SECRET_KEY" value={keyName} onChange={e => { setKeyName(e.target.value); setConfirm(null) }} />
         </label>
         {name !== '' && !validName && <p className="text-xs text-amber-400">Use letters, numbers and underscores, not starting with a number.</p>}
         <label className="flex flex-col gap-1 text-xs text-gray-400">
@@ -402,7 +403,8 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
           <textarea {...SECRET_INPUT_PROPS} className={`${inputCls} resize-y`} style={MASKED_STYLE} rows={2} value={value} onChange={e => { setValue(e.target.value); setMessage(''); if (!e.target.value) setTrim(true) }} />
         </label>
         <ValueNotes value={value} environment={environment} trim={trim} onTrim={setTrim} />
-        <TargetFields projects={projects} scope={scope} environment={environment} onScope={setScope} onEnvironment={setEnvironment} />
+        <TargetFields projects={projects} scope={scope} environment={environment} onScope={v => { setScope(v); setConfirm(null) }} onEnvironment={v => { setEnvironment(v); setConfirm(null) }} />
+        {found?.note && <p className="text-xs text-gray-400">{found.note}</p>}
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Category
           <select className={inputCls} style={{ colorScheme: 'dark' }} value={category} onChange={e => setCategory(e.target.value as Category | '')}>
@@ -429,7 +431,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
         {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
       </fieldset>
       <div className="flex justify-end gap-3 mt-5">
-        <button type="button" onClick={unlogged ? onSaved : onClose} disabled={saving} className={quietCls}>{unlogged ? 'Close' : 'Cancel'}</button>
+        <button type="button" onClick={onClose} disabled={saving} className={quietCls}>Cancel</button>
         <button type="button" onClick={() => save(null)} disabled={saving || !ready} className={primaryCls}>
           {saving ? 'Saving…' : 'Save'}
         </button>

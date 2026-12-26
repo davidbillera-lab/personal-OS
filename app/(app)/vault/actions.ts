@@ -7,9 +7,10 @@ import { revalidatePath } from 'next/cache'
 import { embedVaultItem } from '@/lib/vault'
 import { requireOwner } from '@/lib/owner'
 import { CONFLICT, DEFAULT_STALE, DELETE_STALE, EDIT_STALE, editUpdates, isUuid, isVersion, type CredentialEdit } from '@/lib/credential-write'
-import { LOG_FAILED_NOTE } from '@/lib/credential-rules'
+import { LOG_FAILED_NOTE, type Environment } from '@/lib/credential-rules'
+import { environmentWarning } from '@/lib/env-parse'
 import { fetchAllRows } from '@/lib/paginate'
-import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
+import { decryptAndLog, logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
 
 const unconfirmed = (what: string) => `The database did not answer, so the ${what} is not confirmed. Reload the page and look before trying again.`
 
@@ -43,8 +44,30 @@ async function committed(done: string, action: string, userId: string, row: LogR
   return logged ? {} : { warning: `${done}, ${LOG_FAILED_NOTE}` }
 }
 
+// A label change with the value left as it is gets the same test/live check as a new value.
+async function labelCheck(id: string, version: string, environment: Environment): Promise<{ error?: string; confirm?: string } | null> {
+  try {
+    const { data, error } = await createAdminSupabaseClient()
+      .from('credentials').select('value, environment').eq('id', id).eq('updated_at', version).maybeSingle()
+    if (error) return { error: 'Could not check the change. Nothing was saved.' }
+    if (!data) return { error: EDIT_STALE }
+    if (data.environment === environment) return null
+    let value
+    try {
+      value = decrypt(data.value)
+    } catch {
+      return null // unreadable: there is nothing to check
+    }
+    const warning = environmentWarning(value, environment)
+    return warning ? { confirm: warning.message } : null
+  } catch {
+    return { error: 'Could not check the change. Nothing was saved.' }
+  }
+}
+
 // version: the updated_at the form or row was opened with.
-export async function updateCredential(id: string, version: string, params: CredentialEdit): Promise<Changed> {
+// confirmed: the label the user agreed to after being warned, for this version.
+export async function updateCredential(id: string, version: string, params: CredentialEdit, confirmed?: Environment): Promise<Changed & { confirm?: string }> {
   const { userId } = await requireOwner()
   if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
   let edit
@@ -54,6 +77,11 @@ export async function updateCredential(id: string, version: string, params: Cred
     return { error: 'Could not save the change.' }
   }
   if ('error' in edit) return { error: edit.error }
+  const { environment, value } = edit.updates
+  if (environment && value === undefined && confirmed !== environment) {
+    const refused = await labelCheck(id, version, environment)
+    if (refused) return refused
+  }
   let row: LogRow
   try {
     const { data, error } = await createAdminSupabaseClient()
@@ -90,43 +118,40 @@ export async function deleteCredential(id: string, version: string): Promise<Cha
 export async function makeDefaultCredential(id: string, version: string, currentDefault: string | null): Promise<Changed> {
   const { userId } = await requireOwner()
   if (!isUuid(id) || !isVersion(version) || (currentDefault !== null && !isUuid(currentDefault))) return { error: 'That key was not found.' }
-  const supabase = createAdminSupabaseClient()
+  let row: LogRow
   try {
-    const { error } = await supabase.rpc('make_default_credential', { p_id: id, p_updated_at: version, p_default_id: currentDefault })
+    // The answer is the row as committed: a later change cannot reach the log entry.
+    const { data, error } = await createAdminSupabaseClient()
+      .rpc('make_default_credential', { p_id: id, p_updated_at: version, p_default_id: currentDefault })
     if (error) {
       if (error.code === 'MC001' || error.code === '23505') return { error: DEFAULT_STALE }
       return { error: error.code ? 'Could not change the default.' : unconfirmed('change') }
     }
+    // A database still on an earlier 041 answers nothing: the change stands and is logged by id.
+    row = (data as LogRow | null) ?? { id, key_name: '', project_id: null, environment: null }
   } catch {
     return { error: unconfirmed('change') }
   }
-  // The change stands even if the row cannot be read back for the log.
-  let row: LogRow = { id, key_name: '', project_id: null, environment: null }
-  try {
-    const { data } = await supabase.from('credentials').select(LOG_COLUMNS).eq('id', id).maybeSingle()
-    if (data) row = data
-  } catch {}
   return committed('Default changed', 'make_default', userId, row)
 }
 
-export async function revealCredential(id: string): Promise<{ value?: string; error?: string; warning?: string }> {
+// version: the one the row on screen shows. A value is only given for that version.
+export async function revealCredential(id: string, version: string): Promise<{ value?: string; error?: string; warning?: string; stale?: boolean }> {
   const { userId } = await requireOwner()
-  if (!isUuid(id)) return { error: 'That key was not found.' }
+  if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
   const supabase = createAdminSupabaseClient()
   const { data, error } = await supabase
     .from('credentials')
     .select(`value, ${LOG_COLUMNS}`)
     .eq('id', id)
-    .single()
-  if (error || !data) return { error: 'That key was not found.' }
+    .eq('updated_at', version)
+    .maybeSingle()
+  if (error) return { error: 'Could not read the key.' }
+  if (!data) return { error: 'That key has changed or is gone, so nothing was shown. Reload the page.', stale: true }
 
-  const logged = await writeLog(supabase, [logEntry('reveal', `owner:${userId}`, data)])
-
-  try {
-    return { value: decrypt(data.value), ...(logged ? {} : { warning: `Shown, ${LOG_FAILED_NOTE}` }) }
-  } catch {
-    return { error: 'Decryption failed — check CREDENTIAL_ENCRYPTION_KEY' }
-  }
+  const { value, logged } = await decryptAndLog(supabase, decrypt, 'reveal', `owner:${userId}`, data)
+  if (value === undefined) return { error: 'Decryption failed — check CREDENTIAL_ENCRYPTION_KEY' }
+  return { value, ...(logged ? {} : { warning: `Shown, ${LOG_FAILED_NOTE}` }) }
 }
 
 // ─── Vault Items ──────────────────────────────────────────────

@@ -2,8 +2,6 @@
 // mcp-server.mjs (child over stdio). Both talk to one small fake PostgREST on 127.0.0.1. All values are made up.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -23,10 +21,10 @@ vi.mock('@/lib/supabase', async () => {
 
 import { decrypt, encrypt } from '@/lib/crypto'
 import { callTool } from '@/lib/mcp-tools'
-import { planSeed } from '../scripts/lib/credential-default.mjs'
 
 type Row = Record<string, unknown>
-const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, logDrop: false, hideDefaultOnce: false, oldRule: false }
+const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, hideDefaultOnce: false, oldRule: false, beforeValue: null as null | (() => void), valuesSent: 0 }
+const WARNING = 'The activity log entry for this was not written.'
 
 function conflicts(row: Row) {
   const env = (r: Row) => r.environment ?? ''
@@ -58,7 +56,6 @@ beforeAll(async () => {
       const single = String(req.headers.accept).includes('vnd.pgrst.object')
       if (db.fail) return send(500, { code: 'XX000', message: 'raw-internal-detail', details: 'raw-internal-detail' })
       if (table === 'credential_access_log') {
-        if (db.logDrop) return void req.socket.destroy()
         if (db.logFail) return send(500, { code: 'XX000', message: 'raw-internal-detail' })
         db.log.push(...[JSON.parse(body)].flat())
         return send(201)
@@ -79,8 +76,10 @@ beforeAll(async () => {
       // The first question capture asks: is there a default for this name?
       if (db.hideDefaultOnce && url.searchParams.get('select') === 'environment') { db.hideDefaultOnce = false; return send(200, []) }
       const columns = url.searchParams.get('select')!.split(',')
+      const wantsValue = columns.includes('value')
+      if (wantsValue) db.beforeValue?.()
       const matching = db.credentials.filter(r => filters.every(([k, v]) => `eq.${String(r[k])}` === v))
-      if (req.method === 'PATCH') for (const r of matching) Object.assign(r, JSON.parse(body))
+      if (wantsValue) db.valuesSent += matching.length
       send(200, matching
         .slice(0, 1000) // PostgREST's row cap
         .map(r => Object.fromEntries(columns.map(c => [c, r[c]]))))
@@ -121,7 +120,7 @@ afterAll(async () => {
   await new Promise(done => server.close(done))
 })
 
-beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, logDrop: false, hideDefaultOnce: false, oldRule: false }) })
+beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, hideDefaultOnce: false, oldRule: false, beforeValue: null, valuesSent: 0 }) })
 
 type Args = Record<string, string | undefined>
 type Call = (tool: string, args: Args) => Promise<string>
@@ -147,7 +146,7 @@ function add(value: string, over: Row = {}) {
   const pid = (over.project_id ?? null) as string | null
   const row: Row = {
     id: randomUUID(), name: 'K', key_name: 'MY_KEY', value: encrypt(value), tier: pid ? 'project' : 'global',
-    project_id: pid, environment: null, is_default: false, is_mcp_accessible: true, ...over,
+    project_id: pid, environment: null, is_default: false, is_mcp_accessible: true, updated_at: '2026-01-01T00:00:00.000001+00:00', ...over,
   }
   db.credentials.push(row)
   return row
@@ -275,11 +274,49 @@ describe.each(servers)('%s', (_label, call, actor) => {
     add('v', { is_default: true })
     db.logFail = true
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    expect((await get()).value).toBe('v')
-    await capture({ project_id: A })
+    expect(await get()).toEqual({ key_name: 'MY_KEY', value: 'v', environment: null, warning: WARNING })
+    expect(JSON.parse(await capture({ project_id: A })).warning).toBe(WARNING)
     expect(db.credentials).toHaveLength(2)
     expect(spy.mock.calls.flat().every(m => m === '[credentials] activity log write failed')).toBe(true)
     spy.mockRestore()
+  })
+
+  it('a value that cannot be decrypted is logged as a failed read, never as a read', async () => {
+    add('v', { is_default: true, value: 'not-ciphertext' })
+    expect(await fails()).toBe('Could not decrypt MY_KEY. Check the encryption key.')
+    expect(db.log.map(l => l.action)).toEqual(['read_failed'])
+  })
+
+  it('a row changed between the choice and the value is chosen again, and a refused one never gives a value', async () => {
+    const row = add('old', { is_default: true })
+    let changes = 0
+    db.beforeValue = () => {
+      db.beforeValue = null
+      Object.assign(row, { value: encrypt('new'), updated_at: `2026-01-02T00:00:00.00000${++changes}+00:00` })
+    }
+    expect((await get()).value).toBe('new')
+
+    db.valuesSent = 0
+    db.beforeValue = () => Object.assign(row, { is_mcp_accessible: false, updated_at: '2026-01-03T00:00:00+00:00' })
+    expect(await fails()).toBe('Credential MY_KEY is not MCP-accessible')
+
+    row.is_mcp_accessible = true
+    db.beforeValue = () => { row.updated_at = `2026-01-04T00:00:00.${String(++changes).padStart(6, '0')}+00:00` }
+    expect(await fails()).toBe('Credential MY_KEY changed while it was being read. Try again.')
+    expect(db.valuesSent).toBe(0)
+  })
+
+  it('capture never makes an eBay comps name the default, and says the owner must choose', async () => {
+    for (const name of ['apify api token', 'EBAY_COMPS_SERVICE_TOKEN']) {
+      const answer = JSON.parse(await call('mc_capture_credential', { name, value: 'x', project_id: A }))
+      expect(answer.note).toMatch(/not made the default\. eBay comps will not use it until the owner chooses Make default/)
+    }
+    expect(db.credentials.map(r => r.is_default)).toEqual([false, false])
+  })
+
+  it('vault writes refuse the credential type', async () => {
+    await expect(call('mc_write_vault', { title: 't', content: 'c', type: 'credential' })).rejects.toThrow('Store credentials with mc_capture_credential.')
+    expect(db.inserts).toBe(0)
   })
 
   it('answers with more than 1000 rows of one name, past the row cap', async () => {
@@ -358,96 +395,5 @@ describe.each(servers)('%s', (_label, call, actor) => {
     expect(db.inserts).toBe(0)
     db.fail = true
     await expect(capture()).rejects.toThrow(/^Could not store MY_KEY: database error$/)
-  })
-})
-
-describe('what a seed entry does', () => {
-  const X = randomUUID()
-  const Y = randomUUID()
-  const at = (id: string, project_id: string | null, is_default = false, tier = project_id ? 'project' : 'global') => ({ id, tier, project_id, is_default })
-  const forX = { tier: 'project', project_id: X }
-  const forY = { tier: 'project', project_id: Y }
-  const global = { tier: 'global', project_id: null }
-  const unowned = { tier: 'project', project_id: null }
-  const update = (row: object, makeDefault = false) => ({ action: 'update', row, makeDefault })
-  const added = (makeDefault: boolean) => ({ action: 'add', makeDefault })
-  const x = at('x', X, true)
-  const y = at('y', Y)
-  const g = at('g', null)
-  const o = at('o', null, true, 'project')
-
-  it.each([
-    ['a new name', [], forX, added(true)],
-    ['a new global name', [], global, added(true)],
-    ['its own default', [x, y], forX, update(x)],
-    ['its own default, project id in capitals', [x], { ...forX, project_id: X.toUpperCase() }, update(x)],
-    ["Y's row while X holds the default", [x, y], forY, update(y)],
-    ['Y with no row while X holds the default', [x], forY, added(false)],
-    ['global with no row while X holds the default', [x], global, added(false)],
-    ['X with no row while global holds the default', [at('g', null, true)], forX, added(false)],
-    ['its only row, no default anywhere', [y], forY, update(y, true)],
-    ['its row while a global one answers the name', [g, y], forY, update(y)],
-    ['the global row, which already answers', [g, y], global, update(g, true)],
-    ['no own row, others without a default', [y], forX, added(true)],
-    ['no own row while a global one answers', [g], forX, added(false)],
-    ['two own rows, neither the default', [at('a', X), at('b', X)], forX, { action: 'ambiguous' }],
-    ['two own rows while another holds the default', [at('g', null, true), at('a', X), at('b', X)], forX, { action: 'ambiguous' }],
-    ['an unowned entry when the key now belongs to a project', [x], unowned, { action: 'ambiguous' }],
-    ['an unowned entry and its unowned row', [o], unowned, update(o)],
-  ])('%s', (_name, rows, cred, expected) => {
-    expect(planSeed(rows, cred)).toEqual(expected)
-  })
-})
-
-describe('the seed script', () => {
-  const X = randomUUID()
-  const Y = randomUUID()
-  const entry = (over: Row) => ({ name: 'K', key_name: 'MY_KEY', value: 'seeded', tier: 'project', is_mcp_accessible: false, ...over })
-
-  // Runs the real script against the fake server, with made-up entries in a temporary file.
-  async function seed(credentials: Row[]) {
-    const dir = mkdtempSync(join(tmpdir(), 'mc-seed-'))
-    const file = join(dir, 'made-up-entries.json')
-    writeFileSync(file, JSON.stringify({ ENCRYPTION_KEY: h.throwaway, SUPABASE_URL: h.url, SERVICE_ROLE_KEY: 'dummy-key', credentials }))
-    const run = spawn(process.execPath, [join(__dirname, '..', 'scripts', 'seed-vault.mjs')], {
-      env: { SystemRoot: process.env.SystemRoot, SEED_VAULT_SECRETS_FILE: file } as unknown as NodeJS.ProcessEnv,
-      windowsHide: true,
-    })
-    let out = ''
-    run.stdout.on('data', c => { out += c })
-    run.stderr.on('data', c => { out += c })
-    const code = await new Promise(done => run.on('close', done))
-    rmSync(dir, { recursive: true, force: true })
-    return { code, out }
-  }
-
-  it('adds for Y beside X, then replaces Y only; X is never changed or moved', async () => {
-    const x = add('x-value', { project_id: X, is_default: true })
-    const before = { ...x }
-    for (const value of ['y-first', 'y-second']) expect((await seed([entry({ project_id: Y, value })])).code).toBe(0)
-    expect(db.credentials[0]).toEqual(before)
-    expect(db.credentials.map(r => [r.project_id, r.is_default, decrypt(r.value as string)])).toEqual([[X, true, 'x-value'], [Y, false, 'y-second']])
-  })
-
-  it('a dropped connection on the log neither stops the run nor counts as a failed save', async () => {
-    db.logDrop = true
-    const { code, out } = await seed([entry({ project_id: X }), entry({ project_id: X, key_name: 'SECOND' })])
-    expect(code).toBe(0)
-    expect(out).toContain('activity log write failed')
-    expect(out).toContain('2 inserted/updated, 0 failed')
-    expect(db.credentials).toHaveLength(2)
-  })
-
-  it('a failed entry makes it exit non-zero, after the rest, naming no value', async () => {
-    const { code, out } = await seed([
-      entry({ project_id: X, key_name: 'bad-name' }),
-      entry({ project_id: X, key_name: 'TOO_BIG', value: 'canary'.repeat(12_000) }),
-      entry({ project_id: X, key_name: 'NOT_TEXT', value: 7 }),
-      entry({ project_id: X }),
-    ])
-    expect(code).toBe(1)
-    expect(out).toContain('1 inserted/updated, 3 failed')
-    expect(out).not.toContain('canary')
-    expect(db.credentials.map(r => r.key_name)).toEqual(['MY_KEY'])
   })
 })

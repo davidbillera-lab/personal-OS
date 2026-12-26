@@ -1,7 +1,11 @@
-// The key-name and size rules for a stored credential, shared by the app, both MCP servers and the seed script.
+// The key-name and size rules for a stored credential, shared by the app and both MCP servers.
 // Runs in the browser too: no node imports.
 
 export const MAX_VALUE_BYTES = 64 * 1024
+
+// The names the ebay-sold-comps function loads from the default rows. Only the owner's "Make default"
+// may fill an empty default for these.
+export const EBAY_COMPS_KEYS = ['EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN']
 
 // Narrower than what parseEnv reads, on purpose: a broken paste turns pieces of a secret into "names".
 // A run of 40+ letters and digits with no underscore is taken to be such a piece.
