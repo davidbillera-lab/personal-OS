@@ -211,7 +211,7 @@ Before step 5 (the preflight cannot see the eBay function, so run `npm run deplo
 1. CodexQC passes. Run the preflight. Apply 040, then 041, to live, and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
 2. Merge: this deploys the MC app.
 3. Move every reader to the new code:
-   - **First compare the deployed eBay function with the repo** (from the repo folder, PowerShell; it only downloads). `69ec09d` is `main` as it was before this change:
+   - **First compare the deployed eBay function with the repo** (from the repo folder, PowerShell; it only downloads). Every file the function ships must match one of two versions: `69ec09d`, which is `main` as it was before this change, or `main` as it is now (after this merge, a later reviewed change, or a second start at this step):
 
      ```powershell
      $t = Join-Path $env:TEMP "ebay-deployed"; Remove-Item -Recurse -Force $t -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$t\supabase" | Out-Null
@@ -222,10 +222,19 @@ Before step 5 (the preflight cannot see the eBay function, so run `npm run deplo
      ```
 
      ```powershell
-     git diff --ignore-space-at-eol 69ec09d:supabase/functions/ebay-sold-comps/index.ts (git hash-object -w "$t\supabase\functions\ebay-sold-comps\index.ts")
+     git fetch origin
      ```
 
-     No output: they match, carry on. Any difference: the live function was changed outside the repo (a dashboard edit, or a deploy from an uncommitted checkout). **Do not deploy**, or it is overwritten. Keep the downloaded file, bring the change into the repo through a reviewed PR (or decide in writing to drop it), then repeat this step. A failed download is not a match.
+     ```powershell
+     $dir = "supabase/functions/ebay-sold-comps"
+     $names = @("index.ts", "comparable.ts") + @(Get-ChildItem "$t\$dir" -Recurse -File | ForEach-Object { $_.FullName.Substring("$t\$dir\".Length).Replace('\', '/') }) | Sort-Object -Unique
+     foreach ($ref in "69ec09d", "origin/main") {
+       $bad = @($names | Where-Object { if (-not (Test-Path "$t\$dir\$_")) { return $true }; git diff --quiet --ignore-space-at-eol "${ref}:$dir/$_" (git hash-object -w "$t\$dir\$_") 2>$null; $LASTEXITCODE -ne 0 })
+       if ($bad) { "$ref differs: $($bad -join ', ')" } else { "$ref MATCHES" }
+     }
+     ```
+
+     Either line says `MATCHES`: carry on. Both say `differs`: the live function was changed outside the repo (a dashboard edit, or a deploy from an uncommitted checkout). **Do not deploy yet**, or it is overwritten. See what changed with `git diff --ignore-space-at-eol "origin/main:$dir/index.ts" (git hash-object -w "$t\$dir\index.ts")` (same for any other file named). Then either bring the change into `main` through a reviewed PR and repeat this step, or write down that it is dropped (what, and why, in `decisions.md`) and carry on: that note is the pass for the files it names. A failed download is not a match.
    - eBay function, from an up-to-date checkout of `main` (needs `supabase login`): `npm run deploy:ebay-comps -- <live ref>`. It refuses a checkout whose function does not ask for the default row, runs `supabase functions deploy ebay-sold-comps --no-verify-jwt` (JWT checking stays off as today; the function checks its own token), then waits until the deployed function answers `GET` with its new reader name. The old function answers 405, so it cannot pass. The script reads no key.
    - Re-point the pinned alias: `vercel alias set <new deployment url> personal-os-git-main-jsg1.vercel.app`
    - On every machine and agent that runs `mcp-server.mjs`: `git pull` in that checkout, `npm ci` if `package-lock.json` changed, **then** restart it. A restart without the pull keeps running the old code.

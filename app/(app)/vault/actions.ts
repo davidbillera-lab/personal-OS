@@ -6,8 +6,8 @@ import { Credential, VaultItem, VaultItemType } from '@/lib/types'
 import { revalidatePath } from 'next/cache'
 import { embedVaultItem } from '@/lib/vault'
 import { requireOwner } from '@/lib/owner'
-import { CONFLICT, DEFAULT_STALE, DELETE_STALE, EDIT_STALE, editUpdates, isUuid, isVersion, type CredentialEdit } from '@/lib/credential-write'
-import { LOG_FAILED_NOTE, type Environment } from '@/lib/credential-rules'
+import { CONFLICT, DEFAULT_STALE, DELETE_STALE, EDIT_STALE, editUpdates, isUuid, isVersion, keptFor, type CredentialEdit } from '@/lib/credential-write'
+import { LOG_FAILED_NOTE, type Environment, type Kept } from '@/lib/credential-rules'
 import { environmentWarning } from '@/lib/env-parse'
 import { fetchAllRows } from '@/lib/paginate'
 import { decryptAndLog, logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
@@ -65,9 +65,12 @@ async function labelCheck(id: string, version: string, environment: Environment)
   }
 }
 
+const DEFAULT_UNKNOWN = 'Saved, but the default for this name could not be checked: requests by key name only may still get another value.'
+
 // version: the updated_at the form or row was opened with.
 // confirmed: the label the user agreed to after being warned, for this version.
-export async function updateCredential(id: string, version: string, params: CredentialEdit, confirmed?: Environment): Promise<Changed & { confirm?: string }> {
+// kept: the default that requests by name only still get instead of a changed value.
+export async function updateCredential(id: string, version: string, params: CredentialEdit, confirmed?: Environment): Promise<Changed & { confirm?: string; kept?: Kept[] }> {
   const { userId } = await requireOwner()
   if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
   let edit
@@ -94,7 +97,14 @@ export async function updateCredential(id: string, version: string, params: Cred
   } catch {
     return { error: unconfirmed('change') }
   }
-  return committed('Saved', 'edit', userId, row)
+  const answer = await committed('Saved', 'edit', userId, row)
+  if (value === undefined) return answer
+  try {
+    const kept = await keptFor(createAdminSupabaseClient(), [row])
+    return kept.length ? { ...answer, kept } : answer
+  } catch {
+    return { ...answer, warning: [answer.warning, DEFAULT_UNKNOWN].filter(Boolean).join(' ') }
+  }
 }
 
 export async function deleteCredential(id: string, version: string): Promise<Changed> {

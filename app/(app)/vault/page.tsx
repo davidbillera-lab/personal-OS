@@ -6,7 +6,7 @@ import { listVaultItems, listCredentials, listProjectNames, createVaultItem, rev
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
 import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, makeDefaultText, placeName, projectName, settle, valueToSend, type Environment, type Saved } from '@/lib/credential-rules'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, keptText, makeDefaultText, placeName, projectName, settle, valueToSend, type Environment, type Saved } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -128,6 +128,15 @@ const ENV_BADGE: Record<Environment | 'unlabeled', string> = {
   unlabeled:   'bg-slate-500/15 text-slate-300 ring-slate-500/30',
 }
 
+// The keys listed under the current project filter and search.
+const keysInScope = (credentials: CredentialListItem[], projectFilter: string, search: string) =>
+  credentials.filter(c =>
+    (projectFilter === 'all' || (projectFilter === 'none' ? !c.project_id : c.project_id === projectFilter)) &&
+    (!search ||
+      c.name.toLowerCase().includes(search.toLowerCase()) ||
+      c.key_name.toLowerCase().includes(search.toLowerCase()))
+  )
+
 // Stays mounted while hidden, so a change in flight and an open form survive the type filter.
 // Results go to `report`, at page level: the row they are about may be filtered out or gone.
 function CredentialsSection({ credentials, search, projects, projectFilter, hidden, onReload, report }: {
@@ -159,12 +168,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   const [saveError, setSaveError] = useState('')
   const [deleting, setDeleting] = useState<Record<string, boolean>>({})
 
-  const inScope = credentials.filter(c =>
-    (projectFilter === 'all' || (projectFilter === 'none' ? !c.project_id : c.project_id === projectFilter)) &&
-    (!search ||
-      c.name.toLowerCase().includes(search.toLowerCase()) ||
-      c.key_name.toLowerCase().includes(search.toLowerCase()))
-  )
+  const inScope = keysInScope(credentials, projectFilter, search)
   const filtered = inScope.filter(c => envFilter === 'all' || (c.environment ?? 'unlabeled') === envFilter)
   const projectLabel = (c: CredentialListItem) => projectName(c, projects)
   const placeLabel = (c: CredentialListItem) => placeName(c, projects)
@@ -225,6 +229,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     setEditValue('')
     setEditingId(current => (current === id ? null : current))
     report('ok', `Saved ${name}.`)
+    if ('kept' in res && res.kept) report('warning', keptText(res.kept, projects))
     if ('warning' in res && res.warning) report('warning', `${name}: ${res.warning}`)
     // The row buttons stay off until the new version is loaded, so no form opens on the old one.
     await onReload()
@@ -587,7 +592,7 @@ export default function VaultPage() {
             onSearch={setSearch}
             onTypeFilter={setTypeFilter}
             onSelect={handleSelect}
-            listedBelow={credentials.length}
+            listedBelow={keysInScope(credentials, projectFilter, search).length}
           />
         </>
       )}

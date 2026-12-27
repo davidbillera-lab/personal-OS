@@ -35,9 +35,9 @@ export type StoredVersion = { id: string; updated_at: string }
 // choose: who will be asked for development or live once this copy is added (lookup rule in credential-lookup.mjs).
 export type Choose = 'project' | 'global' | 'global_no_default'
 export type Place = { project_id: string | null; tier: CredentialTier; environment: Environment | null }
-// kept: where the name's default is, for a row that would add another copy of that name.
+// kept: where the name's default is, when it is not the row this would write.
 export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null; choose?: Choose; kept?: Place }
-// An added copy that requests by name only will not get.
+// A saved value that requests by name only will not get, and where the default they get is.
 export type Kept = Place & { key_name: string }
 export type SaveCounts = { added: number; updated: number; unchanged: number; logFailed?: boolean; kept?: Kept[] }
 // What a saved change says at page level, where no filter or closed dialog can hide it.
@@ -53,12 +53,12 @@ export const placeName = (place: Place, projects: ProjectName[]) =>
 
 const NAMED_KEPT = 5
 
-// The page-level line after a save that added copies of names which already have a default.
+// The page-level line after a value was added or changed on a row that is not its name's default.
 export function keptText(kept: Kept[] | undefined, projects: ProjectName[]): string {
   if (!kept?.length) return ''
   const named = kept.slice(0, NAMED_KEPT).map(k => `${k.key_name} (${placeName(k, projects)}${EBAY_COMPS_KEYS.includes(k.key_name) ? '; eBay comps too' : ''})`)
   const more = kept.length > NAMED_KEPT ? ` and ${kept.length - NAMED_KEPT} more` : ''
-  return `Requests by key name only still go to the stored default, not the new copy, for ${named.join(', ')}${more}. Edit that row or use Make default to change that.`
+  return `Requests by key name only still go to the stored default, not the value just saved, for ${named.join(', ')}${more}. Edit that row or use Make default to change that.`
 }
 
 export const LOG_FAILED_NOTE = 'but the activity log entry failed.'
@@ -140,10 +140,12 @@ export function noteText(
   environment: Environment,
   projects: ProjectName[] = [],
 ): string {
-  if (row.status !== 'new' || (row.others.length === 0 && !row.kept)) return ''
-  const keeps = row.kept
-    ? `; requests by key name only${EBAY_COMPS_KEYS.includes(row.key_name ?? '') ? ' and eBay comps' : ''} still go to the stored default (${placeName(row.kept, projects)}), not this one, until you edit that row or use Make default.`
-    : '.'
+  const rest = row.kept
+    ? `requests by key name only${EBAY_COMPS_KEYS.includes(row.key_name ?? '') ? ' and eBay comps' : ''} still go to the stored default (${placeName(row.kept, projects)}), not this one, until you edit that row or use Make default.`
+    : ''
+  if (row.status === 'existing') return rest && `This row is not the default. If you replace its value, ${rest}`
+  if (row.others.length === 0 && !row.kept) return ''
+  const keeps = rest ? `; ${rest}` : '.'
   const adds = `This adds a ${ENVIRONMENT_LABELS[environment]} copy${keeps}${row.choose ? ` ${CHOOSE_TEXT[row.choose]}` : ''}`
   if (row.others.length === 0) return adds
   const stored = row.others.map(o => (o ? ENVIRONMENT_LABELS[o] : 'unlabeled')).join(' and ')

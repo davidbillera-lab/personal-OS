@@ -318,7 +318,7 @@ describe.each(servers)('%s', (_label, call, actor) => {
     const capture = async (name: string, project_id: string) => JSON.parse(await call('mc_capture_credential', { name, value: 'x', project_id })).note
     expect(await capture('NEW_KEY', A)).toBeUndefined()
     db.credentials.push({ ...db.credentials[0], id: 'other', project_id: 'elsewhere', is_default: true })
-    expect(await capture('NEW_KEY', A.replace(/.$/, 'b'))).toMatch(/requests by key name only still go to the stored default, not this copy/)
+    expect(await capture('NEW_KEY', B)).toMatch(/requests by key name only still go to the stored default, not this copy/)
   })
 
   it('vault writes refuse the credential type', async () => {

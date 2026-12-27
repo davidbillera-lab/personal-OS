@@ -105,18 +105,32 @@ async function storedRows<T = Meta>(db: Db, project_id: string | null, names: st
   return all
 }
 
-// Where the name-only default of each name is, in any project. At most one a name.
-async function defaultPlaces(db: Db, names: string[]): Promise<Map<string, Place>> {
-  const found = new Map<string, Place>()
+type Default = Place & { id: string; key_name: string }
+
+// The name-only default of each name, in any project. At most one a name.
+async function defaultRows(db: Db, names: string[]): Promise<Map<string, Default>> {
+  const found = new Map<string, Default>()
   for (const batch of batches(names)) {
-    const { data, error } = await db.from('credentials').select('key_name, project_id, tier, environment').in('key_name', batch).eq('is_default', true)
+    const { data, error } = await db.from('credentials').select('id, key_name, project_id, tier, environment').in('key_name', batch).eq('is_default', true)
     if (error) throw new Error('read failed (credential defaults)')
-    for (const { key_name, project_id, tier, environment } of (data ?? []) as (Place & { key_name: string })[]) {
-      found.set(key_name, { project_id, tier, environment })
-    }
+    for (const row of (data ?? []) as Default[]) found.set(row.key_name, row)
   }
   return found
 }
+
+const placeOf = ({ project_id, tier, environment }: Default): Place => ({ project_id, tier, environment })
+
+type Saved = { key_name: string; id: string }
+
+// The saved rows that requests by name only will not get: their name has a default, and it is another row.
+const passedOver = (saved: Saved[], defaults: Map<string, Default>) =>
+  saved.flatMap(({ key_name, id }) => {
+    const row = defaults.get(key_name)
+    return row && row.id !== id ? [{ key_name, ...placeOf(row) }] : []
+  })
+
+/** Asked after a save, so that it tells of the default as it is now. */
+export const keptFor = async (db: Db, saved: Saved[]) => passedOver(saved, await defaultRows(db, saved.map(r => r.key_name)))
 
 // The category last saved for each name, in any project. The database picks it (migration 041): one row a name.
 async function rememberedCategories(db: Db, names: string[]): Promise<Map<string, Category>> {
@@ -142,7 +156,7 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
 
   const stored = await storedRows<Meta & { category: string | null }>(db, target.project_id, names, `${META}, category`)
   const remembered = await rememberedCategories(db, names)
-  const defaults = await defaultPlaces(db, names)
+  const defaults = await defaultRows(db, names)
   return {
     rows: names.map(key_name => {
       const mine = stored.filter(r => r.key_name === key_name)
@@ -150,7 +164,8 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
       const others = mine.filter(r => r.environment !== target.environment).map(r => r.environment)
       // A second copy in the slot makes a lookup without an environment ambiguous; a global default still answers the bare name.
       const choose = own || !others.length ? undefined : target.project_id ? 'project' as const : defaults.has(key_name) ? 'global' as const : 'global_no_default' as const
-      const kept = own ? undefined : defaults.get(key_name)
+      const other = defaults.get(key_name)
+      const kept = other && other.id !== own?.id ? placeOf(other) : undefined
       return {
         key_name,
         status: own ? 'existing' as const : 'new' as const,
@@ -206,6 +221,7 @@ async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'impo
   const updates: Partial<Credential>[] = []
   const checks: StoredVersion[] = []
   const written: Written[] = []
+  const newValues: Saved[] = [] // added, or replaced with another value
   for (const row of rows) {
     const old = match.get(row.key_name)
     const category = row.category ?? old?.category ?? remembered.get(row.key_name) ?? suggestCategory(row.key_name)
@@ -213,6 +229,7 @@ async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'impo
       const id = randomUUID()
       counts.added++
       written.push({ key_name: row.key_name, id, action: via })
+      newValues.push({ key_name: row.key_name, id })
       inserts.push({
         id, name: row.key_name, key_name: row.key_name, value: encrypt(row.value),
         tier: target.project_id ? 'project' : 'global', project_id: target.project_id, notes: row.notes,
@@ -228,16 +245,12 @@ async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'impo
     }
     counts.updated++
     written.push({ key_name: row.key_name, id: old.id, action: 'replace' })
+    if (!sameValue) newValues.push({ key_name: row.key_name, id: old.id })
     updates.push({ ...row.stored!, value: sameValue ? old.value : encrypt(row.value), category, notes: row.notes ?? old.notes })
   }
-  // A new row is never the default, so where one exists name-only requests will not get the new copy.
-  const defaults = await defaultPlaces(db, inserts.map(r => r.key_name!))
-  const kept = inserts.flatMap(({ key_name }) => {
-    const place = defaults.get(key_name!)
-    return place ? [{ key_name: key_name!, ...place }] : []
-  })
-  if (kept.length) counts.kept = kept
-  return { counts, inserts, updates, checks, written }
+  // Read before the write too: it is what gets said if the database cannot be asked again afterwards.
+  const defaults = await defaultRows(db, newValues.map(r => r.key_name))
+  return { counts, inserts, updates, checks, written, newValues, defaults }
 }
 
 // All or nothing: one database function, one transaction.
@@ -261,7 +274,7 @@ export async function writeCredentials(
     return { error: READ_FAILED }
   }
   if ('error' in planned) return planned as Failure
-  const { counts, inserts, updates, checks, written } = planned
+  const { counts, inserts, updates, checks, written, newValues, defaults } = planned
   if (!written.length) return counts
 
   const { error } = await db.rpc('save_credentials', { p_inserts: inserts, p_updates: updates, p_checks: checks })
@@ -276,6 +289,8 @@ export async function writeCredentials(
   // Without a code the database never replied, and it may have saved first.
   if (error) return { error: error.code ? WRITE_FAILED : UNCONFIRMED }
 
+  const kept = await keptFor(db, newValues).catch(() => passedOver(newValues, defaults))
+  if (kept.length) counts.kept = kept
   const logged = await writeLog(db, written.map(w =>
     logEntry(w.action, by.actor, { ...w, project_id: target.project_id, environment: target.environment })))
   return logged ? counts : { ...counts, logFailed: true }

@@ -59,7 +59,9 @@ describe('import screen rules', () => {
     const elsewhere = { project_id: 'p', tier: 'project' as const, environment: 'live' as const }
     expect(noteText({ status: 'new', others: [], kept: elsewhere, key_name: 'A' }, 'development', [{ id: 'p', name: 'Shop' }])).toBe(
       'This adds a Development copy; requests by key name only still go to the stored default (Shop, Live), not this one, until you edit that row or use Make default.')
-    expect(noteText({ status: 'existing', others: [], kept }, 'live')).toBe('')
+    expect(noteText({ status: 'existing', others: [], kept, key_name: 'A' }, 'live')).toBe(
+      'This row is not the default. If you replace its value, requests by key name only still go to the stored default (Global, unlabeled), not this one, until you edit that row or use Make default.')
+    expect(noteText({ status: 'existing', others: ['live'] }, 'live')).toBe('')
     expect(keptText(undefined, [])).toBe('')
     expect(keptText([{ key_name: 'APIFY_API_TOKEN', ...kept }], [])).toContain('for APIFY_API_TOKEN (Global, unlabeled; eBay comps too).')
     expect(keptText(Array.from({ length: 7 }, (_, i) => ({ key_name: `K${i}`, ...kept })), [])).toContain('K4 (Global, unlabeled) and 2 more.')

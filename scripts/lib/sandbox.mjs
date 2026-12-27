@@ -54,6 +54,9 @@ export const signsWith = (jwks, kid) => Array.isArray(jwks?.keys) && jwks.keys.l
  * data through the server key), so a request that arrives with no key or a public one gets nothing. Never for live.
  * Functions are also executable through PUBLIC, hence the grant to service_role before that is taken away.
  * The check at the end fails the whole step if anything of ours is still open.
+ * The PUBLIC default is taken away for every schema, not just `public`: Postgres ignores a per-schema revoke of a
+ * global default. So in the sandbox a function a later migration creates in another schema is not executable by
+ * other roles without an explicit grant.
  */
 export const ANON_LOCK_SQL = `BEGIN;
 GRANT USAGE ON SCHEMA public TO authenticated, service_role;

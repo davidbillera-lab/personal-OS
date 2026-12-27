@@ -610,6 +610,30 @@ describe('editing a stored credential', () => {
     expect(await single({ environment: 'live' })).toEqual({ result: 'added', kept: [{ key_name: 'API_KEY', ...kept }] })
   })
 
+  it('says so for a changed value on a row that is not the default, however it was saved', async () => {
+    const kept = [{ key_name: 'API_KEY', project_id: null, tier: 'global', environment: null }]
+    const reset = () => creds().splice(0, Infinity,
+      stored({ id: OTHER_ID, tier: 'global', project_id: null, environment: null }), stored({ is_default: false }))
+    reset()
+    expect((await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY'] })).rows?.[0])
+      .toMatchObject({ status: 'existing', kept: { project_id: null } })
+    expect(await save([row('API_KEY', 'another', true)])).toEqual({ added: 0, updated: 1, unchanged: 0, kept })
+    reset()
+    expect(await single({ replace: V })).toEqual({ result: 'updated', kept })
+    reset()
+    expect(await updateCredential(ROW_ID, V0, { value: 'another' })).toEqual({ kept })
+    // Not for notes, label or access alone, nor for the default row itself.
+    reset()
+    expect(await updateCredential(ROW_ID, V0, { notes: 'n', is_mcp_accessible: false })).toEqual({})
+    reset()
+    expect(await single({ value: 'old-value', notes: 'n', replace: V })).toEqual({ result: 'updated' })
+    reset()
+    expect(await updateCredential(OTHER_ID, V0, { value: 'another' })).toEqual({})
+    // The default gone by the time of the save: nothing to say.
+    creds().splice(0, Infinity, stored({ is_default: false }))
+    expect(await single({ replace: V })).toEqual({ result: 'updated' })
+  })
+
   // The edit form used to await the action with no catch: a rejection left "Saving…" and no message.
   it('turns a rejected action into a visible error', async () => {
     state.owner = false
