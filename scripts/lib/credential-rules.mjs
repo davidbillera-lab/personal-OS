@@ -13,7 +13,7 @@ const KEY_NAME = /^(?!.*[A-Za-z0-9]{40})[A-Za-z_][A-Za-z0-9_]{0,99}$/
 
 // Pasted tokens whose parts are too short for that rule: a known prefix and then a long unbroken run.
 // Any letter case, because capture upper-cases the name. Real names break the run with underscores (SK_LIVE_KEY).
-const TOKEN_SHAPE = /(?:^|_)(?:(?:sk|pk|rk)_(?:live|test)_[a-z0-9]{16}|whsec_[a-z0-9]{16}|gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9]{20}|sbp_[a-z0-9]{20}|sb_(?:secret|publishable)_[a-z0-9]{20})|^(?:akia|asia)[a-z0-9]{16}$/i
+const TOKEN_SHAPE = /(?:^|_)(?:(?:sk|pk|rk)_(?:live|test)_[a-z0-9]{16}|whsec_[a-z0-9]{16}|gh[pousr]_[a-z0-9]{30}|github_pat_[a-z0-9]{20}|sbp_[a-z0-9]{20}|sb_(?:secret|publishable)_[a-z0-9]{20}|apify_api_[a-z0-9]{30}|aiza[a-z0-9_]{35}|re_[a-z0-9]{6,}_[a-z0-9]{20}|vc[piark]_[a-z0-9]{24})|^(?:akia|asia)[a-z0-9]{16}$/i
 
 // The rest of the sentence after "letters, numbers and underscores", for every message about a refused name.
 export const KEY_NAME_LIMITS = 'not starting with a number, at most 100 characters, with no unbroken run of 40 or more letters and digits and not shaped like an API key or token'

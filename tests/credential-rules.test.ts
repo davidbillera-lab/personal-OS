@@ -20,7 +20,8 @@ describe('key names', () => {
     // Made up, and joined from pieces so that secret scanners stay quiet.
     const run = (n: number) => 'Fake0'.repeat(n).slice(0, n)
     const prefixes: [string, number][] = [['sk_live_', 24], ['rk_test_', 24], ['pk_live_', 24], ['whsec_', 32], ['ghp_', 36], ['ghs_', 36],
-      ['github_pat_', 22], ['sbp_', 24], ['sb_secret_', 22], ['sb_publishable_', 22], ['AKIA', 16], ['ASIA', 16]]
+      ['github_pat_', 22], ['sbp_', 24], ['sb_secret_', 22], ['sb_publishable_', 22], ['AKIA', 16], ['ASIA', 16],
+      ['apify_api_', 36], ['AIza', 35], [`re_${run(8)}_`, 24], ['vcp_', 32]]
     for (const [prefix, length] of prefixes) {
       const token = prefix + run(length)
       for (const name of [token, token.toUpperCase()]) expect(isKeyName(name), prefix).toBe(false)
@@ -29,7 +30,8 @@ describe('key names', () => {
   })
   it('keeps real names that start the same way', () => {
     for (const name of ['SK_LIVE_KEY', 'STRIPE_SK_LIVE_SECRET_KEY', 'GITHUB_PAT_TOKEN', 'SBP_ACCESS_TOKEN', 'AKIA_REGION',
-      'WHSEC_SIGNING_SECRET', 'SB_SECRET_KEY', 'ASIA_PACIFIC_REGION_ENDPOINT']) expect(isKeyName(name), name).toBe(true)
+      'WHSEC_SIGNING_SECRET', 'SB_SECRET_KEY', 'ASIA_PACIFIC_REGION_ENDPOINT',
+      'APIFY_API_TOKEN', 'RE_ENCRYPTION_MIGRATION_KEY', 'AIZA_PROJECT_ID']) expect(isKeyName(name), name).toBe(true)
   })
 })
 
