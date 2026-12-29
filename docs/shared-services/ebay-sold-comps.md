@@ -136,8 +136,10 @@ Marketplace Insights) without any consumer change.
   (`run-sync-get-dataset-items?timeout=120`).
 - **Secrets:** `EBAY_COMPS_SERVICE_TOKEN` and `APIFY_API_TOKEN`, the default rows in the MC
   `credentials` table. An instance reuses what it loaded for at most 5 minutes, so a new token or
-  a different default row takes effect within 5 minutes, without a redeploy. A failed load is not
-  kept, and an Apify 401 drops the loaded keys at once.
+  a different default row takes effect within 5 minutes, without a redeploy. A failed load is
+  remembered for about 10 seconds and then tried again (the query gives up after 5 seconds), and an
+  Apify 401 drops the loaded keys at once. The `500` reply carries no database text; the function
+  log has the error code.
 - **Rotating the service token:** for up to 5 minutes an instance that already loaded the old
   token still accepts it and answers `401` to the new one. If the old token has leaked, redeploy
   (`npm run deploy:ebay-comps -- <project ref>`) to cut it off sooner.

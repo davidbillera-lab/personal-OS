@@ -66,25 +66,49 @@ describe('the function', () => {
 describe('the function keeps its secrets', () => {
   // The credentials query, answered from `stored`. A request with the right token and no body gets 400, a wrong one 401.
   function fake() {
-    const stored = { token: 'test-token-one', fail: false, loads: 0 }
+    const stored = { token: 'test-token-one', fail: false, loads: 0, limits: [] as AbortSignal[] }
     const read = async () => {
       stored.loads++
-      if (stored.fail) return { data: null, error: { message: 'made up' } }
+      if (stored.fail) return { data: null, error: { code: 'XX000', message: 'made up database detail' } }
       return { data: [{ key_name: 'EBAY_COMPS_SERVICE_TOKEN', value: stored.token }, { key_name: 'APIFY_API_TOKEN', value: 'test-apify' }], error: null }
     }
-    const handler = loadHandler(() => ({ from: () => ({ select: () => ({ in: () => ({ eq: read }) }) }) }))
-    const call = async (token: string) => (await handler(new Request('http://x/', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }))).status
-    return { stored, call }
+    const abortSignal = (limit: AbortSignal) => { stored.limits.push(limit); return { eq: read } }
+    const handler = loadHandler(() => ({ from: () => ({ select: () => ({ in: () => ({ abortSignal }) }) }) }))
+    const post = (token: string) => handler(new Request('http://x/', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }))
+    const call = async (token: string) => (await post(token)).status
+    return { stored, post, call }
   }
   afterEach(() => { vi.restoreAllMocks() })
 
-  it('does not keep a failed load', async () => {
+  it('remembers a failed load for 10 seconds, then loads again and recovers', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
     const { stored, call } = fake()
     stored.fail = true
     expect(await call('test-token-one')).toBe(500)
     stored.fail = false
+    clock.mockReturnValue(1_000_000 + 9_999)
+    expect(await call('test-token-one')).toBe(500)
+    expect(stored.loads).toBe(1)
+    clock.mockReturnValue(1_000_000 + 10_000)
     expect(await call('test-token-one')).toBe(400)
     expect(stored.loads).toBe(2)
+  })
+  it('gives the query a time limit', async () => {
+    const limit = vi.spyOn(AbortSignal, 'timeout')
+    const { stored, call } = fake()
+    await call('test-token-one')
+    expect(limit).toHaveBeenCalledWith(5_000)
+    expect(stored.limits).toEqual([limit.mock.results[0].value])
+  })
+  it('keeps database text out of the reply and the log', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { stored, post } = fake()
+    stored.fail = true
+    const answer = await post('test-token-one')
+    expect(answer.status).toBe(500)
+    expect(await answer.json()).toEqual({ error: 'secret load: Error: credential load failed' })
+    expect(log.mock.calls).toEqual([['[ebay-sold-comps] credential load failed, code XX000']])
   })
   it('reads again after 5 minutes; until then the old token still works and the new one does not', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)

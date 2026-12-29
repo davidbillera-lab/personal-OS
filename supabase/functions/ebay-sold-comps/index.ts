@@ -141,6 +141,9 @@ async function decryptIfNeeded(value) {
 const CREDENTIAL_READER = "default-row-only";
 // A load is reused for at most 5 minutes, so a rotated key or a moved default needs no redeploy.
 const SECRETS_TTL_MS = 5 * 60_000;
+// A failed load is remembered this long, so that a database problem does not make every request query again.
+const FAILED_LOAD_TTL_MS = 10_000;
+const LOAD_TIMEOUT_MS = 5_000;
 let secretsPromise: Promise<{ serviceToken: string; apifyToken: string }> | null = null;
 let secretsLoadedAt = 0;
 function loadSecrets() {
@@ -150,8 +153,12 @@ function loadSecrets() {
       const { data, error } = await admin.from("credentials").select("key_name, value").in("key_name", [
         "EBAY_COMPS_SERVICE_TOKEN",
         "APIFY_API_TOKEN"
-      ]).eq("is_default", true); // names repeat per project; these two are the default rows
-      if (error) throw new Error(`credential load failed: ${error.message}`);
+      ]).abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS)).eq("is_default", true); // names repeat per project; these two are the default rows
+      if (error) {
+        // Only the code is logged, and the caller gets no database text at all.
+        console.error(`[ebay-sold-comps] credential load failed, code ${error.code || "none"}`);
+        throw new Error("credential load failed");
+      }
       const map = new Map((data ?? []).map((r)=>[
           r.key_name,
           r.value
@@ -169,9 +176,9 @@ function loadSecrets() {
       };
     })();
     secretsPromise = load;
-    // A failed load is not kept: the next request tries again.
+    // Counted from the failure: the first request 10 seconds later loads again.
     load.catch(()=>{
-      if (secretsPromise === load) secretsPromise = null;
+      if (secretsPromise === load) secretsLoadedAt = Date.now() - SECRETS_TTL_MS + FAILED_LOAD_TTL_MS;
     });
   }
   return secretsPromise;
