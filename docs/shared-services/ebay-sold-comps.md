@@ -142,7 +142,8 @@ Marketplace Insights) without any consumer change.
   log has the error code.
 - **Rotating the service token:** for up to 5 minutes an instance that already loaded the old
   token still accepts it and answers `401` to the new one. If the old token has leaked, redeploy
-  (`npm run deploy:ebay-comps -- <project ref>`) to cut it off sooner.
+  (`npm run deploy:ebay-comps -- <project ref>`, from a `main` folder that was just pulled) to
+  cut it off sooner.
   The value must be the full key (46 chars, starting `apify_api_`). On 2026-10-31 the vault held
   36-char values that Apify rejected.
 - **Source code** lives in `personal-os/supabase/functions/ebay-sold-comps/` (first committed

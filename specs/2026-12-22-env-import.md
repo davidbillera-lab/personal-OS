@@ -310,7 +310,7 @@ The eBay function goes first, before the merge. The old one takes the only row o
      ```
 
    - Make one real comps call: have FlipRadar look up one item. It must return results. FlipRadar sends the token itself; never type it. If it fails, see Rollback, "Before the merge".
-3. Note the app's current production deployment, merge exactly that commit (this deploys the MC app), then note the new one. In each list it is the newest production URL that is Ready; write both down as `<old app url>` and `<new app url>` (Rollback needs them).
+3. Note the app's current production deployment, merge exactly that commit (this deploys the MC app), then note the new one (Rollback needs both). `<old app url>` is the newest production URL that is Ready in the first list. Right after the merge the new build is not Ready yet, and the newest Ready one is still the old app: run the second `vercel ls` until the **top** production row is Ready **and** its URL differs from `<old app url>`, and only then write it down as `<new app url>`. If the top row shows Error, stop and ask.
 
    ```powershell
    Set-Location C:\Users\david\Documents\personal-os
@@ -346,7 +346,7 @@ The eBay function goes first, before the merge. The old one takes the only row o
    git diff --stat feat/env-import origin/main -- supabase/functions/ebay-sold-comps
    ```
 
-   Nothing printed: go on. Otherwise repeat step 2 from the main folder, after these two commands. Skip "Check the commit" (there is no open PR now), and if the comps call fails, fix forward.
+   Nothing printed: go on. Otherwise repeat step 2 from the main folder, after these two commands. Skip "Check the commit" (there is no open PR now), and if the comps call fails, fix forward. If either command refuses (uncommitted changes, or the branch has diverged), stop and ask: do not deploy from a folder that is not up to date.
 
    ```powershell
    git switch main
@@ -367,10 +367,14 @@ The eBay function goes first, before the merge. The old one takes the only row o
      vercel alias set <new app url> personal-os-git-main-jsg1.vercel.app
      ```
 
-   - On every machine and agent that runs `mcp-server.mjs`: update that checkout, **then** restart it (`npm ci` only if `package-lock.json` changed). A restart without the pull keeps running the old code.
+   - On every machine and agent that runs `mcp-server.mjs`: update that checkout, **then** restart it (`npm ci` only if `package-lock.json` changed). A restart without the pull keeps running the old code. If `git switch main` or `git pull` refuses, stop and ask, and leave that reader as it is.
 
      ```powershell
      Set-Location "<checkout folder>"
+     ```
+
+     ```powershell
+     git switch main
      ```
 
      ```powershell
@@ -429,10 +433,18 @@ $old = Get-ChildItem "$HOME\mc-ebay-backups" -Directory -ErrorAction SilentlyCon
 if ($old) { $old.FullName; supabase functions deploy ebay-sold-comps --no-verify-jwt --use-api --project-ref <live ref> --workdir $old.FullName } else { "No download found: stop and ask." }
 ```
 
-**After the merge, the old eBay function is never put back.** Fix forward, and deploy from the main folder:
+**After the merge, the old eBay function is never put back.** Fix forward, and deploy from the main folder, brought up to date first. If `git switch main` or `git pull` refuses (uncommitted changes, or the branch has diverged), stop and ask: an old folder would deploy old code and still say it passed.
 
 ```powershell
 Set-Location C:\Users\david\Documents\personal-os
+```
+
+```powershell
+git switch main
+```
+
+```powershell
+git pull
 ```
 
 ```powershell
@@ -484,6 +496,8 @@ Set-Location "<checkout folder>"
 git switch --detach 69ec09d
 ```
 
+If that checkout is the main folder, the eBay deploy script (`npm run deploy:ebay-comps`) is missing there until "Forward again": `69ec09d` is from before it existed. To deploy the eBay function meanwhile, bring that folder forward first, then repeat the rollback.
+
 **Forward again** (do not repeat the merge). App:
 
 ```powershell
@@ -498,7 +512,7 @@ vercel promote <new app url>
 vercel alias set <new app url> personal-os-git-main-jsg1.vercel.app
 ```
 
-If a fix was merged since, use its deployment URL instead. Each MCP checkout, then restart it:
+If a fix was merged since, use its deployment URL instead, once its row is Ready. Each MCP checkout, then restart it (if either command refuses, stop and ask):
 
 ```powershell
 Set-Location "<checkout folder>"
@@ -523,7 +537,7 @@ SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
 ## Running MC as the master record
 
 - **Change keys in MC first,** then copy them to Vercel. MC does not push to Vercel or detect differences in this version, so this is a habit, not a guarantee.
-- **The eBay function picks up changes within 5 minutes,** with no redeploy: a replaced key, a moved default, or a default that was missing. Until then an instance that had already loaded keeps using the old values, including **still accepting the old service token** (and refusing the new one). If a token leaked, redeploy it from the main folder (`npm run deploy:ebay-comps -- <live ref>`) rather than wait.
+- **The eBay function picks up changes within 5 minutes,** with no redeploy: a replaced key, a moved default, or a default that was missing. Until then an instance that had already loaded keeps using the old values, including **still accepting the old service token** (and refusing the new one). If a token leaked, redeploy it rather than wait, with the commands under Rollback, "After the merge" (they update the main folder first).
 - **Loading Live values the first time:** Vercel does not show variables marked Sensitive after they are saved. Those must come from the original provider, or be replaced with a new key. David does this step.
 - **The encryption key is now critical.** Losing `CREDENTIAL_ENCRYPTION_KEY` makes every stored key unreadable. Before promotion, David confirms a copy exists in a password manager, outside this PC, Vercel and Supabase.
 - **The database needs a backup too.** Before promotion, confirm that live Supabase backups are on and how far back they go. If they are not, schedule an encrypted export first.
