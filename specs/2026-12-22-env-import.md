@@ -115,6 +115,7 @@ A separate worktree at `C:\Users\david\Documents\mc-sandbox` with its own full l
 - **PC-only:** local Supabase ships well-known default keys (setup gives each sandbox its own and takes everything away from the `anon` role, see "Web pages on this PC" in the runbook) and Docker can publish ports to the whole network. Bind the stack and the app to `127.0.0.1`. If Docker Desktop ignores the binding, add a Windows Firewall block. Test from another device either way.
 - **Production build:** run with `next build` and `next start`, not `next dev`, whenever real keys are used.
 - **Project list:** made from live MC with a read-only query (see the runbook): `id`, `name`, `slug`, `tier`, `protected`, `stage`, keeping the same ids so rows land on the right project later. Copy no credentials down. Re-running setup keeps projects that are not in the list unless `--remove-missing` is confirmed.
+- **A sandbox built before `capture_credential` was added to 041** never gets it, because setup does not re-run a migration. Erase it and set it up again (`docs/runbooks/sandbox.md`, "What erases the sandbox"; its stored keys are lost, so keep copies).
 - **Data survives restarts.** Tests use a separate throwaway database, never this one. Document that `supabase db reset` and `supabase stop --no-backup` erase the sandbox.
 
 - **One way to start it:** with the sandbox env file present, `npm run dev`, `npm start` and `npm run build` refuse; only `sandbox:start` sets the marker `next.config.ts` asks for. `start` also refuses to create a database: after a rename or an erase, `setup` does that.
@@ -143,7 +144,11 @@ The order is what prevents breakage: until 042 runs, the database itself refuses
 
 ### Applying a migration
 
-Apply 040, 041 and 042 in the live project's SQL editor, one file at a time. From the reviewed branch checkout, copy the file, paste it into the editor and run it. Do not use `supabase db push`: it would apply 042 early.
+Apply 040, 041 and 042 in the live project's SQL editor, one file at a time. Replace anything in `<angle brackets>`, brackets included. From the reviewed branch checkout, copy the file, paste it into the editor and run it. Do not use `supabase db push`: it would apply 042 early.
+
+```powershell
+Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+```
 
 ```powershell
 Get-Content -Raw -Encoding UTF8 supabase\migrations\040_per_project_credentials.sql | Set-Clipboard
@@ -176,6 +181,10 @@ SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version
 | The table does not exist | Live keeps no history. Record nothing. |
 
 `migration repair` has only been tried on a local stack. Run these from the top of the reviewed branch checkout (the CLI takes each name from `supabase/migrations/`, and `main` has no 040 to 042 before the merge; it may ask for the database password). After step 1:
+
+```powershell
+Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+```
 
 ```powershell
 supabase migration repair --status applied 040 041 --linked --project-ref <live ref>
@@ -211,9 +220,9 @@ Before step 1:
 | Answer | Do |
 |---|---|
 | One or more `name rule` rows, no `stored twice`, no `column` or `function` rows | Expected. Go on. |
-| No `name rule` row, no `stored twice`, no `column` rows | Live does not have the rule the order relies on. Add it, run the preflight again, then go on: `CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);` (042 removes it later.) |
+| No `name rule` row, no `stored twice` | Live does not have the rule the order relies on. Add it, run the preflight again, then go on: `CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);` (042 removes it later.) |
 | Any `stored twice` row | Stop. Decide which copy of each name is the right one before applying anything. |
-| Some or all `column` / `function` rows | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
+| `name rule` row(s) and some or all `column` / `function` rows, no `stored twice` | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
 
 Before step 6 (the preflight cannot see the eBay function, so run `npm run deploy:ebay-comps -- <live ref> --check` as well; apply 042 only if it passes):
 
@@ -228,9 +237,27 @@ Before step 6 (the preflight cannot see the eBay function, so run `npm run deplo
 
 The eBay function goes first, before the merge. The old one takes the only row of a name, default or not, so it must be gone before new code can store an eBay row that the owner did not choose. The new one works with the old app, and its request and response are unchanged for FlipRadar.
 
-1. CodexQC passes. Run the preflight. Apply 040, then 041, to live (Applying a migration), and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
+1. CodexQC passes. Push the branch and open the PR (if it says one already exists, go on). Push again after any later commit.
+
+   ```powershell
+   Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+   ```
+
+   ```powershell
+   git push -u origin feat/env-import
+   ```
+
+   ```powershell
+   gh pr create --base main --head feat/env-import --fill
+   ```
+
+   Run the preflight. Apply 040, then 041, to live (Applying a migration), and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
 2. Deploy the new eBay function **before the merge**, from the reviewed branch checkout: the exact commit that will be merged.
-   - Check the commit. The first command must print nothing, and the other two the same id:
+   - Check the commit. `git status` must print nothing, and the last two commands the same id:
+
+     ```powershell
+     Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+     ```
 
      ```powershell
      git status --porcelain
@@ -251,10 +278,10 @@ The eBay function goes first, before the merge. The old one takes the only row o
      WHERE is_default AND key_name IN ('EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN') ORDER BY key_name;
      ```
 
-   - **Compare the deployed eBay function with the repo** (from the same folder, PowerShell; it only downloads). Every file the function ships must match one of three versions: `69ec09d` (`main` as it was before this change), `origin/main` (a later reviewed change), or `HEAD` (this checkout, on a second start):
+   - **Compare the deployed eBay function with the repo** (same window; it only downloads). Each run saves into a new dated folder under `mc-ebay-backups` in your user folder. **Never delete those**: the first one is the only copy of the old live function. Every file the function ships must match one of: `69ec09d` (`main` as it was before this change), `origin/main` (a later reviewed change), `feat/env-import` (the reviewed branch) or `HEAD` (this checkout):
 
      ```powershell
-     $t = Join-Path $env:TEMP "ebay-deployed"; Remove-Item -Recurse -Force $t -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$t\supabase" | Out-Null
+     $t = Join-Path $HOME ("mc-ebay-backups\" + (Get-Date -Format "yyyy-MM-dd_HHmmss")); New-Item -ItemType Directory -Force "$t\supabase" | Out-Null
      ```
 
      ```powershell
@@ -267,8 +294,9 @@ The eBay function goes first, before the merge. The old one takes the only row o
 
      ```powershell
      $dir = "supabase/functions/ebay-sold-comps"
-     $names = @("index.ts", "comparable.ts") + @(Get-ChildItem "$t\$dir" -Recurse -File | ForEach-Object { $_.FullName.Substring("$t\$dir\".Length).Replace('\', '/') }) | Sort-Object -Unique
-     foreach ($ref in "69ec09d", "origin/main", "HEAD") {
+     $names = @("index.ts", "comparable.ts") + @(Get-ChildItem "$t\$dir" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring("$t\$dir\".Length).Replace('\', '/') }) | Sort-Object -Unique
+     if (-not (Test-Path "$t\$dir\index.ts")) { "NOTHING DOWNLOADED: do not deploy" }
+     foreach ($ref in "69ec09d", "origin/main", "feat/env-import", "HEAD") {
        $bad = @($names | Where-Object { if (-not (Test-Path "$t\$dir\$_")) { return $true }; git diff --quiet --ignore-space-at-eol "${ref}:$dir/$_" (git hash-object -w "$t\$dir\$_") 2>$null; $LASTEXITCODE -ne 0 })
        if ($bad) { "$ref differs: $($bad -join ', ')" } else { "$ref MATCHES" }
      }
@@ -282,15 +310,92 @@ The eBay function goes first, before the merge. The old one takes the only row o
      ```
 
    - Make one real comps call: have FlipRadar look up one item. It must return results. FlipRadar sends the token itself; never type it. If it fails, see Rollback, "Before the merge".
-3. Merge exactly that commit: this deploys the MC app. If the eBay function on `main` then differs from what was deployed, repeat step 2 from `main`.
+3. Note the app's current production deployment, merge exactly that commit (this deploys the MC app), then note the new one. In each list it is the newest production URL that is Ready; write both down as `<old app url>` and `<new app url>` (Rollback needs them).
+
+   ```powershell
+   Set-Location C:\Users\david\Documents\personal-os
+   ```
+
+   ```powershell
+   vercel ls --environment production
+   ```
+
+   ```powershell
+   Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+   ```
+
+   ```powershell
+   gh pr merge feat/env-import --merge --match-head-commit (git rev-parse HEAD)
+   ```
+
+   ```powershell
+   Set-Location C:\Users\david\Documents\personal-os
+   ```
+
+   ```powershell
+   vercel ls --environment production
+   ```
+
+   Then see whether `main` has a different eBay function from the one deployed:
+
+   ```powershell
+   git fetch origin
+   ```
+
+   ```powershell
+   git diff --stat feat/env-import origin/main -- supabase/functions/ebay-sold-comps
+   ```
+
+   Nothing printed: go on. Otherwise repeat step 2 from the main folder, after these two commands. Skip "Check the commit" (there is no open PR now), and if the comps call fails, fix forward.
+
+   ```powershell
+   git switch main
+   ```
+
+   ```powershell
+   git pull
+   ```
+
 4. Move the other readers (Who reads stored keys):
-   - Re-point the pinned alias: `vercel alias set <new deployment url> personal-os-git-main-jsg1.vercel.app`
-   - On every machine and agent that runs `mcp-server.mjs`: `git pull` in that checkout, `npm ci` if `package-lock.json` changed, **then** restart it. A restart without the pull keeps running the old code.
+   - Re-point the pinned alias:
+
+     ```powershell
+     Set-Location C:\Users\david\Documents\personal-os
+     ```
+
+     ```powershell
+     vercel alias set <new app url> personal-os-git-main-jsg1.vercel.app
+     ```
+
+   - On every machine and agent that runs `mcp-server.mjs`: update that checkout, **then** restart it (`npm ci` only if `package-lock.json` changed). A restart without the pull keeps running the old code.
+
+     ```powershell
+     Set-Location "<checkout folder>"
+     ```
+
+     ```powershell
+     git pull
+     ```
+
+     ```powershell
+     npm ci
+     ```
+
    - The CodexQC skill: see the table.
 5. Smoke test. Each check must fail on the old code, not just work:
    - In the app, add a **Global** key `SMOKE_TEST` with the value `made-up-value`, environment Development. Edit it, tick "Agents can read this key", save, and reveal it.
    - `mc_get_credential` for `SMOKE_TEST`, through the alias and again through each local MCP server. Never use a real key here: the answer puts the value in the agent's transcript. The answer must contain an `environment` field. Old code answers without it: that reader is still old. Delete `SMOKE_TEST` when every reader has passed.
-   - `npm run deploy:ebay-comps -- <live ref> --check` passes, and one eBay comps call returns results. The call alone proves nothing: the old function answers it too while names are unique.
+   - This passes, and one eBay comps call returns results:
+
+     ```powershell
+     Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+     ```
+
+     ```powershell
+     npm run deploy:ebay-comps -- <live ref> --check
+     ```
+
+     The call alone proves nothing: the old function answers it too while names are unique.
 6. Only when all of step 5 passed: run the preflight and `--check` again, then apply 042 and record it (Migration history).
 7. Then imports into live (promotion, once built, or the import screen).
 
@@ -310,36 +415,104 @@ For every name other than the two eBay ones, old MCP or app code asking by name 
 
 ### Rollback
 
-**Before the merge**, the old eBay function may go back, as long as the only rows are ones the old code made (no new app or MCP server has written to live). Run the two-row query from step 2 first: not two rows, do not roll back. Then deploy the version the compare block matched (`69ec09d` unless it matched something newer):
+**Before the merge**, the old eBay function may go back, as long as the only rows are ones the old code made (no new app or MCP server has written to live). Run the two-row query from step 2 first: not two rows, do not roll back. Then deploy the first download from step 2, which is what was live (not tried against live):
 
 ```powershell
-git fetch origin
+Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
 ```
 
 ```powershell
-git worktree add --detach "$env:TEMP\ebay-old" 69ec09d
+$old = Get-ChildItem "$HOME\mc-ebay-backups" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Where-Object { Test-Path "$($_.FullName)\supabase\functions\ebay-sold-comps\index.ts" } | Select-Object -First 1
 ```
 
 ```powershell
-supabase functions deploy ebay-sold-comps --no-verify-jwt --project-ref <live ref> --workdir "$env:TEMP\ebay-old"
+if ($old) { $old.FullName; supabase functions deploy ebay-sold-comps --no-verify-jwt --use-api --project-ref <live ref> --workdir $old.FullName } else { "No download found: stop and ask." }
+```
+
+**After the merge, the old eBay function is never put back.** Fix forward, and deploy from the main folder:
+
+```powershell
+Set-Location C:\Users\david\Documents\personal-os
 ```
 
 ```powershell
-git worktree remove "$env:TEMP\ebay-old"
+npm run deploy:ebay-comps -- <live ref>
 ```
-
-**After the merge, the old eBay function is never put back.** Fix forward, and deploy with `npm run deploy:ebay-comps -- <live ref>`.
 
 **An app or MCP rollback keeps the new eBay function**, which works with the old app because 040 stays. Before 042 nothing else is needed. After 042, first put the one-row-per-name rule back. The database refuses if any name is stored twice (then fix forward), and otherwise keeps old code safe from new duplicates:
 
 ```sql
 BEGIN;
-CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);
+CREATE UNIQUE INDEX IF NOT EXISTS credentials_key_name_key ON public.credentials (key_name);
 ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT true; -- for rows old code adds, as in 040
 COMMIT;
 ```
 
-Then, if 042 was recorded, un-record it: `supabase migration repair --status reverted 042 --linked --project-ref <live ref>`. To go forward again, start at step 3 or 4 (whichever reader was rolled back), then steps 5 and 6. If the database refused, this lists the names (names only):
+If 042 was recorded, un-record it:
+
+```powershell
+Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
+```
+
+```powershell
+supabase migration repair --status reverted 042 --linked --project-ref <live ref>
+```
+
+Then roll back the reader that is broken. **Do not `git revert` the merge**: that also takes the deploy script and migrations 040 to 042 off `main`. The `vercel` commands below are not tried.
+
+App (Vercel then stops putting new pushes live until you promote; on the Hobby plan it can only go back one deployment):
+
+```powershell
+Set-Location C:\Users\david\Documents\personal-os
+```
+
+```powershell
+vercel rollback <old app url>
+```
+
+```powershell
+vercel alias set <old app url> personal-os-git-main-jsg1.vercel.app
+```
+
+Each `mcp-server.mjs` checkout, then restart it:
+
+```powershell
+Set-Location "<checkout folder>"
+```
+
+```powershell
+git switch --detach 69ec09d
+```
+
+**Forward again** (do not repeat the merge). App:
+
+```powershell
+Set-Location C:\Users\david\Documents\personal-os
+```
+
+```powershell
+vercel promote <new app url>
+```
+
+```powershell
+vercel alias set <new app url> personal-os-git-main-jsg1.vercel.app
+```
+
+If a fix was merged since, use its deployment URL instead. Each MCP checkout, then restart it:
+
+```powershell
+Set-Location "<checkout folder>"
+```
+
+```powershell
+git switch main
+```
+
+```powershell
+git pull
+```
+
+Then steps 5 and 6. If the database refused the rule, this lists the names (names only):
 
 ```sql
 SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
@@ -350,7 +523,7 @@ SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
 ## Running MC as the master record
 
 - **Change keys in MC first,** then copy them to Vercel. MC does not push to Vercel or detect differences in this version, so this is a habit, not a guarantee.
-- **The eBay function picks up changes within 5 minutes,** with no redeploy: a replaced key, a moved default, or a default that was missing. Until then an instance that had already loaded keeps using the old values, including **still accepting the old service token** (and refusing the new one). If a token leaked, redeploy it (`npm run deploy:ebay-comps -- <live ref>`) rather than wait.
+- **The eBay function picks up changes within 5 minutes,** with no redeploy: a replaced key, a moved default, or a default that was missing. Until then an instance that had already loaded keeps using the old values, including **still accepting the old service token** (and refusing the new one). If a token leaked, redeploy it from the main folder (`npm run deploy:ebay-comps -- <live ref>`) rather than wait.
 - **Loading Live values the first time:** Vercel does not show variables marked Sensitive after they are saved. Those must come from the original provider, or be replaced with a new key. David does this step.
 - **The encryption key is now critical.** Losing `CREDENTIAL_ENCRYPTION_KEY` makes every stored key unreadable. Before promotion, David confirms a copy exists in a password manager, outside this PC, Vercel and Supabase.
 - **The database needs a backup too.** Before promotion, confirm that live Supabase backups are on and how far back they go. If they are not, schedule an encrypted export first.

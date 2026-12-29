@@ -1197,6 +1197,6 @@ Reveal only answers for the row version on screen. Changing just the Development
 
 **Reasoning:** the old eBay function takes the only row of a name, chosen or not, which could bill the wrong Apify account. Capture's separate checks let a global row saved in between be overtaken.
 
-**Trade-off:** an app rollback keeps the new eBay function, and a bad eBay release is fixed forward.
+**Trade-off:** an app rollback keeps the new eBay function, and a bad eBay release is fixed forward. Before the merge, the eBay rollback deploys the first dated download of the old live function (`mc-ebay-backups` in David's user folder, never deleted), not a git commit, because live may match no commit. The app is rolled back in Vercel, never by reverting the merge.
 
 **Made by:** agent session, from two CodexQC runs; David to confirm at merge.
