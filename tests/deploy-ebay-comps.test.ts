@@ -72,13 +72,22 @@ describe('the function keeps its secrets', () => {
       if (stored.fail) return { data: null, error: { code: 'XX000', message: 'made up database detail' } }
       return { data: [{ key_name: 'EBAY_COMPS_SERVICE_TOKEN', value: stored.token }, { key_name: 'APIFY_API_TOKEN', value: 'test-apify' }], error: null }
     }
-    const abortSignal = (limit: AbortSignal) => { stored.limits.push(limit); return { eq: read } }
-    const handler = loadHandler(() => ({ from: () => ({ select: () => ({ in: () => ({ abortSignal }) }) }) }))
-    const post = (token: string) => handler(new Request('http://x/', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }))
+    const asked: unknown[][] = []
+    const eq = (...args: unknown[]) => { asked.push(['eq', ...args]); return read() }
+    const abortSignal = (limit: AbortSignal) => { stored.limits.push(limit); return { eq } }
+    const filtered = (...args: unknown[]) => { asked.push(['in', ...args]); return { abortSignal } }
+    const handler = loadHandler(() => ({ from: (table: string) => { asked.push(['from', table]); return { select: () => ({ in: filtered }) } } }))
+    const post =(token: string) => handler(new Request('http://x/', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }))
     const call = async (token: string) => (await post(token)).status
-    return { stored, post, call }
+    return { stored, asked, post, call }
   }
   afterEach(() => { vi.restoreAllMocks() })
+
+  it('asks the credentials table for exactly its two names, default rows only', async () => {
+    const { asked, call } = fake()
+    await call('test-token-one')
+    expect(asked).toEqual([['from', 'credentials'], ['in', 'key_name', ['EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN']], ['eq', 'is_default', true]])
+  })
 
   it('remembers a failed load for 10 seconds, then loads again and recovers', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
