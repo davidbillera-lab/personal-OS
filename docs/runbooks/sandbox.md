@@ -159,6 +159,22 @@ npm run sandbox:start
 
 It rebuilds the app and updates the database by itself. If start says the env file has other API keys than the sandbox uses (a sandbox set up before it had its own, see "Web pages on this PC"), run setup again: `npm run sandbox:setup "$HOME\Documents\mc-projects.json"`, then start. Stored keys, projects and your password stay.
 
+**A sandbox set up before 2026-12-29 must also be erased and set up again.** Its database already ran an older version of migration 041, which does not run a second time, so it lacks `capture_credential` (agents cannot save keys into it). **Erasing loses the keys stored only in the sandbox, and the login:** keep a copy of anything you need from somewhere else. The encryption key stays. After the update above, press Ctrl+C again to stop the app, then erase:
+
+```powershell
+supabase stop --no-backup --project-id mc-sandbox-local-stack
+```
+
+Set it up again (it asks you to choose a password):
+
+```powershell
+npm run sandbox:setup "$HOME\Documents\mc-projects.json"
+```
+
+```powershell
+npm run sandbox:start
+```
+
 ## Upgrading a sandbox made before 2026-12-26
 
 That sandbox's database had a different name, so this version starts with a new, empty one.
