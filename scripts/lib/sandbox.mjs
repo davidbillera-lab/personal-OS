@@ -110,7 +110,8 @@ export const FIREWALL_QUERY = [
   + ` protocol=[string]$p.Protocol; localPort=@($p.LocalPort); remotePort=@($p.RemotePort);`
   + ` localAddress=@($a.LocalAddress); remoteAddress=@($a.RemoteAddress);`
   + ` program=[string]($_ | Get-NetFirewallApplicationFilter).Program; service=[string]($_ | Get-NetFirewallServiceFilter).Service;`
-  + ` interfaceType=[string]($_ | Get-NetFirewallInterfaceTypeFilter).InterfaceType } })`,
+  + ` interfaceType=[string]($_ | Get-NetFirewallInterfaceTypeFilter).InterfaceType;`
+  + ` interfaceAlias=($_ | Get-NetFirewallInterfaceFilter).InterfaceAlias } })`,
   `$profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { @{ name=[string]$_.Name; enabled=[string]$_.Enabled } })`,
   `ConvertTo-Json -Compress -Depth 4 @{ rules=$rules; profiles=$profiles }`,
 ].join('; ')
@@ -140,6 +141,8 @@ export function firewallProblem(output) {
     if (r.protocol !== 'TCP' || !coversPorts([r.localPort ?? []].flat())) return `the rule does not cover TCP ports ${PORTS.join('-')}`
     if (![r.localAddress, r.remoteAddress, r.remotePort].every(any)) return 'the rule covers only some addresses'
     if (![r.program, r.service, r.interfaceType].every(any)) return 'the rule covers only one program, service or network adapter type'
+    // Exactly the text Windows gives for no restriction: a list of adapters or a missing answer is not that.
+    if (r.interfaceAlias !== 'Any') return 'the rule covers only some network adapters, or which ones could not be read'
     return null
   })
   return problems.includes(null) ? null : problems[0]
@@ -312,6 +315,48 @@ export function planProjectImport(list, current, projectIdsWithKeys, removeMissi
 
 const literal = (text) => `'${text.replace(/'/g, "''")}'`
 
+/**
+ * Left on the projects table by the import, in its transaction. Without it, a setup stopped before the login was made
+ * would look like a new database, and the next run would delete the imported projects as placeholders.
+ */
+export const IMPORTED_MARK = 'mc-sandbox: project list imported'
+
+/** `rows`: how many rows of each table point at each project, and what the database does to them (confdeltype). */
+export function removalLines(projects, rows) {
+  return projects.map((p) => {
+    const mine = rows.filter((r) => r.id === p.id)
+    const part = (rules, label) => {
+      const found = mine.filter((r) => rules.includes(r.rule)).map((r) => `${r.tbl.replace(/_/g, ' ')} ${r.n}`)
+      return found.length ? [`    ${label}: ${found.sort().join(', ')}`] : []
+    }
+    const links = [
+      ...part(['c'], 'also deleted'),
+      ...part(['n', 'd'], 'kept, but no longer linked to a project'),
+      ...part(['a', 'r'], 'still linked, so the database will refuse the removal'),
+    ]
+    return [`  ${p.name}`, ...(links.length ? links : ['    nothing else is linked to it'])].join('\n')
+  })
+}
+
+/**
+ * Runs the steps that make the stack safe to use. If one fails and this command started the stack, it is stopped
+ * (data kept). One that was already running is left alone, and the message says how to stop it.
+ */
+export async function stopOnFailure(startedHere, stop, steps) {
+  try {
+    return await steps()
+  } catch (err) {
+    const how = 'npm run sandbox:stop'
+    if (!startedHere()) throw new Error(`${err.message}\nThe local Supabase was already running and was left running. Stop it (data is kept):\n\n  ${how}\n`)
+    try {
+      stop()
+    } catch {
+      throw new Error(`${err.message}\nStopping the local Supabase failed too, so it may still be running. Stop it (data is kept):\n\n  ${how}\n`)
+    }
+    throw new Error(`${err.message}\nThe local Supabase that this command started has been stopped again. Its data is kept.`)
+  }
+}
+
 /** One transaction. It checks for stored keys again itself, so nothing can slip in after the plan was made. */
 export function projectImportSql({ remove, write }) {
   const ids = `(SELECT jsonb_array_elements_text(${literal(JSON.stringify(remove.map((p) => p.id)))}::jsonb)::uuid)`
@@ -326,6 +371,7 @@ INSERT INTO projects (${FIELDS.join(', ')})
 SELECT ${FIELDS.join(', ')} FROM jsonb_to_recordset(${literal(JSON.stringify(write))}::jsonb)
   AS p(id uuid, name text, slug text, tier int, protected boolean, stage text)
 ON CONFLICT (id) DO UPDATE SET ${set};
+COMMENT ON TABLE projects IS ${literal(IMPORTED_MARK)};
 COMMIT;
 `
 }

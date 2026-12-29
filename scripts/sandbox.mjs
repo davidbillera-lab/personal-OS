@@ -9,10 +9,11 @@ import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { createClient } from '@supabase/supabase-js'
 import {
-  ADD_RULE, ANON_LOCK_SQL, FIREWALL_QUERY,OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion,
-  dockerEndpointProblem, envFileText, firewallProblem, makeApiSecrets, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport,
-  projectImportSql, readProjectList, readSettings, sandboxSettings, settingsProblem, signedBy, signsWith, withApiSecrets,
+  ADD_RULE, ANON_LOCK_SQL, FIREWALL_QUERY, IMPORTED_MARK, OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey,
+  cliVersion, dockerEndpointProblem, envFileText, firewallProblem, makeApiSecrets, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport,
+  projectImportSql, readProjectList, readSettings, removalLines, sandboxSettings, settingsProblem, signedBy, signsWith, stopOnFailure, withApiSecrets,
 } from './lib/sandbox.mjs'
+import { takeLock } from './lib/sandbox-lock.mjs'
 
 const MIN_PASSWORD = 10
 
@@ -73,17 +74,25 @@ async function usesOwnSecrets(work) {
   return signsWith(jwks, apiSecrets(work).signingKey.kid)
 }
 
+const runningContainers = (projectId) => run('docker', ['ps', '--filter', `label=com.supabase.cli.project=${projectId}`, '--format', '{{.Names}}'], { timeout: 60_000 })
+
 export async function startStack(work) {
-  supabase(work, ['start'])
-  // `start` leaves a running stack as it was, so one started with other keys has to be stopped first.
-  if (!await usesOwnSecrets(work)) {
-    console.log('Restarting the local Supabase so that it uses this sandbox\'s own API keys. The data is kept.')
-    supabase(work, ['stop'])
+  const projectId = fromConfig(work, /^project_id = "(.+)"/m)
+  const before = runningContainers(projectId)
+  let startedHere = before.status === 0 && !before.stdout.trim() // if Docker cannot say, it is not ours to stop
+  await stopOnFailure(() => startedHere, () => supabase(work, ['stop']), async () => {
     supabase(work, ['start'])
-    if (!await usesOwnSecrets(work)) throw new Error('The local Supabase does not use this sandbox\'s own API keys, so it is not safe to use. Run npm run sandbox:stop.')
-  }
-  supabase(work, ['migration', 'up', '--local']) // `start` applies migrations only to a brand new database
-  query(fromConfig(work, /^project_id = "(.+)"/m), ANON_LOCK_SQL) // after the migrations: new tables are granted to anon again
+    // `start` leaves a running stack as it was, so one started with other keys has to be stopped first.
+    if (!await usesOwnSecrets(work)) {
+      console.log('Restarting the local Supabase so that it uses this sandbox\'s own API keys. The data is kept.')
+      supabase(work, ['stop'])
+      startedHere = true
+      supabase(work, ['start'])
+      if (!await usesOwnSecrets(work)) throw new Error('The local Supabase does not use this sandbox\'s own API keys, so it is not safe to use.')
+    }
+    supabase(work, ['migration', 'up', '--local']) // `start` applies migrations only to a brand new database
+    query(projectId, ANON_LOCK_SQL) // after the migrations: new tables are granted to anon again
+  })
 }
 
 export function stackKeys(work) {
@@ -113,6 +122,17 @@ export function checkStoredKey(projectId, encryptionKey) {
 
 const queryJson = (projectId, sql) => JSON.parse(query(projectId, `SELECT coalesce(jsonb_agg(t), '[]'::jsonb) FROM (${sql}) t`))
 
+// Every table with a foreign key to projects, asked of the database so that a later table cannot be left out. Counts only.
+function linkedRows(projectId, ids) {
+  const links = queryJson(projectId, `SELECT c.conrelid::regclass::text AS tbl, quote_ident(a.attname) AS col, c.confdeltype AS rule
+    FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+    WHERE c.contype = 'f' AND c.confrelid = 'public.projects'::regclass`)
+  if (!links.length) return []
+  const wanted = ids.map((id) => `'${id}'`).join(', ') // ids read from the database's own uuid column
+  return queryJson(projectId, links.map(({ tbl, col, rule }) =>
+    `SELECT '${tbl}' AS tbl, '${rule}' AS rule, ${col} AS id, count(*)::int AS n FROM ${tbl} WHERE ${col} IN (${wanted}) GROUP BY ${col}`).join(' UNION ALL '))
+}
+
 /** `confirm` is asked before anything listed by `removeMissing` is deleted. */
 export async function importProjects(projectId, list, { removeMissing = false, confirm = async () => false } = {}) {
   const current = queryJson(projectId, 'SELECT id, name, slug, tier, protected, stage FROM projects')
@@ -125,8 +145,10 @@ export async function importProjects(projectId, list, { removeMissing = false, c
   if (plan.clash.length) {
     throw new Error(`These projects are not in the list but use the same short name (slug) as one that is: ${names(plan.clash).join(', ')}. No project was changed. Run setup with --remove-missing to replace them.`)
   }
-  if (plan.remove.length && !await confirm(names(plan.remove))) throw new Error('Nothing was removed, and no project was changed.')
-  if (plan.remove.length || plan.write.length) query(projectId, projectImportSql(plan))
+  if (plan.remove.length && !await confirm(removalLines(plan.remove, linkedRows(projectId, plan.remove.map((p) => p.id))))) {
+    throw new Error('Nothing was removed, and no project was changed.')
+  }
+  query(projectId, projectImportSql(plan)) // also when nothing differs: it records that a list was imported
   return { removed: names(plan.remove), kept: names(plan.keep), written: plan.write.length, total: list.length }
 }
 
@@ -217,8 +239,8 @@ function checkOldStack() {
   if (problem) throw new Error(problem)
 }
 
-async function confirmRemoval(names) {
-  console.log(`\nThese projects are not in the list and would be DELETED from the sandbox:\n${names.map((n) => `  ${n}`).join('\n')}`)
+async function confirmRemoval(lines) {
+  console.log(`\nThese projects are not in the list and would be DELETED from the sandbox, with what is listed under each:\n${lines.join('\n')}`)
   if (!process.stdin.isTTY) throw new Error('Run this in a normal terminal window so the removal can be confirmed.')
   const prompt = createInterface({ input: process.stdin, output: process.stdout })
   // Without this, Ctrl+C leaves the question hanging and the steps already done are never reported.
@@ -271,8 +293,9 @@ async function setup(root, listPath, removeMissing) {
     const encryptionKey = chooseEncryptionKey(existing, stored, () => randomBytes(32).toString('hex'))
     checkStoredKey(SANDBOX.projectId, encryptionKey)
 
-    // With no login and no keys, nobody can have made a project here: what is there came with the database.
+    // With no keys, no login and no list imported yet, what is there came with the database.
     const fresh = !stored && !ownerId(SANDBOX.projectId)
+      && query(SANDBOX.projectId, "SELECT obj_description('public.projects'::regclass, 'pg_class')") !== IMPORTED_MARK
     const result = await importProjects(SANDBOX.projectId, list, { removeMissing: removeMissing || fresh, confirm: fresh ? async () => true : confirmRemoval })
     done.push('the project list was loaded')
     console.log(`Projects: ${result.total} in the list, ${result.written} added or changed.`)
@@ -388,6 +411,8 @@ async function main([command, ...args]) {
     supabase(prepareWorkdir(root), ['stop'])
     return console.log('The sandbox has stopped. Its data is kept.')
   }
+  // Held until this process ends: a second setup or start of this folder is refused before it starts or chooses anything.
+  await takeLock(realpathSync.native(root))
   checkCli()
   checkDocker()
   checkOldStack()

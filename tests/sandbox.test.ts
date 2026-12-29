@@ -1,5 +1,8 @@
-import { createCipheriv } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createCipheriv, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { readListFile } from '../scripts/sandbox.mjs'
@@ -7,8 +10,9 @@ import { assertSandboxStart, assertSandboxUrl, isLoopbackUrl } from '../scripts/
 import {
   SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
   firewallProblem, noDatabaseProblem, oldStackProblem,placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings,
-  settingsProblem, makeApiSecrets, signedBy, signsWith, withApiSecrets,
+  settingsProblem, makeApiSecrets, signedBy, signsWith, withApiSecrets, IMPORTED_MARK, removalLines, stopOnFailure,
 } from '../scripts/lib/sandbox.mjs'
+import { lockName } from '../scripts/lib/sandbox-lock.mjs'
 
 const KEY = 'ab'.repeat(32)
 const OTHER_KEY = 'cd'.repeat(32)
@@ -86,7 +90,7 @@ describe('where it may run', () => {
 
 const rule = (extra = {}) => ({
   enabled: 'True', direction: 'Inbound', action: 'Block', profile: 'Any', protocol: 'TCP', localPort: ['44320-44339'], remotePort: ['Any'],
-  localAddress: ['Any'], remoteAddress: ['Any'], program: 'Any', service: 'Any', interfaceType: 'Any', ...extra,
+  localAddress: ['Any'], remoteAddress: ['Any'], program: 'Any', service: 'Any', interfaceType: 'Any', interfaceAlias: 'Any', ...extra,
 })
 const profiles = (off?: string) => ['Domain', 'Private', 'Public'].map((name) => ({ name, enabled: name === off ? 'False' : 'True' }))
 const firewall = (rules: object[], off?: string) => JSON.stringify({ rules, profiles: profiles(off) })
@@ -109,6 +113,9 @@ describe('firewall settings', () => {
     ['some addresses', { remoteAddress: ['LocalSubnet'] }, 'some addresses'],
     ['one program', { program: 'C:\\made-up.exe' }, 'only one program'],
     ['one adapter type', { interfaceType: 'Wireless' }, 'only one program'],
+    ['one adapter', { interfaceAlias: 'Wi-Fi' }, 'some network adapters'],
+    ['a list of adapters', { interfaceAlias: ['Any'] }, 'some network adapters'],
+    ['no adapter answer', { interfaceAlias: undefined }, 'some network adapters'],
   ])('refuses: %s', (_name, change, reason) => {
     expect(firewallProblem(firewall([rule(change)]))).toContain(reason)
   })
@@ -239,10 +246,76 @@ describe('project import', () => {
     expect(planProjectImport([project(1)], [project(9)], [ID(9)], true).blocked).toEqual([project(9)])
     expect(planProjectImport([project(1)], [project(9)], [ID(9)]).blocked).toEqual([])
   })
+  it('marks the database as imported inside the same transaction', () => {
+    const sql = projectImportSql({ remove: [], write: [] })
+    expect(sql.indexOf(`COMMENT ON TABLE projects IS '${IMPORTED_MARK}'`)).toBeGreaterThan(sql.indexOf('BEGIN;'))
+    expect(sql.indexOf(IMPORTED_MARK)).toBeLessThan(sql.indexOf('COMMIT;'))
+  })
+  it('says what goes and what loses its link with each removed project', () => {
+    const rows = [
+      { id: ID(1), tbl: 'tasks', rule: 'c', n: 3 }, { id: ID(1), tbl: 'decisions', rule: 'c', n: 1 },
+      { id: ID(1), tbl: 'vault_items', rule: 'n', n: 2 }, { id: ID(2), tbl: 'tasks', rule: 'c', n: 9 },
+    ]
+    expect(removalLines([project(1), project(3)], rows)).toEqual([
+      '  Fixture 1\n    also deleted: decisions 1, tasks 3\n    kept, but no longer linked to a project: vault items 2',
+      '  Fixture 3\n    nothing else is linked to it',
+    ])
+  })
   it('escapes text and runs as one transaction', () => {
     const sql = projectImportSql({ remove: [project(9)], write: [project(1, { name: "O'Fixture'; DROP TABLE x; --" })] })
     expect(sql).toContain("O''Fixture''; DROP TABLE x; --")
     expect(sql.startsWith('BEGIN;')).toBe(true)
     expect(sql.trimEnd().endsWith('COMMIT;')).toBe(true)
+  })
+})
+
+describe('one setup or start at a time', () => {
+  it('gives one folder one lock, however its path is written', () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(lockName('C:\\X\\mc-sandbox\\', platform)).toBe(lockName('c:/x/mc-sandbox', platform))
+      expect(lockName('C:/x/mc-sandbox', platform)).not.toBe(lockName('C:/y/mc-sandbox', platform))
+    }
+  })
+
+  // Real processes: each says "held" and stays, or says why it was refused.
+  const holder = (root: string) => {
+    const code = `import(${JSON.stringify(pathToFileURL(resolve('scripts/lib/sandbox-lock.mjs')).href)}).then((m) => m.takeLock(process.argv[1]))`
+      + `.then(() => { console.log('held'); setInterval(() => {}, 1000) }, (e) => console.log(e.message))`
+    const child = spawn(process.execPath, ['-e', code, root])
+    return { child, said: new Promise<string>((done) => child.stdout.once('data', (d) => done(String(d).trim()))) }
+  }
+
+  it('refuses a second process, and frees the lock when the first is killed', async () => {
+    const root = `C:/made-up/${randomUUID()}/mc-sandbox`
+    const running = [holder(root)]
+    try {
+      expect(await running[0].said).toBe('held')
+      running.push(holder(root.toUpperCase()))
+      expect(await running[1].said).toContain('already running')
+      const closed = new Promise((done) => running[0].child.once('close', done))
+      running[0].child.kill('SIGKILL')
+      await closed
+      running.push(holder(root))
+      expect(await running[2].said).toBe('held')
+    } finally {
+      for (const { child } of running) child.kill('SIGKILL')
+    }
+  }, 30_000)
+})
+
+describe('a failed isolation check', () => {
+  const failing = async () => { throw new Error('Check failed.') }
+  it('stops the stack this command started, and only that one', async () => {
+    const stop = vi.fn()
+    await expect(stopOnFailure(() => true, stop, failing)).rejects.toThrow(/Check failed\.\n.*has been stopped again/)
+    expect(stop).toHaveBeenCalledOnce()
+    stop.mockClear()
+    await expect(stopOnFailure(() => false, stop, failing)).rejects.toThrow(/left running[^]*npm run sandbox:stop/)
+    await stopOnFailure(() => true, stop, async () => {})
+    expect(stop).not.toHaveBeenCalled()
+  })
+  it('says so if stopping fails as well', async () => {
+    const stop = () => { throw new Error('no') }
+    await expect(stopOnFailure(() => true, stop, failing)).rejects.toThrow(/failed too[^]*npm run sandbox:stop/)
   })
 })

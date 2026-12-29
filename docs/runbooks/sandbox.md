@@ -242,9 +242,28 @@ It is safe. It keeps the encryption key and the stored keys, and adds or updates
 node scripts/sandbox.mjs setup "$HOME\Documents\mc-projects.json" --remove-missing
 ```
 
-A project that stored keys belong to is never deleted. If setup fails, or you stop it at a question, it says which steps were already done. Running it again is safe, also after closing the window part way.
+Before you type `REMOVE`, read the list. Under each project it says how many records are **also deleted** with it (tasks, decisions and the like) and how many are **kept, but no longer linked to a project** (vault items and the like). It shows counts only. A project that stored keys belong to is never deleted.
 
-(The first time, with no login yet, the placeholder projects that come with a new database are removed without asking.)
+If setup fails, or you stop it at a question, it says which steps were already done. Running it again is safe, also after closing the window part way.
+
+(The very first time, the placeholder projects that come with a new database are removed without asking. Once your project list has been loaded, even by a setup you stopped before choosing a password, nothing is removed without `REMOVE`.)
+
+## One window at a time
+
+Only one setup or start can run for this folder. A second one says `A sandbox setup or start is already running` and does nothing. Find the other PowerShell window: finish the setup there, or press Ctrl+C to stop the app, or close that window. Then run your command again. Closing the window or restarting the PC always clears this; there is no file to delete. `npm run sandbox:stop` works at any time.
+
+## If setup or start says the database is not safe to use
+
+After starting the database, setup and start check that it uses this sandbox's own API keys and that nothing is open without a key. If a check fails, read the last lines of the message:
+
+- **`has been stopped again`**: nothing is left running. Your data is kept.
+- **`was already running and was left running`** or **`may still be running`**: stop it now:
+
+```powershell
+npm run sandbox:stop
+```
+
+Then run your command again. If it fails the same way, call for help before storing real keys.
 
 ## What erases the sandbox
 
@@ -280,7 +299,12 @@ So a Windows Firewall rule named `MC-Sandbox-Block` blocks ports 44320 to 44339.
 netsh advfirewall firewall add rule name=MC-Sandbox-Block dir=in action=block protocol=TCP localport=44320-44339 profile=any
 ```
 
-Setup and start read that rule's settings and refuse to run if it is missing, disabled, narrower than above, or Windows Firewall is off. That is a check of the settings, not proof that nothing can connect (other security software can change how the firewall behaves).
+Setup and start read that rule's settings and refuse to run if it is missing, disabled, narrower than above (including limited to one network adapter, such as only Wi-Fi), or Windows Firewall is off. If the rule exists but is refused, delete it in PowerShell **as administrator**, then add it again with the command above:
+
+```powershell
+netsh advfirewall firewall delete rule name=MC-Sandbox-Block
+```
+ That is a check of the settings, not proof that nothing can connect (other security software can change how the firewall behaves).
 
 **Trying from another device is the proof.** While the sandbox is running, find this PC's address (the IPv4 line of your Wi-Fi or Ethernet):
 
