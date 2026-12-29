@@ -246,6 +246,8 @@ Before you type `REMOVE`, read the list. Under each project it says how many rec
 
 If setup fails, or you stop it at a question, it says which steps were already done. Running it again is safe, also after closing the window part way.
 
+If you press Ctrl+C or close the window while the database is still starting, it can be left running with no message: run `npm run sandbox:stop`.
+
 (The very first time, the placeholder projects that come with a new database are removed without asking. Once your project list has been loaded, even by a setup you stopped before choosing a password, nothing is removed without `REMOVE`.)
 
 ## One window at a time
@@ -299,12 +301,13 @@ So a Windows Firewall rule named `MC-Sandbox-Block` blocks ports 44320 to 44339.
 netsh advfirewall firewall add rule name=MC-Sandbox-Block dir=in action=block protocol=TCP localport=44320-44339 profile=any
 ```
 
-Setup and start read that rule's settings and refuse to run if it is missing, disabled, narrower than above (including limited to one network adapter, such as only Wi-Fi), or Windows Firewall is off. If the rule exists but is refused, delete it in PowerShell **as administrator**, then add it again with the command above:
+Setup and start read that rule's settings and refuse to run if it is missing, disabled, narrower than above (including limited to one network adapter, such as only Wi-Fi), or Windows Firewall is off. That is a check of the settings, not proof that nothing can connect (other security software can change how the firewall behaves).
+
+If the rule exists but is refused, delete it in PowerShell **as administrator**, then add it again with the command above:
 
 ```powershell
 netsh advfirewall firewall delete rule name=MC-Sandbox-Block
 ```
- That is a check of the settings, not proof that nothing can connect (other security software can change how the firewall behaves).
 
 **Trying from another device is the proof.** While the sandbox is running, find this PC's address (the IPv4 line of your Wi-Fi or Ethernet):
 

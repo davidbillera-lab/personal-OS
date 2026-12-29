@@ -80,17 +80,19 @@ const listed = (items: string[], between = ', ') =>
   `${items.slice(0, NAMED_KEPT).join(between)}${items.length > NAMED_KEPT ? ` and ${items.length - NAMED_KEPT} more` : ''}`
 
 // One line however many keys there are.
-export const unfoundText = (names: string[]) =>
-  names.length ? `Not found by key name alone, so a request has to name the project: ${listed(names)}. Use Make default on a row to change that.` : ''
+export const unfoundText = (names: string[]) => {
+  const other = names.filter(n => !isEbay(n)) // eBay names get their own line about the default
+  return other.length ? `Not found by key name alone, so a request has to name the project: ${listed(other)}. Use Make default on a row to change that.` : ''
+}
 
 // The page-level lines after values were added or changed. `unchecked`: the database could not be asked.
 export function keptText(kept: Standing[] | undefined, projects: ProjectName[], unchecked?: boolean): string {
-  if (unchecked) return 'Saved, but who now gets these values by key name only could not be checked. Look for the Default badge in the Vault.'
+  if (unchecked) return 'Saved, but who now gets these values by key name only could not be checked. Look in the Vault for the Default badge, or a single Global copy.'
   if (!kept?.length) return ''
   const other = kept.filter(k => k.answer === 'other').map(k =>
     `${k.key_name} (${k.noDefault ? 'the only global row' : 'stored default'}: ${placeName(k.at!, projects)}${k.off ? '; agent access is off there' : ''}${!k.noDefault && isEbay(k.key_name) ? '; eBay comps too' : ''})`)
   const choose = kept.filter(k => k.answer === 'choose').map(k => k.key_name)
-  const unfound = kept.filter(k => k.answer === 'none' && !isEbay(k.key_name)).map(k => k.key_name)
+  const unfound = kept.filter(k => k.answer === 'none').map(k => k.key_name)
   const ebay = kept.filter(k => k.noDefault && isEbay(k.key_name)).map(k => k.key_name)
   return [
     other.length ? `Requests by key name only still select another row, not the value just saved, for ${listed(other)}. Edit that row or use Make default to change that.` : '',
@@ -122,7 +124,7 @@ export function makeDefaultText(key: string, to: string, from: string | null, ag
 }
 
 // `rows`: every row of this name, the one being deleted included.
-export function deleteText(row: { id: string; name: string; key_name: string; is_default: boolean }, rows: NameRow[], projects: ProjectName[] = []): string {
+export function deleteText(row: { id: string; name: string; key_name: string; is_default: boolean; is_mcp_accessible: boolean }, rows: NameRow[], projects: ProjectName[] = []): string {
   const key = row.key_name
   const before = standing(key, row.id, rows)
   const after = standing(key, row.id, rows.filter(r => r.id !== row.id))
@@ -130,8 +132,10 @@ export function deleteText(row: { id: string; name: string; key_name: string; is
   let effect = ''
   if (before.answer === 'this') {
     const lead = before.noDefault ? `This is the only global copy, so requests for ${key} by name only select it.` : `This is the default for ${key}.`
-    effect = `${lead} ${then ? `Requests by key name only will then ${then}.`
+    const off = !row.is_mcp_accessible
+    effect = `${lead}${off ? ' Agent access is off on it, so agents asking by name only are refused now.' : ''} ${then ? `Requests by key name only will then ${then}.`
       : after.answer === 'choose' ? 'Requests by key name only will then be refused until they name an environment.'
+      : off ? 'After this, requests by key name only will find nothing.'
       : 'Requests by key name only will stop working.'}`
   } else if (before.answer === 'choose' && then) {
     effect = `Requests for ${key} by name only are refused now. After this they will ${then}.`

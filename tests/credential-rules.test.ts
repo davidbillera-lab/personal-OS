@@ -78,6 +78,8 @@ describe('import screen rules', () => {
     const many = Array.from({ length: 50 }, (_, i): Standing => ({ key_name: `K${i}`, answer: 'none', noDefault: true }))
     expect(keptText(many, [])).toBe(unfoundText(many.map(k => k.key_name)))
     expect(keptText(many, [])).toContain('K4 and 45 more.')
+    expect(unfoundText(['APIFY_API_TOKEN'])).toBe('') // the eBay line says it
+    expect(keptText(undefined, [], true)).toContain('or a single Global copy')
   })
 
   it('measures the request size in bytes', () => {
@@ -181,6 +183,14 @@ describe('what is said before a change', () => {
   const named = (id: string, over: Partial<NameRow> = {}): NameRow => ({ id, project_id: null, tier: 'global', environment: 'live', is_default: false, is_mcp_accessible: true, ...over })
   const mine = named('p', { project_id: 'x', tier: 'project', is_default: true })
   const del = (row: NameRow, rows: NameRow[], key_name = 'A') => deleteText({ ...row, name: 'n', key_name }, rows)
+
+  it('does not say a delete breaks requests that agent access already refuses', () => {
+    for (const row of [named('g', { is_mcp_accessible: false }), { ...mine, is_mcp_accessible: false }]) {
+      const text = del(row, [row])
+      expect(text).toMatch(/refused now\. After this, requests by key name only will find nothing\./)
+      expect(text).not.toMatch(/stop working/)
+    }
+  })
 
   it('says who answers after a delete, the fallback rows included', () => {
     expect(del(mine, [mine])).toMatch(/This is the default for A\. Requests by key name only will stop working\./)

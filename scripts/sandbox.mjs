@@ -48,6 +48,10 @@ export function prepareWorkdir(root, work = join(root, 'sandbox', 'work')) {
   return work
 }
 
+// Stop takes no lock, so it must not rewrite the folder under a running setup or start.
+export const stopWorkdir = (root, work = join(root, 'sandbox', 'work')) =>
+  existsSync(join(work, 'supabase', 'config.toml')) ? work : prepareWorkdir(root, work)
+
 // Made once and kept in the gitignored work folder. Losing them loses no data: setup writes the new ones to the env file.
 function apiSecrets(work) {
   const path = join(work, 'supabase', 'api-secrets.json')
@@ -408,7 +412,7 @@ async function main([command, ...args]) {
   checkPlace(root)
   if (command === 'stop') {
     checkDocker() // or a stack of the same name on another engine would be stopped instead
-    supabase(prepareWorkdir(root), ['stop'])
+    supabase(stopWorkdir(root), ['stop'])
     return console.log('The sandbox has stopped. Its data is kept.')
   }
   // Held until this process ends: a second setup or start of this folder is refused before it starts or chooses anything.

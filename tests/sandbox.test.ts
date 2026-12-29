@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
 import { createCipheriv, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { createAdminSupabaseClient } from '@/lib/supabase'
-import { readListFile } from '../scripts/sandbox.mjs'
+import { readListFile, stopWorkdir } from '../scripts/sandbox.mjs'
 import { assertSandboxStart, assertSandboxUrl, isLoopbackUrl } from '../scripts/lib/sandbox-guard.mjs'
 import {
   SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
@@ -317,5 +318,18 @@ describe('a failed isolation check', () => {
   it('says so if stopping fails as well', async () => {
     const stop = () => { throw new Error('no') }
     await expect(stopOnFailure(() => true, stop, failing)).rejects.toThrow(/failed too[^]*npm run sandbox:stop/)
+  })
+})
+
+describe('stop', () => {
+  it('leaves an existing work folder as it is, so a running setup is not read half-copied', () => {
+    const work = mkdtempSync(join(tmpdir(), 'mc-stop-'))
+    const migration = join(work, 'supabase', 'migrations', 'kept.sql')
+    mkdirSync(join(work, 'supabase', 'migrations'), { recursive: true })
+    writeFileSync(join(work, 'supabase', 'config.toml'), 'project_id = "x"\n')
+    writeFileSync(migration, '')
+    expect(stopWorkdir(join(work, 'no-such-repo'), work)).toBe(work)
+    expect(existsSync(migration)).toBe(true)
+    rmSync(work, { recursive: true, force: true })
   })
 })

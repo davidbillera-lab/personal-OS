@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { listVaultItems, listCredentials, listProjectNames, createVaultItem, revealCredential, updateCredential, deleteCredential, makeDefaultCredential, type VaultItemListItem, type CredentialListItem } from './actions'
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
@@ -139,7 +139,7 @@ const keysInScope = (credentials: CredentialListItem[], projectFilter: string, s
 
 // Stays mounted while hidden, so a change in flight and an open form survive the type filter.
 // Results go to `report`, at page level: the row they are about may be filtered out or gone.
-function CredentialsSection({ credentials, search, projects, projectFilter, hidden, onReload, report }: {
+function CredentialsSection({ credentials, search, projects, projectFilter, hidden, onReload, report, onForm }: {
   credentials: CredentialListItem[]
   search: string
   projects: { id: string; name: string }[]
@@ -147,6 +147,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   hidden: boolean
   onReload: () => Promise<void>
   report: Report
+  onForm: (open: OpenForm) => void // so a reload can say that the row being edited has gone
 }) {
   // Keyed by version too: after an import or replace, the old value must not stay on screen as if nothing was saved.
   // null: asked for, not answered yet. Dropping the entry is also what makes a late answer go nowhere.
@@ -181,6 +182,15 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   const stillCopied = keepOnly(copied, Object.keys(stillShown))
   if (stillCopied !== copied) setCopied(stillCopied)
 
+  // The edited row was deleted elsewhere: drop the typed value with its form. load() says so.
+  if (editingId !== null && !credentials.some(c => c.id === editingId)) {
+    setEditingId(null)
+    setEditValue('')
+    setEditNotes('')
+    setSaveError('')
+    setLabelConfirm(null)
+  }
+
   const unsaved = editingId !== null && draftChanged({ value: editValue, notes: editNotes, environment: editEnvironment, access: editAccess }, editOpened)
   const sameName = (key: string) => credentials.filter(c => c.key_name === key)
 
@@ -204,6 +214,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     if (unsaved && !confirm(DRAFT_LOST)) return
     setEditOpened({ value: '', notes: cred.notes ?? '', environment: cred.environment ?? '', access: cred.is_mcp_accessible })
     setEditingId(cred.id)
+    onForm({ id: cred.id, name: cred.name })
     setEditVersion(cred.updated_at)
     setEditAccess(cred.is_mcp_accessible)
     setEditValue('')
@@ -215,6 +226,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   }
 
   function cancelEdit() {
+    onForm(null)
     setEditingId(null)
     setEditValue('')
     setEditNotes('')
@@ -238,6 +250,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     }, confirmed))
     if (res.error) { setSaving(false); setSaveError(res.error); report('error', `${name}: ${res.error}`); return }
     if ('confirm' in res && res.confirm) { setSaving(false); setLabelConfirm({ for: labelKey, message: res.confirm }); return }
+    onForm(null) // the form is the one just saved: no other can be opened while saving
     setEditValue('')
     setEditingId(current => (current === id ? null : current))
     report('ok', `Saved ${name}.`)
@@ -466,7 +479,10 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   )
 }
 
+type OpenForm = { id: string; name: string } | null
+
 export default function VaultPage() {
+  const openForm = useRef<OpenForm>(null)
   const [items, setItems] = useState<VaultItemListItem[]>([])
   const [credentials, setCredentials] = useState<CredentialListItem[]>([])
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([])
@@ -495,6 +511,11 @@ export default function VaultPage() {
       setItems(data)
       setCredentials(creds)
       setProjects(projs)
+      const form = openForm.current
+      if (form && !creds.some(c => c.id === form.id)) {
+        openForm.current = null
+        report('warning', `${form.name}: this key is no longer there, so its edit form was closed. Nothing typed in it was saved.`)
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to load vault')
     } finally {
@@ -628,6 +649,7 @@ export default function VaultPage() {
         hidden={typeFilter !== 'all' && typeFilter !== 'credential'}
         onReload={load}
         report={report}
+        onForm={open => { openForm.current = open }}
       />
 
       {reports.length > 0 && (
