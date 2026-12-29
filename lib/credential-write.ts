@@ -7,8 +7,8 @@ import { encrypt, decrypt } from './crypto'
 import { CATEGORIES, suggestCategory, type Category } from './env-categories'
 import { fetchAllRows } from './paginate'
 import {
-  ENVIRONMENTS, MAX_NOTES, MAX_ROWS, isKeyName, tooBigToSend,
-  type Environment, type Place, type PreviewRow, type SaveCounts, type StoredVersion,
+  ENVIRONMENTS, MAX_NOTES, MAX_ROWS, isKeyName, needsSaying, standing, tooBigToSend,
+  type Environment, type NameRow, type PreviewRow, type SaveCounts, type Standing, type StoredVersion,
 } from './credential-rules'
 import type { Credential } from './types'
 import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
@@ -26,6 +26,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d(:?\d\d)?)$/
 const NAMES_PER_QUERY = 50 // keeps the .in() list well inside URL limits
 const META = 'id, key_name, environment, updated_at' // never the value
+const FOLLOW_UP_MS = 5000 // the save is already committed: a slow database must not hold its answer
 
 const READ_FAILED = 'Could not read the database. Nothing was changed.'
 const WRITE_FAILED = 'Could not save to the database. Nothing was changed.'
@@ -105,32 +106,34 @@ async function storedRows<T = Meta>(db: Db, project_id: string | null, names: st
   return all
 }
 
-type Default = Place & { id: string; key_name: string }
-
-// The name-only default of each name, in any project. At most one a name.
-async function defaultRows(db: Db, names: string[]): Promise<Map<string, Default>> {
-  const found = new Map<string, Default>()
-  for (const batch of batches(names)) {
-    const { data, error } = await db.from('credentials').select('id, key_name, project_id, tier, environment').in('key_name', batch).eq('is_default', true)
+// Every row that can answer a request by name only: the default, in any project, and the global ones.
+async function nameRows(db: Db, names: string[], signal?: AbortSignal): Promise<Map<string, NameRow[]>> {
+  const found = new Map<string, NameRow[]>()
+  const read = async (batch: string[], column: 'is_default' | 'tier', value: boolean | string) => {
+    let query = db.from('credentials').select('id, key_name, project_id, tier, environment, is_default, is_mcp_accessible').in('key_name', batch).eq(column, value)
+    if (signal) query = query.abortSignal(signal)
+    const { data, error } = await query
     if (error) throw new Error('read failed (credential defaults)')
-    for (const row of (data ?? []) as Default[]) found.set(row.key_name, row)
+    return (data ?? []) as (NameRow & { key_name: string })[]
   }
+  const reads = batches(names).flatMap(batch => [read(batch, 'is_default', true), read(batch, 'tier', 'global')])
+  // A global default comes back twice, which changes nothing: with a default, global rows are not counted.
+  for (const row of (await Promise.all(reads)).flat()) found.set(row.key_name, [...(found.get(row.key_name) ?? []), row])
   return found
 }
 
-const placeOf = ({ project_id, tier, environment }: Default): Place => ({ project_id, tier, environment })
+type SavedRow = { key_name: string; id: string }
 
-type Saved = { key_name: string; id: string }
-
-// The saved rows that requests by name only will not get: their name has a default, and it is another row.
-const passedOver = (saved: Saved[], defaults: Map<string, Default>) =>
-  saved.flatMap(({ key_name, id }) => {
-    const row = defaults.get(key_name)
-    return row && row.id !== id ? [{ key_name, ...placeOf(row) }] : []
-  })
-
-/** Asked after a save, so that it tells of the default as it is now. */
-export const keptFor = async (db: Db, saved: Saved[]) => passedOver(saved, await defaultRows(db, saved.map(r => r.key_name)))
+/** Asked after a save, so that it tells of the names as they are now. Never fails: the save is done. */
+export async function followUp(db: Db, saved: SavedRow[]): Promise<{ kept?: Standing[]; unchecked?: boolean }> {
+  try {
+    const rows = await nameRows(db, saved.map(r => r.key_name), AbortSignal.timeout(FOLLOW_UP_MS))
+    const kept = saved.map(({ key_name, id }) => standing(key_name, id, rows.get(key_name) ?? [])).filter(needsSaying)
+    return kept.length ? { kept } : {}
+  } catch {
+    return { unchecked: true }
+  }
+}
 
 // The category last saved for each name, in any project. The database picks it (migration 041): one row a name.
 async function rememberedCategories(db: Db, names: string[]): Promise<Map<string, Category>> {
@@ -151,21 +154,25 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
   if ('error' in target) return target
   const names = parseNames((input as Record<string, unknown>).key_names)
   if (!Array.isArray(names)) return names
-  const missing = await projectExists(db, target.project_id)
+  const [missing, stored, remembered, answering] = await Promise.all([
+    projectExists(db, target.project_id),
+    storedRows<Meta & { category: string | null }>(db, target.project_id, names, `${META}, category`),
+    rememberedCategories(db, names),
+    nameRows(db, names),
+  ])
   if (missing) return missing
-
-  const stored = await storedRows<Meta & { category: string | null }>(db, target.project_id, names, `${META}, category`)
-  const remembered = await rememberedCategories(db, names)
-  const defaults = await defaultRows(db, names)
+  const tier = target.project_id ? 'project' as const : 'global' as const
   return {
     rows: names.map(key_name => {
       const mine = stored.filter(r => r.key_name === key_name)
       const own = mine.find(r => r.environment === target.environment)
       const others = mine.filter(r => r.environment !== target.environment).map(r => r.environment)
+      const rows = answering.get(key_name) ?? []
       // A second copy in the slot makes a lookup without an environment ambiguous; a global default still answers the bare name.
-      const choose = own || !others.length ? undefined : target.project_id ? 'project' as const : defaults.has(key_name) ? 'global' as const : 'global_no_default' as const
-      const other = defaults.get(key_name)
-      const kept = other && other.id !== own?.id ? placeOf(other) : undefined
+      const choose = own || !others.length ? undefined : target.project_id ? 'project' as const : rows.some(r => r.is_default) ? 'global' as const : 'global_no_default' as const
+      // The names as they will be once this row is saved.
+      const added = { id: '', ...target, tier, is_default: false, is_mcp_accessible: false }
+      const after = standing(key_name, own?.id ?? '', own ? rows : [...rows, added])
       return {
         key_name,
         status: own ? 'existing' as const : 'new' as const,
@@ -174,7 +181,7 @@ export async function previewCredentials(db: Db, input: unknown): Promise<{ rows
         others,
         stored: versionOf(own),
         ...(choose ? { choose } : {}),
-        ...(kept ? { kept } : {}),
+        ...(needsSaying(after) ? { standing: after } : {}),
       }
     }),
   }
@@ -221,7 +228,7 @@ async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'impo
   const updates: Partial<Credential>[] = []
   const checks: StoredVersion[] = []
   const written: Written[] = []
-  const newValues: Saved[] = [] // added, or replaced with another value
+  const newValues: SavedRow[] = [] // added, or replaced with another value
   for (const row of rows) {
     const old = match.get(row.key_name)
     const category = row.category ?? old?.category ?? remembered.get(row.key_name) ?? suggestCategory(row.key_name)
@@ -248,9 +255,7 @@ async function plan(db: Db, target: Target, rows: WriteRow[], via: 'add' | 'impo
     if (!sameValue) newValues.push({ key_name: row.key_name, id: old.id })
     updates.push({ ...row.stored!, value: sameValue ? old.value : encrypt(row.value), category, notes: row.notes ?? old.notes })
   }
-  // Read before the write too: it is what gets said if the database cannot be asked again afterwards.
-  const defaults = await defaultRows(db, newValues.map(r => r.key_name))
-  return { counts, inserts, updates, checks, written, newValues, defaults }
+  return { counts, inserts, updates, checks, written, newValues }
 }
 
 // All or nothing: one database function, one transaction.
@@ -274,7 +279,7 @@ export async function writeCredentials(
     return { error: READ_FAILED }
   }
   if ('error' in planned) return planned as Failure
-  const { counts, inserts, updates, checks, written, newValues, defaults } = planned
+  const { counts, inserts, updates, checks, written, newValues } = planned
   if (!written.length) return counts
 
   const { error } = await db.rpc('save_credentials', { p_inserts: inserts, p_updates: updates, p_checks: checks })
@@ -289,11 +294,12 @@ export async function writeCredentials(
   // Without a code the database never replied, and it may have saved first.
   if (error) return { error: error.code ? WRITE_FAILED : UNCONFIRMED }
 
-  const kept = await keptFor(db, newValues).catch(() => passedOver(newValues, defaults))
-  if (kept.length) counts.kept = kept
-  const logged = await writeLog(db, written.map(w =>
-    logEntry(w.action, by.actor, { ...w, project_id: target.project_id, environment: target.environment })))
-  return logged ? counts : { ...counts, logFailed: true }
+  const [after, logged] = await Promise.all([
+    followUp(db, newValues),
+    writeLog(db, written.map(w =>
+      logEntry(w.action, by.actor, { ...w, project_id: target.project_id, environment: target.environment }))),
+  ])
+  return { ...counts, ...after, ...(logged ? {} : { logFailed: true }) }
 }
 
 export type CredentialEdit = { value?: string; notes?: string | null; environment?: Environment | null; is_mcp_accessible?: boolean }

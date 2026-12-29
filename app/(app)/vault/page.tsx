@@ -6,7 +6,7 @@ import { listVaultItems, listCredentials, listProjectNames, createVaultItem, rev
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
 import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, SECRET_INPUT_PROPS, copyValue, deleteText, keptText, makeDefaultText, placeName, projectName, settle, valueToSend, type Environment, type Saved } from '@/lib/credential-rules'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, DRAFT_LOST, SECRET_INPUT_PROPS, copyValue, deleteText, draftChanged, keepOnly, keptText, landReveal, makeDefaultText, placeName, projectName, settle, standing, valueToSend, type Draft, type Environment, type Saved } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -149,12 +149,13 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   report: Report
 }) {
   // Keyed by version too: after an import or replace, the old value must not stay on screen as if nothing was saved.
-  const [revealed, setRevealed] = useState<Record<string, string>>({})
+  // null: asked for, not answered yet. Dropping the entry is also what makes a late answer go nowhere.
+  const [revealed, setRevealed] = useState<Record<string, string | null>>({})
   const version = (c: CredentialListItem) => `${c.id} ${c.updated_at}`
-  const [revealing, setRevealing] = useState<Record<string, boolean>>({})
   const [revealErrors, setRevealErrors] = useState<Record<string, { text: string; stale?: boolean }>>({}) // by version too
   const [copied, setCopied] = useState<Record<string, string>>({})
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [editOpened, setEditOpened] = useState<Draft>({ value: '', notes: '', environment: '', access: false })
   const [editVersion, setEditVersion] = useState('') // as the form was opened, so a later change is not overwritten
   const [editAccess, setEditAccess] = useState(false)
   // The server's warning about a label change, tied to the version and label it was given for.
@@ -173,24 +174,35 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
   const projectLabel = (c: CredentialListItem) => projectName(c, projects)
   const placeLabel = (c: CredentialListItem) => placeName(c, projects)
 
+  // Nothing stays in plain text once its row is off screen. Errors are kept apart and survive.
+  const onScreen = hidden ? [] : filtered.filter(c => c.id !== editingId).map(version)
+  const stillShown = keepOnly(revealed, onScreen)
+  if (stillShown !== revealed) setRevealed(stillShown)
+  const stillCopied = keepOnly(copied, Object.keys(stillShown))
+  if (stillCopied !== copied) setCopied(stillCopied)
+
+  const unsaved = editingId !== null && draftChanged({ value: editValue, notes: editNotes, environment: editEnvironment, access: editAccess }, editOpened)
+  const sameName = (key: string) => credentials.filter(c => c.key_name === key)
+
   async function handleReveal(cred: CredentialListItem) {
     const { id, updated_at } = cred
     const key = version(cred)
     const show = (text: string, stale?: boolean) => setRevealErrors(prev => ({ ...prev, [key]: { text, stale } }))
-    setRevealing(prev => ({ ...prev, [id]: true }))
+    setRevealed(prev => ({ ...prev, [key]: null }))
     show('')
     try {
       const res = await revealCredential(id, updated_at)
-      if (res.value) setRevealed(prev => ({ ...prev, [key]: res.value! }))
+      setRevealed(prev => landReveal(prev, key, res.value ?? null))
       if (res.error || res.warning) show(res.error ?? res.warning!, res.stale)
     } catch (err) {
       show(err instanceof Error ? err.message : 'Reveal failed')
-    } finally {
-      setRevealing(prev => ({ ...prev, [id]: false }))
+      setRevealed(prev => landReveal(prev, key, null))
     }
   }
 
   function startEdit(cred: CredentialListItem) {
+    if (unsaved && !confirm(DRAFT_LOST)) return
+    setEditOpened({ value: '', notes: cred.notes ?? '', environment: cred.environment ?? '', access: cred.is_mcp_accessible })
     setEditingId(cred.id)
     setEditVersion(cred.updated_at)
     setEditAccess(cred.is_mcp_accessible)
@@ -229,7 +241,8 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     setEditValue('')
     setEditingId(current => (current === id ? null : current))
     report('ok', `Saved ${name}.`)
-    if ('kept' in res && res.kept) report('warning', keptText(res.kept, projects))
+    const kept = keptText('kept' in res ? res.kept : undefined, projects, 'unchecked' in res && res.unchecked)
+    if (kept) report('warning', kept)
     if ('warning' in res && res.warning) report('warning', `${name}: ${res.warning}`)
     // The row buttons stay off until the new version is loaded, so no form opens on the old one.
     await onReload()
@@ -238,7 +251,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
 
   async function handleDelete(cred: CredentialListItem) {
     const { id, name, updated_at } = cred
-    if (!confirm(deleteText(cred))) return
+    if (!confirm(deleteText(cred, sameName(cred.key_name), projects))) return
     setDeleting(prev => ({ ...prev, [id]: true }))
     const res = await settle(() => deleteCredential(id, updated_at))
     if (res.error) report('error', `${name}: ${res.error}`)
@@ -252,17 +265,20 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
 
   async function handleMakeDefault(cred: CredentialListItem) {
     const current = credentials.find(c => c.key_name === cred.key_name && c.is_default)
-    if (!confirm(makeDefaultText(cred.key_name, placeLabel(cred), current ? placeLabel(current) : null, cred.is_mcp_accessible))) return
+    const now = standing(cred.key_name, cred.id, sameName(cred.key_name))
+    // The old default gets a new version, so a form opened on it could only be refused.
+    const closesForm = editingId !== null && (editingId === current?.id || editingId === cred.id)
+    const from = now.at ? placeName(now.at, projects) : null
+    if (!confirm(makeDefaultText(cred.key_name, placeLabel(cred), from, cred.is_mcp_accessible, closesForm && unsaved))) return
     setSaving(true)
     const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at, current?.id ?? null))
     if (res.error) report('error', `${cred.name}: ${res.error}`)
     else {
       report('ok', `${placeLabel(cred)} is now the default for ${cred.key_name}.`)
       if ('warning' in res && res.warning) report('warning', `${cred.name}: ${res.warning}`)
-      // The old default has a new version now, so a form opened on it could only be refused.
-      if (current && editingId === current.id) {
+      if (closesForm) {
         cancelEdit()
-        report('warning', `${current.name}: the edit form was closed without saving, because this change moved the default off that row. Press Edit to open it again.`)
+        if (unsaved) report('warning', `${current?.name ?? cred.name}: the edit form was closed without saving, because this change moved the default. Press Edit to open it again.`)
       }
       await onReload()
     }
@@ -296,7 +312,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
       {filtered.map(cred => (
         <div key={cred.id} className="rounded-xl border border-white/10 bg-white/3 px-4 py-3">
           {editingId === cred.id ? (
-            <div className="flex flex-col gap-2">
+            <fieldset disabled={saving} className="flex flex-col gap-2 min-w-0">
               <div className="flex items-center gap-2 mb-1">
                 <span className="text-sm font-medium text-white">{cred.name}</span>
                 <span className="text-xs text-gray-500 font-mono">{cred.key_name}</span>
@@ -337,22 +353,21 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
               {labelWarning && (
                 <div role="alert" className="flex flex-col items-start gap-2 text-xs text-amber-400">
                   <p>{labelWarning}. Nothing was saved.</p>
-                  <button type="button" disabled={saving} onClick={() => handleSave(cred, editEnvironment || undefined)} className="px-3 py-1.5 border border-amber-500/40 hover:border-amber-400 rounded disabled:opacity-40">
+                  <button type="button" onClick={() => handleSave(cred, editEnvironment || undefined)} className="px-3 py-1.5 border border-amber-500/40 hover:border-amber-400 rounded disabled:opacity-40">
                     Save with this label anyway
                   </button>
                 </div>
               )}
               <div className="flex gap-2 justify-end">
-                <button onClick={cancelEdit} disabled={saving} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded disabled:opacity-40">Cancel</button>
+                <button onClick={cancelEdit} className="text-xs text-gray-400 hover:text-white px-3 py-1.5 border border-white/10 rounded disabled:opacity-40">Cancel</button>
                 <button
                   onClick={() => handleSave(cred)}
-                  disabled={saving}
                   className="text-xs px-3 py-1.5 rounded disabled:opacity-40 text-white transition-colors bg-violet-600 hover:bg-violet-500"
                 >
                   {saving ? 'Saving…' : 'Save'}
                 </button>
               </div>
-            </div>
+            </fieldset>
           ) : (
             <div className="flex items-start justify-between gap-3">
               <div className="flex-1 min-w-0">
@@ -390,10 +405,18 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
                 )}
               </div>
               <div className="flex items-center gap-1 shrink-0">
+                {typeof revealed[version(cred)] === 'string' && (
+                  <button
+                    onClick={() => setRevealed(prev => landReveal(prev, version(cred), null))}
+                    className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors"
+                  >
+                    Hide
+                  </button>
+                )}
                 {revealed[version(cred)] && (
                   <button
                     onClick={async () => {
-                      const outcome = await copyValue(revealed[version(cred)])
+                      const outcome = await copyValue(revealed[version(cred)]!)
                       setCopied(prev => ({ ...prev, [version(cred)]: outcome }))
                     }}
                     title="Copies the exact value. Windows clipboard history (Win+V) keeps a copy."
@@ -405,10 +428,10 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
                 {!revealed[version(cred)] && (
                   <button
                     onClick={() => handleReveal(cred)}
-                    disabled={revealing[cred.id]}
+                    disabled={revealed[version(cred)] === null}
                     className="text-xs text-gray-500 hover:text-white border border-white/10 hover:border-white/30 rounded px-2 py-1 transition-colors disabled:opacity-40"
                   >
-                    {revealing[cred.id] ? '…' : 'Reveal'}
+                    {revealed[version(cred)] === null ? '…' : 'Reveal'}
                   </button>
                 )}
                 {!cred.is_default && (

@@ -5,7 +5,8 @@
 
 export type EnvWarningCode = 'duplicate' | 'dollar' | 'unterminated_quote' | 'cut_at_hash' | 'placeholder' | 'wrong_environment' | 'too_big'
 export type EnvWarning = { code: EnvWarningCode; message: string; untick: boolean }
-export type EnvEntry = { key: string; value: string; line: number; warnings: EnvWarning[] }
+// quoted: the value was wrapped in quotes, so it is what was meant, not a stray piece of a line.
+export type EnvEntry = { key: string; value: string; quoted: boolean; line: number; warnings: EnvWarning[] }
 export type EnvProblem = { line: number; reason: string }
 
 // cutAtHash: an unquoted value stopped at a `#` with no space before it.
@@ -206,7 +207,7 @@ export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProb
     if (isPlaceholder(v)) {
       warnings.push({ code: 'placeholder', message: 'Looks like a placeholder, not a real value', untick: true })
     }
-    entries.push({ key, value: v, line, warnings })
+    entries.push({ key, value: v, quoted: enclosed, line, warnings })
   }
 
   const problems = [...skipped, ...empty].sort((a, b) => a.line - b.line).slice(0, EXAMPLES)

@@ -13,6 +13,7 @@ const state = vi.hoisted(() => {
     filtered: [] as { columns: string; eq: Record<string, unknown> }[], // what each credentials read asked for
     oldRule: false, // the global UNIQUE (key_name) that stands until migration 042
     seq: 0,
+    slow: false, // reads that were given a time limit do not answer in time
     beforeRpc: null as null | (() => void), // another writer getting in between the read and the write
   }
 })
@@ -89,10 +90,12 @@ function query(table: string) {
   let one = false
   let asked: { columns: string; eq: Record<string, unknown> } | undefined
   let range: [number, number] = [0, 999] // PostgREST returns at most 1000 rows
+  let signal: AbortSignal | undefined
   const filters: ((r: Row) => boolean)[] = []
   const orders: [string, boolean][] = []
 
   function run() {
+    if (signal && state.slow) return { data: null, error: { message: 'aborted' } }
     const fail = state.fail[`${table}.${op}`]
     if (fail) return { data: null, error: fail }
     const rows = (state.tables[table] ??= [])
@@ -130,6 +133,7 @@ function query(table: string) {
     order: (c: string, o?: { ascending?: boolean }) => { orders.push([c, o?.ascending ?? true]); return q },
     range: (a: number, b: number) => { range = [a, b]; return q },
     single: () => { one = true; return q },
+    abortSignal: (s: AbortSignal) => { signal = s; return q },
     maybeSingle: () => { one = true; return q },
     then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(run()).then(resolve, reject),
   }
@@ -168,6 +172,8 @@ const V = { id: ROW_ID, updated_at: V0 }
 const save = (rows: ReturnType<typeof row>[], project_id: string | null = PROJECT) =>
   saveEnvImport({ project_id, environment: 'development', rows })
 const creds = () => state.tables.credentials
+// A new project copy of a name with no default and no global row.
+const unfoundNew = (key_name: string) => [{ key_name, answer: 'none', noDefault: true }]
 const single = (over: Partial<Parameters<typeof saveCredential>[0]> = {}) => saveCredential({
   project_id: PROJECT, environment: 'development', key_name: 'API_KEY', value: 'new-value', category: null, notes: '', replace: null, ...over,
 })
@@ -182,6 +188,7 @@ beforeEach(() => {
   state.filtered = []
   state.oldRule = false
   state.beforeRpc = null
+  state.slow = false
 })
 
 describe('owner gate', () => {
@@ -301,7 +308,7 @@ describe('save', () => {
     creds().push(stored(), stored({ id: OTHER_ID, key_name: 'SAME', value: encrypt('v1'), is_default: false }))
     const before = { ...creds()[1] }
     const result = await save([row('API_KEY', 'v2', true), row('SAME', 'v1', { id: OTHER_ID, updated_at: V0 }), row('NEW_KEY')])
-    expect(result).toEqual({ added: 1, updated: 1, unchanged: 1 })
+    expect(result).toEqual({ added: 1, updated: 1, unchanged: 1, kept: unfoundNew('NEW_KEY') })
 
     const updated = creds().find(r => r.key_name === 'API_KEY')!
     expect(updated).toMatchObject({
@@ -370,7 +377,7 @@ describe('save', () => {
     })
 
     it('adds and replaces as usual', async () => {
-      expect(await save([row('NEW_KEY'), row('API_KEY', 'v2', true)])).toEqual({ added: 1, updated: 1, unchanged: 0 })
+      expect(await save([row('NEW_KEY'), row('API_KEY', 'v2', true)])).toEqual({ added: 1, updated: 1, unchanged: 0, kept: unfoundNew('NEW_KEY') })
     })
 
     it('refuses a second copy of a name cleanly, saves nothing and offers no replace', async () => {
@@ -401,17 +408,17 @@ describe('save', () => {
 
   it('replaces a stored value it cannot decrypt', async () => {
     creds().push(stored({ value: 'not-ciphertext' }))
-    expect(await save([row('API_KEY', 'v2', true), row('NEW_KEY')])).toEqual({ added: 1, updated: 1, unchanged: 0 })
+    expect(await save([row('API_KEY', 'v2', true), row('NEW_KEY')])).toEqual({ added: 1, updated: 1, unchanged: 0, kept: unfoundNew('NEW_KEY') })
   })
 
   it('a failed log entry is said, never a failure, and logged as fixed text', async () => {
     const logs: unknown[] = []
     const spy = vi.spyOn(console, 'error').mockImplementation((...args) => { logs.push(args) })
     state.fail['credential_access_log.insert'] = { message: CANARY }
-    expect(await save([row('A')])).toEqual({ added: 1, updated: 0, unchanged: 0, logFailed: true })
-    expect(await single({ key_name: 'B' })).toEqual({ result: 'added', logFailed: true })
+    expect(await save([row('A')])).toEqual({ added: 1, updated: 0, unchanged: 0, logFailed: true, kept: unfoundNew('A') })
+    expect(await single({ key_name: 'B' })).toEqual({ result: 'added', logFailed: true, kept: unfoundNew('B') })
     creds().push(stored())
-    const note = (done: string) => ({ warning: `${done}, but the activity log entry failed.` })
+    const note = (done: string) => ({ warning: `${done}, but the activity log entry could not be confirmed.` })
     expect(await revealCredential(ROW_ID, V0)).toEqual({ value: 'old-value', ...note('Shown') })
     expect(await makeDefaultCredential(ROW_ID, V0, ROW_ID)).toEqual(note('Default changed'))
     expect(await updateCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string, { notes: 'n' })).toEqual(note('Saved'))
@@ -601,22 +608,24 @@ describe('editing a stored credential', () => {
     expect(await choose(PROJECT, ['MINE', 'GLOBAL'])).toEqual(['project', undefined])
   })
 
+  const fromGlobal = { key_name: 'API_KEY', answer: 'other', noDefault: false, at: { project_id: null, tier: 'global', environment: null }, off: false }
+
   it('says where the default stays, before and after adding a copy, for a project target too', async () => {
     creds().splice(0, Infinity, stored({ id: OTHER_ID, tier: 'global', project_id: null, environment: null }))
-    const kept = { project_id: null, tier: 'global', environment: null }
+    const unfound = { key_name: 'BRAND_NEW', answer: 'none', noDefault: true }
     const preview = await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY', 'BRAND_NEW'] })
-    expect(preview.rows?.map(r => r.kept)).toEqual([kept, undefined])
-    expect(await save([row('API_KEY'), row('BRAND_NEW')])).toEqual({ added: 2, updated: 0, unchanged: 0, kept: [{ key_name: 'API_KEY', ...kept }] })
-    expect(await single({ environment: 'live' })).toEqual({ result: 'added', kept: [{ key_name: 'API_KEY', ...kept }] })
+    expect(preview.rows?.map(r => r.standing)).toEqual([fromGlobal, unfound])
+    expect(await save([row('API_KEY'), row('BRAND_NEW')])).toEqual({ added: 2, updated: 0, unchanged: 0, kept: [fromGlobal, unfound] })
+    expect(await single({ environment: 'live' })).toEqual({ result: 'added', kept: [fromGlobal] })
   })
 
   it('says so for a changed value on a row that is not the default, however it was saved', async () => {
-    const kept = [{ key_name: 'API_KEY', project_id: null, tier: 'global', environment: null }]
+    const kept = [fromGlobal]
     const reset = () => creds().splice(0, Infinity,
       stored({ id: OTHER_ID, tier: 'global', project_id: null, environment: null }), stored({ is_default: false }))
     reset()
     expect((await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY'] })).rows?.[0])
-      .toMatchObject({ status: 'existing', kept: { project_id: null } })
+      .toMatchObject({ status: 'existing', standing: fromGlobal })
     expect(await save([row('API_KEY', 'another', true)])).toEqual({ added: 0, updated: 1, unchanged: 0, kept })
     reset()
     expect(await single({ replace: V })).toEqual({ result: 'updated', kept })
@@ -629,9 +638,28 @@ describe('editing a stored credential', () => {
     expect(await single({ value: 'old-value', notes: 'n', replace: V })).toEqual({ result: 'updated' })
     reset()
     expect(await updateCredential(OTHER_ID, V0, { value: 'another' })).toEqual({})
-    // The default gone by the time of the save: nothing to say.
-    creds().splice(0, Infinity, stored({ is_default: false }))
-    expect(await single({ replace: V })).toEqual({ result: 'updated' })
+  })
+
+  it('knows the lone global row and the missing eBay default', async () => {
+    const key_name = 'APIFY_API_TOKEN'
+    const nothing = { key_name, answer: 'this', noDefault: true }
+    const preview = await previewEnvImport({ project_id: null, environment: 'live', key_names: [key_name, 'PLAIN'] })
+    expect(preview.rows?.map(r => r.standing)).toEqual([nothing, undefined])
+    expect(await save([row(key_name), row('PLAIN')], null)).toMatchObject({ kept: [nothing] })
+    const added = creds().find(r => r.key_name === key_name)!
+    expect(await updateCredential(added.id as string, added.updated_at as string, { value: 'another' })).toEqual({ kept: [nothing] })
+  })
+
+  it('a slow or failed lookup after the save is reported as unchecked, never as a failed save or an old answer', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    creds().splice(0, Infinity, stored({ id: OTHER_ID, tier: 'global', project_id: null, environment: null }), stored({ is_default: false }))
+    state.slow = true
+    expect(await save([row('API_KEY', 'v2', true)])).toEqual({ added: 0, updated: 1, unchanged: 0, unchecked: true, logFailed: true })
+    const version = () => creds().find(r => r.id === ROW_ID)!.updated_at as string
+    expect(await updateCredential(ROW_ID, version(), { value: 'v3' })).toEqual({ unchecked: true, warning: 'Saved, but the activity log entry could not be confirmed.' })
+    expect(await single({ replace: { id: ROW_ID, updated_at: version() } })).toEqual({ result: 'updated', unchecked: true, logFailed: true })
+    expect(timeout).toHaveBeenCalledWith(5000)
+    timeout.mockRestore()
   })
 
   // The edit form used to await the action with no catch: a rejection left "Saving…" and no message.

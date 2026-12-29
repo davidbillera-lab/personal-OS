@@ -3,7 +3,7 @@ import { parseEnv } from '../lib/env-parse'
 import {
   buildCandidates, buildImportRows, isKeyName, keptText, noteText, resultText,toSaveRows, tooBigToSend,
   copyValue, dropFlight, landFlight, newFlight, startFlight, valueToSend,
-  deleteText, makeDefaultText, mergeRefresh, selectAllNew, tickRow,MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
+  deleteText, draftChanged, keepOnly, landReveal, makeDefaultText, mergeRefresh, standing, unfoundText, type NameRow, type Standing, selectAllNew, tickRow,MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
 } from '../lib/credential-rules'
 import { valueProblem } from '../scripts/lib/credential-rules.mjs'
 
@@ -26,6 +26,12 @@ describe('import screen rules', () => {
     expect(problems.map(p => p.line)).toEqual([2, 3])
     expect(JSON.stringify(problems)).not.toContain('MIIE')
     expect(JSON.stringify(problems)).not.toContain('abc123')
+  })
+
+  it('keeps a quoted value made of = signs, and still refuses an unquoted one', () => {
+    const { candidates, problems } = buildCandidates(parseEnv('FIELD_SEPARATOR="="\nSTRAY==\n'), 'live')
+    expect(candidates.map(c => [c.key, c.value])).toEqual([['FIELD_SEPARATOR', '=']])
+    expect(problems.map(p => p.line)).toEqual([2])
   })
 
   it('skips a value of only spaces instead of letting it fail the whole batch', () => {
@@ -52,19 +58,26 @@ describe('import screen rules', () => {
     expect(noteText({ status: 'existing', others: ['live'] }, 'development')).toBe('')
     expect(noteText({ status: 'new', others: ['live'], choose: 'project' }, 'development')).toMatch(/This adds a Development copy\. Agents that name this project .* asked to choose one\.$/)
     expect(resultText({ added: 12, updated: 2, unchanged: 1 })).toBe('12 added, 2 updated, 1 unchanged')
+  })
 
-    const kept = { project_id: null, tier: 'global' as const, environment: null }
-    expect(noteText({ status: 'new', others: [null], kept, key_name: 'APIFY_API_TOKEN' }, 'live')).toBe(
-      'An unlabeled copy is already stored. This adds a Live copy; requests by key name only and eBay comps still go to the stored default (Global, unlabeled), not this one, until you edit that row or use Make default.')
-    const elsewhere = { project_id: 'p', tier: 'project' as const, environment: 'live' as const }
-    expect(noteText({ status: 'new', others: [], kept: elsewhere, key_name: 'A' }, 'development', [{ id: 'p', name: 'Shop' }])).toBe(
-      'This adds a Development copy; requests by key name only still go to the stored default (Shop, Live), not this one, until you edit that row or use Make default.')
-    expect(noteText({ status: 'existing', others: [], kept, key_name: 'A' }, 'live')).toBe(
-      'This row is not the default. If you replace its value, requests by key name only still go to the stored default (Global, unlabeled), not this one, until you edit that row or use Make default.')
+  it('words who answers a name, before and after a save', () => {
+    const at = { project_id: null, tier: 'global' as const, environment: null }
+    const other = (key_name: string, over: Partial<Standing> = {}): Standing => ({ key_name, answer: 'other', noDefault: false, at, off: false, ...over })
+    expect(noteText({ status: 'new', others: [null], standing: other('APIFY_API_TOKEN') }, 'live')).toBe(
+      'An unlabeled copy is already stored. This adds a Live copy; requests by key name only and eBay comps still select the stored default (Global, unlabeled), not this one, until you edit that row or use Make default.')
+    expect(noteText({ status: 'existing', others: [], standing: other('A', { noDefault: true, off: true }) }, 'live')).toBe(
+      'This row is not the default. If you replace its value, requests by key name only still select the only global row (Global, unlabeled, agent access off), not this one, until you edit that row or use Make default.')
+    const noKey: Standing = { key_name: 'APIFY_API_TOKEN', answer: 'this', noDefault: true }
+    expect(noteText({ status: 'new', others: [], standing: noKey }, 'live')).toBe('eBay comps has no key to use until you press Make default on a row.')
     expect(noteText({ status: 'existing', others: ['live'] }, 'live')).toBe('')
+
     expect(keptText(undefined, [])).toBe('')
-    expect(keptText([{ key_name: 'APIFY_API_TOKEN', ...kept }], [])).toContain('for APIFY_API_TOKEN (Global, unlabeled; eBay comps too).')
-    expect(keptText(Array.from({ length: 7 }, (_, i) => ({ key_name: `K${i}`, ...kept })), [])).toContain('K4 (Global, unlabeled) and 2 more.')
+    expect(keptText(undefined, [], true)).toMatch(/could not be checked/)
+    expect(keptText([other('A', { off: true })], [])).toContain('for A (stored default: Global, unlabeled; agent access is off there).')
+    expect(keptText([noKey], [])).toBe('eBay comps has no key to use for APIFY_API_TOKEN until you press Make default on a row.')
+    const many = Array.from({ length: 50 }, (_, i): Standing => ({ key_name: `K${i}`, answer: 'none', noDefault: true }))
+    expect(keptText(many, [])).toBe(unfoundText(many.map(k => k.key_name)))
+    expect(keptText(many, [])).toContain('K4 and 45 more.')
   })
 
   it('measures the request size in bytes', () => {
@@ -160,13 +173,41 @@ describe('requests in flight', () => {
 describe('what is said before a change', () => {
   it('names what changes for agents, refused access and eBay', () => {
     const text = makeDefaultText('APIFY_API_TOKEN', 'Global, Live', 'Alpha, unlabeled', false)
-    for (const part of [/will get the Global, Live value instead of the Alpha, unlabeled one/, /refused until you turn it on/, /eBay comps will use this value too, within 5 minutes\./]) expect(text).toMatch(part)
-    expect(makeDefaultText('OTHER', 'Global, Live', null, true)).not.toMatch(/instead|refused|eBay/)
+    for (const part of [/will select the Global, Live value instead of the Alpha, unlabeled one/, /refused until you turn it on/, /eBay comps will use this value too, within 5 minutes\./]) expect(text).toMatch(part)
+    expect(makeDefaultText('OTHER', 'Global, Live', null, true)).not.toMatch(/instead|refused|eBay|unsaved/)
+    expect(makeDefaultText('OTHER', 'Global, Live', null, true, true)).toMatch(/unsaved changes .* will be lost/)
   })
 
-  it('says what stops working when a default is deleted', () => {
-    const row = { name: 'n', key_name: 'EBAY_COMPS_SERVICE_TOKEN', is_default: true }
-    expect(deleteText(row)).toMatch(/by name only will stop working[\s\S]*eBay comps stops within 5 minutes and stays stopped until you use Make default on another row\. Nothing else fills it\./)
-    expect(deleteText({ ...row, is_default: false })).toBe('Delete "n"? This cannot be undone.')
+  const named = (id: string, over: Partial<NameRow> = {}): NameRow => ({ id, project_id: null, tier: 'global', environment: 'live', is_default: false, is_mcp_accessible: true, ...over })
+  const mine = named('p', { project_id: 'x', tier: 'project', is_default: true })
+  const del = (row: NameRow, rows: NameRow[], key_name = 'A') => deleteText({ ...row, name: 'n', key_name }, rows)
+
+  it('says who answers after a delete, the fallback rows included', () => {
+    expect(del(mine, [mine])).toMatch(/This is the default for A\. Requests by key name only will stop working\./)
+    expect(del(mine, [mine, named('g', { is_mcp_accessible: false })])).toMatch(/will then select the Global, Live value, where agent access is off/)
+    expect(del(mine, [mine, named('g'), named('h')])).toMatch(/refused until they name an environment/)
+    expect(del(named('g'), [named('g')])).toMatch(/only global copy[\s\S]*will stop working/)
+    expect(del(named('g'), [named('g'), named('h', { environment: 'development' })])).toMatch(/refused now\. After this they will select the Global, Development value\./)
+    expect(del(named('g'), [named('g'), mine])).toBe('Delete "n"? This cannot be undone.')
+    expect(del(mine, [mine], 'EBAY_COMPS_SERVICE_TOKEN')).toMatch(/eBay comps stops within 5 minutes and stays stopped until you use Make default on another row\. Nothing else fills it\./)
+    expect(standing('A', 'g', [named('g')])).toMatchObject({ answer: 'this', noDefault: true })
+  })
+})
+
+describe('drafts and revealed values', () => {
+  it('counts a form as unsaved only when something in it changed', () => {
+    const opened = { value: '', notes: 'n', environment: 'live' as const, access: false }
+    expect(draftChanged({ ...opened }, opened)).toBe(false)
+    for (const change of [{ value: 'x' }, { notes: '' }, { environment: '' as const }, { access: true }]) expect(draftChanged({ ...opened, ...change }, opened)).toBe(true)
+  })
+
+  it('drops values that are off screen, and an answer nobody waits for', () => {
+    const held = { a: 'one', b: null }
+    expect(keepOnly(held, ['a', 'b', 'c'])).toBe(held)
+    expect(keepOnly(held, ['b'])).toEqual({ b: null })
+    expect(keepOnly(held, [])).toEqual({})
+    expect(landReveal(held, 'b', 'two')).toEqual({ a: 'one', b: 'two' })
+    expect(landReveal(keepOnly(held, ['a']), 'b', 'two')).toEqual({ a: 'one' })
+    expect(landReveal(held, 'a', null)).toEqual({ b: null })
   })
 })

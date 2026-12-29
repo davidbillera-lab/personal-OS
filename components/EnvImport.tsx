@@ -10,7 +10,7 @@ import { CATEGORIES, suggestCategory, type Category } from '@/lib/env-categories
 import {
   ENVIRONMENTS, ENVIRONMENT_LABELS, KEY_NAME_LIMITS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
   buildCandidates, buildImportRows, byteLength, dropFlight, isKeyName, keptText, landFlight, mergeRefresh, newFlight, resultText,
-  noteText, selectAllNew, settle, startFlight, tickRow, tooBigToSend, toSaveRows, valueToSend,
+  noteText, selectAllNew, settle, startFlight, tickRow, tooBigToSend, toSaveRows, unfoundText, valueToSend,
   type Environment, type ImportRow, type PreviewRow, type Saved, type StoredVersion,
 } from '@/lib/credential-rules'
 
@@ -90,7 +90,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   const [problemCount, setProblemCount] = useState(0)
   const [busy, setBusy] = useState<'preview' | 'save' | null>(null)
   const [error, setError] = useState('')
-  const [result, setResult] = useState('')
+  const [result, setResult] = useState<Saved | null>(null)
   const dialogRef = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const flight = useRef(newFlight()) // its counters are bumped to drop answers that arrive too late
@@ -198,16 +198,21 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     if (res.error !== undefined || !('added' in res)) { setError(res.error ?? 'Could not save.'); return }
     clearSecrets()
     const counts = resultText({ added: res.added ?? 0, updated: res.updated ?? 0, unchanged: res.unchanged ?? 0 })
-    const warning = 'logFailed' in res && res.logFailed ? `Saved, ${LOG_FAILED_NOTE}` : ''
-    setResult(warning ? `${counts}. ${warning}` : counts)
+    const saved = {
+      ok: `Import: ${counts}.`,
+      warning: 'logFailed' in res && res.logFailed ? `Saved, ${LOG_FAILED_NOTE}` : '',
+      kept: keptText('kept' in res ? res.kept : undefined, projects, 'unchecked' in res && res.unchecked),
+    }
+    setResult(saved)
     setStep('done')
-    onImported({ ok: `Import: ${counts}.`, warning, kept: keptText('kept' in res ? res.kept : undefined, projects) })
+    onImported(saved)
   }
 
   const update = (key: string, change: Partial<ImportRow>) => setRows(prev => prev.map(r => (r.key === key ? { ...r, ...change } : r)))
   const selectNone = () => setRows(prev => prev.map(r => ({ ...r, ticked: false })))
   const ticked = rows.filter(r => r.ticked).length
   const changed = rows.filter(r => r.changed).length
+  const unfound = unfoundText(rows.filter(r => r.ticked && r.unfound).map(r => r.key))
   const projectName = scope === 'global' ? 'Global' : projects.find(p => p.id === scope)?.name ?? ''
 
   return (
@@ -257,6 +262,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
               <button type="button" onClick={preview} className="text-violet-300 hover:text-violet-200">Refresh preview</button>
             </div>
             {changed > 0 && <p role="status" className="text-xs text-amber-400">{changed === 1 ? 'One key has' : `${changed} keys have`} changed since the last preview and {changed === 1 ? 'was' : 'were'} unticked.</p>}
+            {unfound && <p className="text-xs text-gray-400">{unfound}</p>}
             <ul className="flex flex-col gap-2">
               {rows.map(row => (
                 <li key={row.key} className="rounded-lg border border-white/10 px-3 py-2">
@@ -289,7 +295,13 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
           </fieldset>
         )}
 
-        {step === 'done' && <p role="status" className="text-sm text-green-300">{result}</p>}
+        {step === 'done' && result && (
+          <div role="status" className="flex flex-col gap-2 text-sm">
+            <p className="text-green-300">{result.ok}</p>
+            {result.kept && <p className="text-amber-400">{result.kept}</p>}
+            {result.warning && <p className="text-amber-400">{result.warning}</p>}
+          </div>
+        )}
 
         {problems.length > 0 && (
           <div className="mt-3 text-xs text-gray-400">
@@ -346,7 +358,9 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
   const validName = isKeyName(name)
   const target = `${name}|${scope}|${environment}`
   const found = lookup?.for === target ? lookup.row : null
-  const note = found && environment ? noteText(found, environment, projects) : ''
+  const note = found && environment
+    ? [noteText(found, environment, projects), found.standing?.answer === 'none' ? unfoundText([name]) : ''].filter(Boolean).join(' ')
+    : ''
   const confirmed = confirm?.for === target ? confirm.stored : null
 
   // Looks up the category last used for this name, and whether it is already stored.
@@ -386,7 +400,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     setConfirm(null)
     if ('result' in res && res.result === 'unchanged') { setMessage('Already stored with the same value. Nothing changed.'); return }
     // Closes and reloads at once; the page keeps the result and any warning.
-    onSaved({ ok: `Saved ${name}.`, warning: 'logFailed' in res && res.logFailed ? `${name}: Saved, ${LOG_FAILED_NOTE}` : '', kept: keptText('kept' in res ? res.kept : undefined, projects) })
+    onSaved({ ok: `Saved ${name}.`, warning: 'logFailed' in res && res.logFailed ? `${name}: Saved, ${LOG_FAILED_NOTE}` : '', kept: keptText('kept' in res ? res.kept : undefined, projects, 'unchecked' in res && res.unchecked) })
   }
 
   const ready = validName && value.trim() !== '' && scope !== '' && environment !== ''

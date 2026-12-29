@@ -35,11 +35,19 @@ export type StoredVersion = { id: string; updated_at: string }
 // choose: who will be asked for development or live once this copy is added (lookup rule in credential-lookup.mjs).
 export type Choose = 'project' | 'global' | 'global_no_default'
 export type Place = { project_id: string | null; tier: CredentialTier; environment: Environment | null }
-// kept: where the name's default is, when it is not the row this would write.
-export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null; choose?: Choose; kept?: Place }
-// A saved value that requests by name only will not get, and where the default they get is.
-export type Kept = Place & { key_name: string }
-export type SaveCounts = { added: number; updated: number; unchanged: number; logFailed?: boolean; kept?: Kept[] }
+// standing: what requests by name only will select once this row is saved, when that needs saying.
+export type PreviewRow = { key_name: string; status: 'new' | 'existing'; category: Category; others: (Environment | null)[]; stored: StoredVersion | null; choose?: Choose; standing?: Standing }
+export type NameRow = Place & { id: string; is_default: boolean; is_mcp_accessible: boolean }
+// Who answers a request by name only, seen from one row (lookup rule in credential-lookup.mjs): the default,
+// else the only global row. 'choose': several global rows, so it is refused. 'none': nothing is found.
+export type Standing = {
+  key_name: string
+  answer: 'this' | 'other' | 'choose' | 'none'
+  noDefault: boolean // eBay comps reads the default only, so for its names this means no key at all
+  at?: Place // the other row that answers
+  off?: boolean // agent access is off on it
+}
+export type SaveCounts = { added: number; updated: number; unchanged: number; logFailed?: boolean; kept?: Standing[]; unchecked?: boolean }
 // What a saved change says at page level, where no filter or closed dialog can hide it.
 export type Saved = { ok: string; warning: string; kept?: string }
 
@@ -51,35 +59,99 @@ export const projectName = (place: Pick<Place, 'project_id' | 'tier'>, projects:
 export const placeName = (place: Place, projects: ProjectName[]) =>
   `${projectName(place, projects)}, ${place.environment ? ENVIRONMENT_LABELS[place.environment] : 'unlabeled'}`
 
-const NAMED_KEPT = 5
+const isEbay = (key: string) => EBAY_COMPS_KEYS.includes(key)
 
-// The page-level line after a value was added or changed on a row that is not its name's default.
-export function keptText(kept: Kept[] | undefined, projects: ProjectName[]): string {
-  if (!kept?.length) return ''
-  const named = kept.slice(0, NAMED_KEPT).map(k => `${k.key_name} (${placeName(k, projects)}${EBAY_COMPS_KEYS.includes(k.key_name) ? '; eBay comps too' : ''})`)
-  const more = kept.length > NAMED_KEPT ? ` and ${kept.length - NAMED_KEPT} more` : ''
-  return `Requests by key name only still go to the stored default, not the value just saved, for ${named.join(', ')}${more}. Edit that row or use Make default to change that.`
+/** `rows`: the rows of this name; the default and the global ones are enough. */
+export function standing(key_name: string, id: string, rows: NameRow[]): Standing {
+  const chosen = rows.find(r => r.is_default)
+  const global = rows.filter(r => r.tier === 'global')
+  const noDefault = !chosen
+  const row = chosen ?? (global.length === 1 ? global[0] : undefined)
+  if (!row) return { key_name, noDefault, answer: global.length ? 'choose' : 'none' }
+  if (row.id === id) return { key_name, noDefault, answer: 'this' }
+  const { project_id, tier, environment } = row
+  return { key_name, noDefault, answer: 'other', at: { project_id, tier, environment }, off: !row.is_mcp_accessible }
 }
 
-export const LOG_FAILED_NOTE = 'but the activity log entry failed.'
+export const needsSaying = (s: Standing) => s.answer !== 'this' || (s.noDefault && isEbay(s.key_name))
 
-// Said before moving the name-only default. `from` is where the current default lives, if there is one.
-export function makeDefaultText(key: string, to: string, from: string | null, agentsCanRead: boolean): string {
+const NAMED_KEPT = 5
+const listed = (items: string[], between = ', ') =>
+  `${items.slice(0, NAMED_KEPT).join(between)}${items.length > NAMED_KEPT ? ` and ${items.length - NAMED_KEPT} more` : ''}`
+
+// One line however many keys there are.
+export const unfoundText = (names: string[]) =>
+  names.length ? `Not found by key name alone, so a request has to name the project: ${listed(names)}. Use Make default on a row to change that.` : ''
+
+// The page-level lines after values were added or changed. `unchecked`: the database could not be asked.
+export function keptText(kept: Standing[] | undefined, projects: ProjectName[], unchecked?: boolean): string {
+  if (unchecked) return 'Saved, but who now gets these values by key name only could not be checked. Look for the Default badge in the Vault.'
+  if (!kept?.length) return ''
+  const other = kept.filter(k => k.answer === 'other').map(k =>
+    `${k.key_name} (${k.noDefault ? 'the only global row' : 'stored default'}: ${placeName(k.at!, projects)}${k.off ? '; agent access is off there' : ''}${!k.noDefault && isEbay(k.key_name) ? '; eBay comps too' : ''})`)
+  const choose = kept.filter(k => k.answer === 'choose').map(k => k.key_name)
+  const unfound = kept.filter(k => k.answer === 'none' && !isEbay(k.key_name)).map(k => k.key_name)
+  const ebay = kept.filter(k => k.noDefault && isEbay(k.key_name)).map(k => k.key_name)
+  return [
+    other.length ? `Requests by key name only still select another row, not the value just saved, for ${listed(other)}. Edit that row or use Make default to change that.` : '',
+    choose.length ? `Requests by key name only are refused until they name an environment, for ${listed(choose)}. Use Make default to change that.` : '',
+    unfoundText(unfound),
+    ebay.length ? `eBay comps has no key to use for ${ebay.join(' and ')} until you press Make default on a row.` : '',
+  ].filter(Boolean).join(' ')
+}
+
+// After a timeout the entry may or may not have landed, so this does not say it failed.
+export const LOG_FAILED_NOTE = 'but the activity log entry could not be confirmed.'
+
+export type Draft = { value: string; notes: string; environment: Environment | ''; access: boolean }
+// Whether an edit form holds something that closing it would lose. `opened`: as the form started.
+export const draftChanged = (draft: Draft, opened: Draft) =>
+  draft.value !== '' || draft.notes !== opened.notes || draft.environment !== opened.environment || draft.access !== opened.access
+
+export const DRAFT_LOST = 'The unsaved changes in the open edit form will be lost.'
+
+// Said before moving the name-only default. `from` is the row that answers by name now, if there is one.
+export function makeDefaultText(key: string, to: string, from: string | null, agentsCanRead: boolean, losesDraft = false): string {
   return [
     `Make this the default for ${key}?`,
-    `Agents asking for ${key} by name only will get the ${to} value${from ? ` instead of the ${from} one` : ''}.`,
+    `Agents asking for ${key} by name only will select the ${to} value${from ? ` instead of the ${from} one` : ''}.`,
     agentsCanRead ? '' : 'Agent access is off on this row, so those requests will be refused until you turn it on.',
-    EBAY_COMPS_KEYS.includes(key) ? 'eBay comps will use this value too, within 5 minutes.' : '',
+    isEbay(key) ? 'eBay comps will use this value too, within 5 minutes.' : '',
+    losesDraft ? DRAFT_LOST : '',
   ].filter(Boolean).join('\n\n')
 }
 
-export function deleteText(row: { name: string; key_name: string; is_default: boolean }): string {
+// `rows`: every row of this name, the one being deleted included.
+export function deleteText(row: { id: string; name: string; key_name: string; is_default: boolean }, rows: NameRow[], projects: ProjectName[] = []): string {
+  const key = row.key_name
+  const before = standing(key, row.id, rows)
+  const after = standing(key, row.id, rows.filter(r => r.id !== row.id))
+  const then = after.at && `select the ${placeName(after.at, projects)} value${after.off ? ', where agent access is off, so they will be refused' : ''}`
+  let effect = ''
+  if (before.answer === 'this') {
+    const lead = before.noDefault ? `This is the only global copy, so requests for ${key} by name only select it.` : `This is the default for ${key}.`
+    effect = `${lead} ${then ? `Requests by key name only will then ${then}.`
+      : after.answer === 'choose' ? 'Requests by key name only will then be refused until they name an environment.'
+      : 'Requests by key name only will stop working.'}`
+  } else if (before.answer === 'choose' && then) {
+    effect = `Requests for ${key} by name only are refused now. After this they will ${then}.`
+  }
   return [
     `Delete "${row.name}"? This cannot be undone.`,
-    row.is_default ? `This is the default: agent requests for ${row.key_name} by name only will stop working or get a different value.` : '',
-    row.is_default && EBAY_COMPS_KEYS.includes(row.key_name) ? 'eBay comps stops within 5 minutes and stays stopped until you use Make default on another row. Nothing else fills it.' : '',
+    effect,
+    row.is_default && isEbay(key) ? 'eBay comps stops within 5 minutes and stays stopped until you use Make default on another row. Nothing else fills it.' : '',
   ].filter(Boolean).join('\n\n')
 }
+
+// Revealed values (null: asked for, no answer yet) are held only for the row versions on screen.
+/** @returns `held` itself when nothing has to go */
+export function keepOnly<T>(held: Record<string, T>, keys: string[]): Record<string, T> {
+  const stay = Object.keys(held).filter(k => keys.includes(k))
+  return stay.length === Object.keys(held).length ? held : Object.fromEntries(stay.map(k => [k, held[k]]))
+}
+// An answer for a value nobody is waiting for any more is dropped.
+export const landReveal = (held: Record<string, string | null>, key: string, value: string | null) =>
+  !(key in held) ? held : value === null ? keepOnly(held, Object.keys(held).filter(k => k !== key)) : { ...held, [key]: value }
 
 export type Candidate = { key: string; value: string; warnings: EnvWarning[] }
 export type ImportRow = Candidate & {
@@ -90,6 +162,7 @@ export type ImportRow = Candidate & {
   isPublic: boolean
   ticked: boolean
   tooBig: boolean // over the size limit: cannot be ticked, the rest of the batch still saves
+  unfound: boolean // once saved, a request by name alone will not find it
   changed?: boolean // differs from the last preview, so its tick was dropped
   picked?: boolean // the category was chosen by hand
 }
@@ -105,12 +178,12 @@ export function buildCandidates(parsed: ReturnType<typeof parseEnv>, environment
     problemCount++
     if (found.length < MAX_EXAMPLES) found.push({ line, reason })
   }
-  for (const { key, value, line, warnings } of parsed.entries) {
+  for (const { key, value, line, warnings, quoted } of parsed.entries) {
     if (!isKeyName(key)) {
       problem(line, 'the name is not a valid key name, ignored (it may be part of a longer value)')
       continue
     }
-    if (/^=+$/.test(value)) {
+    if (!quoted && /^=+$/.test(value)) {
       problem(line, 'looks like a broken piece of a longer value, ignored')
       continue
     }
@@ -136,23 +209,30 @@ const CHOOSE_TEXT: Record<Choose, string> = {
 }
 
 export function noteText(
-  row: Pick<PreviewRow, 'status' | 'others' | 'choose' | 'kept'> & { key_name?: string },
+  row: Pick<PreviewRow, 'status' | 'others' | 'choose' | 'standing'>,
   environment: Environment,
   projects: ProjectName[] = [],
 ): string {
-  const rest = row.kept
-    ? `requests by key name only${EBAY_COMPS_KEYS.includes(row.key_name ?? '') ? ' and eBay comps' : ''} still go to the stored default (${placeName(row.kept, projects)}), not this one, until you edit that row or use Make default.`
-    : ''
-  if (row.status === 'existing') return rest && `This row is not the default. If you replace its value, ${rest}`
-  if (row.others.length === 0 && !row.kept) return ''
+  const s = row.standing
+  let rest = ''
+  if (s?.answer === 'other') {
+    const who = s.noDefault ? 'the only global row' : 'the stored default'
+    rest = `requests by key name only${!s.noDefault && isEbay(s.key_name) ? ' and eBay comps' : ''} still select ${who} (${placeName(s.at!, projects)}${s.off ? ', agent access off' : ''}), not this one, until you edit that row or use Make default.`
+  } else if (s?.answer === 'choose' && row.choose !== 'global_no_default') {
+    rest = 'requests by key name only are refused until they name an environment, unless you use Make default.'
+  }
+  const ebay = s?.noDefault && isEbay(s.key_name) ? 'eBay comps has no key to use until you press Make default on a row.' : ''
+  const withEbay = (text: string) => [text, ebay].filter(Boolean).join(' ')
+  if (row.status === 'existing') return withEbay(rest && `This row is not the default. If you replace its value, ${rest}`)
+  if (row.others.length === 0 && !rest) return ebay
   const keeps = rest ? `; ${rest}` : '.'
   const adds = `This adds a ${ENVIRONMENT_LABELS[environment]} copy${keeps}${row.choose ? ` ${CHOOSE_TEXT[row.choose]}` : ''}`
-  if (row.others.length === 0) return adds
+  if (row.others.length === 0) return withEbay(adds)
   const stored = row.others.map(o => (o ? ENVIRONMENT_LABELS[o] : 'unlabeled')).join(' and ')
-  // With a default to talk about, "left alone" would only repeat it.
-  if (row.others.length > 1) return `${stored} copies are already stored${row.kept ? '' : ' and are left alone'}. ${adds}`
+  // With another row to talk about, "left alone" would only repeat it.
+  if (row.others.length > 1) return withEbay(`${stored} copies are already stored${rest ? '' : ' and are left alone'}. ${adds}`)
   const article = stored.startsWith('u') ? 'An' : 'A'
-  return `${article} ${stored} copy is already stored${row.kept ? '' : ' and is left alone'}. ${adds}`
+  return withEbay(`${article} ${stored} copy is already stored${rest ? '' : ' and is left alone'}. ${adds}`)
 }
 
 const startsTicked = (status: 'new' | 'existing', warnings: EnvWarning[]) => status === 'new' && !warnings.some(w => w.untick)
@@ -188,6 +268,7 @@ export function buildImportRows(candidates: Candidate[], preview: PreviewRow[], 
       category: found.category,
       note: noteText(found, environment, projects),
       isPublic: isPublicName(c.key),
+      unfound: found.standing?.answer === 'none' && !isEbay(c.key),
       ticked: startsTicked(found.status, c.warnings),
       tooBig: c.warnings.some(w => w.code === 'too_big'),
     }
