@@ -1190,3 +1190,13 @@ Reveal only answers for the row version on screen. Changing just the Development
 `scripts/seed-vault.mjs` is retired: it was a run-once loader, and the import screen replaces it.
 
 **Made by:** David, 2026-12-22.
+
+## 2026-12-28 Env import: eBay function deploys first, never rolls back after the merge; capture decides in the database
+
+**Decision:** the new `ebay-sold-comps` is deployed from the reviewed commit before the merge. After the merge the old one is never put back (fix forward). MCP capture decides "default or not" and inserts in one database function (`capture_credential`, 041), one capture, save or Make default of a name at a time.
+
+**Reasoning:** the old eBay function takes the only row of a name, chosen or not, which could bill the wrong Apify account. Capture's separate checks let a global row saved in between be overtaken.
+
+**Trade-off:** an app rollback keeps the new eBay function, and a bad eBay release is fixed forward.
+
+**Made by:** agent session, from two CodexQC runs; David to confirm at merge.

@@ -14,7 +14,9 @@ export const logEntry = (action, actor, row, claimed) => ({
 })
 
 // Added to an MCP answer whose log entry could not be written.
-export const LOG_WARNING = 'The activity log entry for this was not written.'
+// "Could not be confirmed": after a timeout the entry may or may not have landed.
+export const LOG_WARNING = 'The activity log entry for this could not be confirmed as written.'
+const LOG_TIMEOUT_MS = 5000
 
 /**
  * Decrypts row.value, then logs what happened: `action` only if the value was obtained, else `<action>_failed`.
@@ -29,11 +31,11 @@ export async function decryptAndLog(supabase, decrypt, action, actor, row, claim
   return { value, logged }
 }
 
-/** Never throws: the change it records has already happened. @returns {Promise<boolean>} false if not written */
+/** Never throws: the change it records has already happened. @returns {Promise<boolean>} false if not confirmed */
 export async function writeLog(supabase, entries) {
   if (!entries.length) return true
   try {
-    const { error } = await supabase.from('credential_access_log').insert(entries)
+    const { error } = await supabase.from('credential_access_log').insert(entries).abortSignal(AbortSignal.timeout(LOG_TIMEOUT_MS))
     if (!error) return true
   } catch {}
   console.error(LOG_FAILED)

@@ -115,7 +115,7 @@ describe('deploy:ebay-comps', () => {
     expect(JSON.parse(readFileSync(ran, 'utf8')).slice(0, 6)).toEqual(['functions', 'deploy', 'ebay-sold-comps', '--no-verify-jwt', '--project-ref', REF])
   })
   it('fails after a deploy that leaves the old function answering', async () => {
-    await expect(run([REF], { cli: cli(), url: oldUrl })).rejects.toThrow(/HTTP 405[\s\S]*Do NOT apply 042/)
+    await expect(run([REF], { cli: cli(), url: oldUrl })).rejects.toThrow(/HTTP 405[\s\S]*do NOT merge, and do NOT apply 042/)
   })
   it('fails when the CLI fails, even if the new reader is already there', async () => {
     await expect(run([REF], { cli: cli(1), url: newUrl })).rejects.toThrow('deploy failed')
@@ -140,6 +140,8 @@ describe('deploy:ebay-comps', () => {
     expect(sourceProblem(SOURCE)).toBeNull()
     expect(sourceProblem(SOURCE.replace(filter, ''))).toContain('default row')
     expect(sourceProblem(SOURCE.replace(`${filter};`, `; // ${filter}`))).toContain('default row')
+    // A filter on a later statement does not count, semicolons or not.
+    expect(sourceProblem(`${SOURCE}\nconst a = await admin.from("credentials").select("value")\nawait other${filter}`)).toContain('default row')
     expect(sourceProblem(`${SOURCE}\nadmin.from("credentials").select("value");`)).toContain('default row')
     expect(sourceProblem(SOURCE.replace('const CREDENTIAL_READER', 'const OTHER'))).toContain('does not declare')
 

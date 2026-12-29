@@ -23,6 +23,12 @@ LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   r record;
 BEGIN
+  -- A new row changes who answers its name, so it waits for a capture of that name (below), and the reverse.
+  -- Names in one order, before any row lock: no deadlock.
+  FOR r IN SELECT DISTINCT x->>'key_name' AS key_name FROM jsonb_array_elements(p_inserts) AS x ORDER BY 1 LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('credentials:' || r.key_name, 0));
+  END LOOP;
+
   -- Every row this save touches is locked first, in id order (as make_default_credential does): no deadlock.
   PERFORM 1 FROM public.credentials c
     WHERE c.id IN (SELECT (x->>'id')::uuid FROM jsonb_array_elements(p_checks || p_updates) AS x)
@@ -62,6 +68,7 @@ DECLARE
   wanted text;
 BEGIN
   SELECT key_name INTO wanted FROM public.credentials WHERE id = p_id;
+  PERFORM pg_advisory_xact_lock(hashtextextended('credentials:' || wanted, 0)); -- as save_credentials and capture do
   -- Every row of the name is locked in one order, so two moves at once wait for each other.
   PERFORM 1 FROM public.credentials WHERE key_name = wanted ORDER BY id FOR UPDATE;
   PERFORM 1 FROM public.credentials WHERE id = p_id AND updated_at = p_updated_at;
@@ -79,6 +86,33 @@ END $$;
 
 REVOKE ALL ON FUNCTION public.make_default_credential(uuid, timestamptz, uuid) FROM public, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.make_default_credential(uuid, timestamptz, uuid) TO service_role;
+
+-- One MCP capture: whether the new row becomes the name-only default is decided and written in one step, one capture
+-- or save of that name at a time. It does only if the caller allows it and nothing answers the name yet (no default,
+-- no global row). Agent access is off. "defaulted" says whether a default was already there.
+CREATE OR REPLACE FUNCTION public.capture_credential(p_row jsonb, p_may_default boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  wanted text := p_row->>'key_name';
+  had_default boolean;
+  made jsonb;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('credentials:' || wanted, 0));
+  had_default := EXISTS (SELECT 1 FROM public.credentials WHERE key_name = wanted AND is_default);
+  INSERT INTO public.credentials AS c (name, key_name, value, tier, project_id, environment, notes, is_default, is_mcp_accessible)
+  SELECT name, key_name, value, tier, project_id, environment, notes,
+    p_may_default AND NOT had_default
+      AND NOT EXISTS (SELECT 1 FROM public.credentials g WHERE g.key_name = wanted AND g.tier = 'global'),
+    false
+  FROM jsonb_populate_record(NULL::public.credentials, p_row)
+  RETURNING jsonb_build_object('id', c.id, 'name', c.name, 'defaulted', had_default) INTO made;
+  RETURN made;
+EXCEPTION WHEN OTHERS THEN
+  RAISE EXCEPTION 'credential capture refused' USING ERRCODE = SQLSTATE;
+END $$;
+
+REVOKE ALL ON FUNCTION public.capture_credential(jsonb, boolean) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.capture_credential(jsonb, boolean) TO service_role;
 
 -- The category last saved for each name, in any project.
 CREATE INDEX IF NOT EXISTS credentials_category_recent_idx

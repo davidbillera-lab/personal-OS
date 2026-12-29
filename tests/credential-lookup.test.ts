@@ -23,8 +23,8 @@ import { decrypt, encrypt } from '@/lib/crypto'
 import { callTool } from '@/lib/mcp-tools'
 
 type Row = Record<string, unknown>
-const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, hideDefaultOnce: false, oldRule: false, beforeValue: null as null | (() => void), valuesSent: 0 }
-const WARNING = 'The activity log entry for this was not written.'
+const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, logHang: false, oldRule: false, beforeValue: null as null | (() => void), valuesSent: 0 }
+const WARNING = 'The activity log entry for this could not be confirmed as written.'
 
 function conflicts(row: Row) {
   const env = (r: Row) => r.environment ?? ''
@@ -37,10 +37,12 @@ function conflicts(row: Row) {
 
 let server: Server
 let child: ChildProcessWithoutNullStreams
-const waiting = new Map<number, (msg: { result: { content: { text: string }[]; isError?: boolean } }) => void>()
+type Reply = { result: { content: { text: string }[]; isError?: boolean } }
+const waiting = new Map<number, { done: (msg: Reply) => void; fail: (e: Error) => void }>()
 let nextId = 0
-const pending = new Map<number, (e: Error) => void>()
 let childDown = ''
+let childErr = ''
+const RPC_TIMEOUT_MS = 20_000
 
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -53,9 +55,9 @@ beforeAll(async () => {
         res.writeHead(status, { 'content-type': 'application/json' })
         res.end(data === undefined ? '' : JSON.stringify(data))
       }
-      const single = String(req.headers.accept).includes('vnd.pgrst.object')
       if (db.fail) return send(500, { code: 'XX000', message: 'raw-internal-detail', details: 'raw-internal-detail' })
       if (table === 'credential_access_log') {
+        if (db.logHang) return // never answers
         if (db.logFail) return send(500, { code: 'XX000', message: 'raw-internal-detail' })
         db.log.push(...[JSON.parse(body)].flat())
         return send(201)
@@ -65,16 +67,19 @@ beforeAll(async () => {
         for (const r of db.credentials) if (r.key_name === target.key_name) r.is_default = r === target
         return send(204)
       }
-      if (req.method === 'POST') {
+      // capture_credential (migration 041); the real one is tested in credentials-migration-pg.
+      if (table === 'capture_credential') {
         db.inserts++
-        const row = { id: randomUUID(), ...JSON.parse(body) }
+        const { p_row, p_may_default } = JSON.parse(body)
+        const named = db.credentials.filter(r => r.key_name === p_row.key_name)
+        const defaulted = named.some(r => r.is_default)
+        const is_default = p_may_default && !defaulted && !named.some(r => r.tier === 'global')
+        const row = { id: randomUUID(), ...p_row, is_default, is_mcp_accessible: false }
         if (conflicts(row)) return send(409, { code: '23505', message: 'duplicate key value violates unique constraint' })
         db.credentials.push(row)
-        return send(201, single ? { id: row.id, name: row.name } : [row])
+        return send(200, { id: row.id, name: row.name, defaulted })
       }
       const filters = [...url.searchParams].filter(([k]) => k !== 'select')
-      // The first question capture asks: is there a default for this name?
-      if (db.hideDefaultOnce && url.searchParams.get('select') === 'environment') { db.hideDefaultOnce = false; return send(200, []) }
       const columns = url.searchParams.get('select')!.split(',')
       const wantsValue = columns.includes('value')
       if (wantsValue) db.beforeValue?.()
@@ -99,18 +104,18 @@ beforeAll(async () => {
     windowsHide: true,
   })
   // A server that cannot start is reported as that, with its cause, not as a timeout.
-  let stderr = ''
-  child.stderr.on('data', c => { stderr = (stderr + c).slice(-2000) })
+  child.stderr.on('data', c => { childErr = (childErr + c).slice(-2000) })
   const died = (why: string) => {
-    childDown = `mcp-server.mjs ${why}: ${stderr.trim() || 'no output on stderr'}`
-    for (const fail of pending.values()) fail(new Error(childDown))
-    pending.clear()
+    childDown = `mcp-server.mjs ${why}: ${childErr.trim() || 'no output on stderr'}`
+    for (const { fail } of waiting.values()) fail(new Error(childDown))
+    waiting.clear()
   }
+  child.stdin.on('error', e => died(`stopped taking input (${e.message})`))
   child.on('error', e => died(`could not be started (${e.message})`))
   child.on('exit', code => died(`exited with code ${code}`))
   createInterface({ input: child.stdout }).on('line', line => {
     const msg = JSON.parse(line)
-    waiting.get(msg.id)?.(msg)
+    waiting.get(msg.id)?.done(msg)
   })
 }, 30_000)
 
@@ -120,7 +125,7 @@ afterAll(async () => {
   await new Promise(done => server.close(done))
 })
 
-beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, hideDefaultOnce: false, oldRule: false, beforeValue: null, valuesSent: 0 }) })
+beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, logHang: false, oldRule: false, beforeValue: null, valuesSent: 0 }) })
 
 type Args = Record<string, string | undefined>
 type Call = (tool: string, args: Args) => Promise<string>
@@ -128,13 +133,19 @@ type Call = (tool: string, args: Args) => Promise<string>
 const viaStdio: Call = (tool, args) => new Promise((resolve, reject) => {
   if (childDown) return reject(new Error(childDown))
   const id = ++nextId
-  pending.set(id, reject)
-  waiting.set(id, ({ result }) => {
+  const timer = setTimeout(() => {
     waiting.delete(id)
-    pending.delete(id)
-    const text = result.content[0].text
-    if (result.isError) reject(new Error(text.replace(/^Error: /, '')))
-    else resolve(text)
+    reject(new Error(`mcp-server.mjs did not answer ${tool}: ${childErr.trim() || 'no output on stderr'}`))
+  }, RPC_TIMEOUT_MS)
+  const settle = () => { clearTimeout(timer); waiting.delete(id) }
+  waiting.set(id, {
+    fail: (e) => { settle(); reject(e) },
+    done: ({ result }) => {
+      settle()
+      const text = result.content[0].text
+      if (result.isError) reject(new Error(text.replace(/^Error: /, '')))
+      else resolve(text)
+    },
   })
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: tool, arguments: args } }) + '\n')
 })
@@ -370,13 +381,13 @@ describe.each(servers)('%s', (_label, call, actor) => {
     expect(await get()).toMatchObject({ value: 'imported global' })
   })
 
-  it('capture: losing the race for the default retries once as non-default', async () => {
-    add('default', { is_default: true, project_id: B })
-    db.hideDefaultOnce = true
-    await capture({ project_id: A })
-    expect(db.inserts).toBe(2)
-    expect(db.credentials[1].is_default).toBe(false)
-  })
+  it('a log write that never answers is given up on after 5 seconds, and said to be unconfirmed', async () => {
+    add('v', { is_default: true })
+    db.logHang = true
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await get()).toEqual({ key_name: 'MY_KEY', value: 'v', environment: null, warning: WARNING })
+    spy.mockRestore()
+  }, 15_000)
 
   it('capture: the same project, name and environment twice says it is already stored', async () => {
     await capture({ project_id: A, environment: 'both' })

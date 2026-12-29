@@ -101,30 +101,21 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
     return found.data
   }
 
-  const insert = (is_default) =>
-    supabase
-      .from('credentials')
-      .insert({
-        name,
-        key_name,
-        value: encryptedValue,
-        // DB check constraint allows only 'global' | 'project' — derive from scope.
-        tier: pid ? 'project' : 'global',
-        project_id: pid,
-        environment: env,
-        is_default,
-        is_mcp_accessible: false,
-        notes: description ?? null,
-      })
-      .select('id, name')
-      .single()
-
   const ownerChooses = EBAY_COMPS_KEYS.includes(key_name)
-  const defaulted = (await rowsWhere('is_default', true)).length > 0 // asked before the insert: nothing may fail after it
-  const first = !ownerChooses && !defaulted && !(await rowsWhere('tier', 'global')).length
-  let { data, error } = await insert(first)
-  // Another capture may have taken the default between the check and the insert: retry once without it.
-  if (first && error?.code === '23505') ({ data, error } = await insert(false))
+  // The database decides about the default and inserts in one step (capture_credential, migration 041).
+  const { data, error } = await supabase.rpc('capture_credential', {
+    p_row: {
+      name,
+      key_name,
+      value: encryptedValue,
+      // DB check constraint allows only 'global' | 'project' — derive from scope.
+      tier: pid ? 'project' : 'global',
+      project_id: pid,
+      environment: env,
+      notes: description ?? null,
+    },
+    p_may_default: !ownerChooses,
+  })
 
   if (error?.code === '23505') {
     // Until migration 042 a name can be stored only once anywhere. Tell that apart by the rows, not the constraint.
@@ -135,10 +126,11 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
   }
   if (error?.code === '23503') throw new Error('Project not found')
   if (error || !data) throw new Error(`Could not store ${key_name}: database error`)
+  const { defaulted, ...stored } = data
   const note = defaulted
     ? `${key_name} was stored, but requests by key name only${ownerChooses ? ' and eBay comps' : ''} still go to the stored default, not this copy, until the owner edits that row or uses Make default in the Vault.`
     : ownerChooses
       ? `${key_name} was stored but not made the default. eBay comps will not use it until the owner chooses Make default in the Vault.`
       : undefined
-  return { ...data, key_name, project_id: pid, environment: env, ...(note ? { note } : {}) }
+  return { ...stored, key_name, project_id: pid, environment: env, ...(note ? { note } : {}) }
 }

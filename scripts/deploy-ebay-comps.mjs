@@ -1,6 +1,6 @@
 // npm run deploy:ebay-comps -- <project ref> [--check]
-// The one way to deploy or roll back the eBay function once migration 042 lets key names repeat: it refuses a reader
-// that does not ask for the default row, and it does not pass until the deployed function says which reader it runs.
+// The one way to deploy this eBay function: it refuses source whose credential query does not filter on the default
+// row, and it does not pass until the deployed endpoint reports the default-row-only reader.
 // It reads and prints no key. Running `supabase functions deploy` by hand skips all of this.
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -16,7 +16,8 @@ export function sourceProblem(source) {
   if (!code.includes(`const CREDENTIAL_READER = "${READER}"`) || !code.includes('credentialReader: CREDENTIAL_READER')) {
     return `it does not declare the "${READER}" credential reader`
   }
-  const reads = code.match(/from\(\s*["'`]credentials["'`]\s*\)[^;]*/g) ?? []
+  // Each query is its chain of method calls, no further: a later statement needs no semicolon to be later.
+  const reads = code.match(/from\(\s*["'`]credentials["'`]\s*\)(?:\s*\.\s*\w+\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*/g) ?? []
   if (!reads.length || !reads.every((read) => /\.eq\(\s*["']is_default["']\s*,\s*true\s*\)/.test(read))) {
     return 'its query on the credentials table does not filter on the default row'
   }
@@ -74,23 +75,25 @@ export async function deployEbayComps(args, {
 
   if (!check) {
     const problem = sourceProblem(readFileSync(join(root, 'supabase', 'functions', SERVICE, 'index.ts'), 'utf8'))
-    if (problem) throw new Error(`The eBay function in this folder must not be deployed: ${problem}. Update this checkout. Nothing was deployed.`)
+    if (problem) throw new Error(`The eBay function in this folder must not be deployed: ${problem}. Use the reviewed commit. Nothing was deployed.`)
     // `.` and not the folder's path: no argument may hold anything cmd.exe would read as more than text.
     const deploy = ['functions', 'deploy', SERVICE, '--no-verify-jwt', '--project-ref', ref, '--workdir', '.']
     const result = runCli(cli, deploy, { cwd: root, stdio: 'inherit', windowsHide: true, timeout: 10 * 60_000 })
-    if (result.error) throw new Error(`The Supabase CLI did not run: ${result.error.message}. Nothing is confirmed deployed. Do NOT apply migration 042.`)
-    if (result.status !== 0) throw new Error('supabase functions deploy failed (its messages are above). Do NOT apply migration 042. Fix that, then run this again.')
+    const stop = 'Do not go on to the next launch step (no merge, no migration 042).'
+    if (result.error) throw new Error(`The Supabase CLI did not run: ${result.error.message}. Nothing is confirmed deployed. ${stop}`)
+    if (result.status !== 0) throw new Error(`supabase functions deploy failed (its messages are above). ${stop} Fix that, then run this again.`)
   }
 
   const last = await waitForReader(target, wait)
   if (last) {
     throw new Error(`The new eBay reader did not answer at ${target} (last answer: ${last}).
-Do NOT apply 042_allow_duplicate_key_names.sql.
+Do not go on to the next launch step: do NOT merge, and do NOT apply 042_allow_duplicate_key_names.sql.
 1. Check the project ref.
-2. Run this again from an up-to-date checkout, without --check, to deploy.
-If 042 is already applied, put the one-name-per-row rule back now ("Rollback" in specs/2026-12-22-env-import.md).`)
+2. Run this again from the reviewed checkout, without --check, to deploy.
+Once the change is merged, never put the old eBay function back: fix forward. Before that, see "Rollback" in
+specs/2026-12-22-env-import.md.`)
   }
-  return `Passed: ${SERVICE} on ${ref} reads only the default rows.`
+  return `Passed: ${SERVICE} on ${ref}: the endpoint reports the ${READER} reader.`
 }
 
 if (process.argv[1] && realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(import.meta.url))) {

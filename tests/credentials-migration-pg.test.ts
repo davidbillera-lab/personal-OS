@@ -15,6 +15,7 @@ const url = process.env.MC_TEST_PG_URL
 const name = `mc-cred-pg-${process.pid}`
 const BEFORE = `mc_cred_before_${process.pid}` // chain up to 039 plus today's rows; used as a template
 const dbs: string[] = [] // every database we try to create, so a failed setup is cleaned up too
+const READER_ROLE = `mc_test_reader_${process.pid}_${randomUUID().slice(0, 8)}` // roles are shared by the whole server
 let ready = false
 let why = ''
 
@@ -48,10 +49,19 @@ const session = (db: string) => {
   let err = ''
   child.stdout.on('data', c => { out += c })
   child.stderr.on('data', c => { err += c })
-  const closed = new Promise<{ status: number | null; err: string }>(done => child.on('close', status => done({ status, err })))
+  child.stdin.on('error', e => { err += `psql stopped taking input: ${e.message}\n` })
+  const closed = new Promise<{ status: number | null; err: string }>(done => {
+    child.on('error', e => done({ status: null, err: `${err}psql did not start: ${e.message}` }))
+    child.on('close', status => done({ status, err }))
+  })
   return {
     send: (sql: string) => { child.stdin.write(`${sql}\n`) },
-    end: () => { child.stdin.end(); return closed },
+    end: () => {
+      child.stdin.end()
+      // A session that never finishes is killed, and says so.
+      const timer = setTimeout(() => { err += 'psql did not finish in 30 seconds and was killed\n'; child.kill('SIGKILL') }, 30_000)
+      return closed.finally(() => clearTimeout(timer))
+    },
     output: () => out,
   }
 }
@@ -118,6 +128,8 @@ afterAll(() => {
   for (const db of dbs.reverse()) {
     try { psql('postgres', `DROP DATABASE IF EXISTS ${db} WITH (FORCE);`) } catch (e) { console.error((e as Error).message) }
   }
+  // After the databases: nothing it was granted is left.
+  try { psql('postgres', `DROP ROLE IF EXISTS ${READER_ROLE};`) } catch (e) { console.error((e as Error).message) }
 }, 60_000)
 
 const needPg = (ctx: TestContext) => { if (!ready) ctx.skip(`credentials Postgres test: ${why}; migrations 040-042 are untested in this run`) }
@@ -331,6 +343,71 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
       `SELECT save_credentials('[]', ${json([replacing(target)])}, ${json([other])});`, moveSql(target, current)))
   })
 
+  const captureSql = (over: object, mayDefault = true) => `SELECT capture_credential(${json(
+    { name: 'PAIR', key_name: 'PAIR', value: 'cipher-captured', tier: 'project', project_id: P1, environment: null, notes: null, ...over })}, ${mayDefault});`
+  const saveSql = (...inserts: object[]) => `SELECT save_credentials(${json(inserts)}, '[]', '[]');`
+  const pairRows = (db: string) => psql(db, `SELECT tier, is_default, is_mcp_accessible FROM credentials WHERE key_name = 'PAIR' ORDER BY tier`)
+
+  // `first` runs in a transaction that stays open until `second` is seen waiting for it (or has already finished).
+  const overlap = async (db: string, first: string, second: string) => {
+    const a = session(db)
+    const b = session(db)
+    try {
+      a.send(`BEGIN; ${first} SELECT 'held';`)
+      await until('the first call', () => a.output().includes('held'))
+      b.send(`${second} SELECT 'finished';`)
+      const doneB = b.end()
+      await until('the second call to wait or finish', () => b.output().includes('finished') || waitingOnLocks(db) === 1)
+      a.send('COMMIT;')
+      return { a: await a.end(), b: await doneB }
+    } finally {
+      await a.end()
+      await b.end()
+    }
+  }
+
+  it('capture: the default goes only to a name nothing answers, and only when allowed', (ctx) => {
+    needPg(ctx)
+    const db = clone('capture')
+    migrate(db)
+    const captured = (over: object, mayDefault?: boolean) => JSON.parse(psql(db, `SET ROLE service_role; ${captureSql(over, mayDefault)}`))
+    expect(captured({ key_name: 'NO' }, false)).toMatchObject({ name: 'PAIR', defaulted: false })
+    expect(defaultId(db, 'NO')).toBeNull()
+    expect(captured({}).defaulted).toBe(false)
+    expect(captured({ project_id: P2 }).defaulted).toBe(true)
+    expect(pairRows(db)).toBe('project|t|f\nproject|f|f')
+    expect(() => captured({})).toThrow('23505')
+    expect(() => captured({ key_name: 'GONE', project_id: randomUUID() })).toThrow('23503')
+  })
+
+  it('capture waits for a global row being saved, and does not take the name over', async (ctx) => {
+    needPg(ctx)
+    const db = clone('race_capture_after')
+    migrate(db)
+    const r = await overlap(db, saveSql(added('PAIR', { environment: null })), captureSql({}))
+    expect([r.a.status, r.b.status]).toEqual([0, 0])
+    expect(pairRows(db)).toBe('global|f|f\nproject|f|f')
+  })
+
+  it('a global row saved during a capture waits for it, so the capture was first', async (ctx) => {
+    needPg(ctx)
+    const db = clone('race_capture_first')
+    migrate(db)
+    const r = await overlap(db, captureSql({}), saveSql(added('PAIR', { environment: null })))
+    expect([r.a.status, r.b.status]).toEqual([0, 0])
+    expect(pairRows(db)).toBe('global|f|f\nproject|t|f')
+  })
+
+  it('make-default during a capture that takes the default is refused as stale', async (ctx) => {
+    needPg(ctx)
+    const db = clone('race_capture_default')
+    migrate(db)
+    psql(db, insert({ key_name: 'PAIR', project_id: P2 }))
+    const r = await overlap(db, captureSql({}), moveSql(version(db, 'PAIR'), null))
+    expect(r.a.status).toBe(0)
+    expect(r.b.err).toContain('MC001')
+  })
+
   it('only the server role may call the functions', (ctx) => {
     needPg(ctx)
     const db = clone('grants')
@@ -338,9 +415,9 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     const who = psql(db, `SELECT r.rolname, count(*) FILTER (WHERE has_function_privilege(r.rolname, p.oid, 'EXECUTE'))
       FROM pg_roles r CROSS JOIN pg_proc p
       WHERE r.rolname IN ('anon', 'authenticated', 'service_role')
-        AND p.proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories')
+        AND p.proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories', 'capture_credential')
       GROUP BY r.rolname ORDER BY r.rolname`)
-    expect(who).toBe('anon|0\nauthenticated|0\nservice_role|3')
+    expect(who).toBe('anon|0\nauthenticated|0\nservice_role|4')
     expect(psql(db, `SET ROLE service_role; SELECT save_credentials(${json([added('S')])}, '[]', '[]'); SELECT count(*) FROM credentials WHERE key_name = 'S';`)).toBe('1')
   })
 
@@ -399,12 +476,12 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     expect(as('service_role', 'SELECT public_only() + later_fn()')).toBe('2')
     expect(as('service_role', `INSERT INTO later DEFAULT VALUES; SELECT count(*) FROM latest_credential_categories(ARRAY['OLD_GLOBAL'])`)).toBe('0')
     // A grant the step cannot see coming back must stop it: here through a role anon belongs to.
-    psql(db, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mc_test_reader') THEN CREATE ROLE mc_test_reader NOLOGIN; END IF; END $$;
-      GRANT mc_test_reader TO anon; GRANT SELECT ON projects TO mc_test_reader;`)
     try {
+      psql(db, `CREATE ROLE ${READER_ROLE} NOLOGIN; GRANT ${READER_ROLE} TO anon; GRANT SELECT ON projects TO ${READER_ROLE};`)
       expect(() => psql(db, ANON_LOCK_SQL)).toThrow('anon can still reach')
     } finally {
-      psql(db, 'REVOKE mc_test_reader FROM anon;')
+      psql(db, `DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${READER_ROLE}') THEN
+        DROP OWNED BY ${READER_ROLE}; DROP ROLE ${READER_ROLE}; END IF; END $$;`)
     }
   })
 })

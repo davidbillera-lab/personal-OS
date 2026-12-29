@@ -57,10 +57,11 @@ Missing/wrong token → `401 {"error":"Unauthorized"}`.
 { "service": "ebay-sold-comps", "credentialReader": "default-row-only" }
 ```
 
-It means the function reads only the default rows, which must be true before migration 042 lets
-key names repeat (`specs/2026-12-22-env-import.md`, "Launch order"). Versions before this answer
-`405`. Deploy, or roll back, only with `npm run deploy:ebay-comps -- <project ref>` (`--check`
-only asks the question). A raw `supabase functions deploy` skips that check.
+It means the endpoint reports the default-row-only reader, which migration 042 (repeated key names)
+needs; it does not by itself prove how each query is written
+(`specs/2026-12-22-env-import.md`, "Launch order"). Versions before this answer `405`. Deploy with
+`npm run deploy:ebay-comps -- <project ref>` (`--check` only asks the question). Once that change is
+merged, the old function is never put back: fix forward.
 
 ## Request
 

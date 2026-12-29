@@ -64,7 +64,7 @@ Lookup rule, identical in both MCP servers:
 - The `is_mcp_accessible` check applies to the row chosen. If it is blocked, refuse; do not try another row.
 
 Other callers:
-- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if nothing answers that name yet (no default and no global row). If two captures race, the index rejects one; retry it once as non-default. The two eBay names (`EBAY_COMPS_SERVICE_TOKEN`, `APIFY_API_TOKEN`) never become default by capture: the owner chooses with Make default.
+- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if nothing answers that name yet (no default and no global row). The database makes that choice and the insert in one step (`capture_credential`, 041), one capture, save or Make default of a name at a time. The two eBay names (`EBAY_COMPS_SERVICE_TOKEN`, `APIFY_API_TOKEN`) never become default by capture: the owner chooses with Make default.
 - `ebay-sold-comps`: add `is_default = true` to its query, and answer `GET` with the name of its credential reader (`docs/shared-services/ebay-sold-comps.md`). Compare the repo copy with the deployed version before redeploying.
 - `seed-vault.mjs`: removed. It was a run-once loader; the import screen replaces it.
 - Imports never set `is_default`. Global imports are found by the global fallback.
@@ -141,11 +141,29 @@ After David confirms live, `sandbox:destroy` (not built yet either) removes the 
 
 The order is what prevents breakage: until 042 runs, the database itself refuses a second row with the same name, so no writer (import, single add, MCP capture) can confuse code that still looks keys up by name alone.
 
-Apply each migration file by name (`supabase db query --linked --project-ref <live ref> --file <file>`, or the SQL editor). Do not use `supabase db push`: it would apply 042 early. 041 holds several statements: against a local stack `db query --file` refuses such a file ("cannot insert multiple commands into a prepared statement"). The `--linked` route has not been tried; if it answers the same, paste the file into the SQL editor.
+### Applying a migration
+
+Apply 040, 041 and 042 in the live project's SQL editor, one file at a time. From the reviewed branch checkout, copy the file, paste it into the editor and run it. Do not use `supabase db push`: it would apply 042 early.
+
+```powershell
+Get-Content -Raw -Encoding UTF8 supabase\migrations\040_per_project_credentials.sql | Set-Clipboard
+```
+
+```powershell
+Get-Content -Raw -Encoding UTF8 supabase\migrations\041_save_credentials.sql | Set-Clipboard
+```
+
+042 only at step 6:
+
+```powershell
+Get-Content -Raw -Encoding UTF8 supabase\migrations\042_allow_duplicate_key_names.sql | Set-Clipboard
+```
+
+Then check it worked with the preflight below (names only): after 040 and 041, three `column` rows and four `function` rows; after 042, no `name rule` row.
 
 ### Migration history
 
-Neither `db query --file` nor the SQL editor records that a migration ran (checked on a local stack). Before step 1, see how live records them (read-only):
+The SQL editor does not record that a migration ran (checked on a local stack). Before step 1, see how live records them (read-only):
 
 ```sql
 SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version DESC LIMIT 15;
@@ -157,23 +175,23 @@ SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version
 | Versions are timestamps (14 digits), as `decisions.md` (2026-09-05) says live has for older ones | Use the same commands: they record under the file numbers, beside the timestamps. `supabase migration list` will show the two styles as unmatched; leave the older rows alone. |
 | The table does not exist | Live keeps no history. Record nothing. |
 
-Run these from the top of an up-to-date checkout (the CLI takes each name from `supabase/migrations/`; it may ask for the database password). After step 1:
+`migration repair` has only been tried on a local stack. Run these from the top of the reviewed branch checkout (the CLI takes each name from `supabase/migrations/`, and `main` has no 040 to 042 before the merge; it may ask for the database password). After step 1:
 
 ```powershell
 supabase migration repair --status applied 040 041 --linked --project-ref <live ref>
 ```
 
-After step 5, and only once 042 has really been applied:
+After step 6, and only once 042 has really been applied:
 
 ```powershell
 supabase migration repair --status applied 042 --linked --project-ref <live ref>
 ```
 
-The select above should then list them. This was checked against a local stack, not against live.
+To see whether it worked, run the select above again: it should now list them. If the command fails or they are missing, stop and ask; nothing else depends on this record.
 
-### Preflight (read-only, run before step 1 and again before step 5)
+### Preflight (read-only, run before step 1 and again before step 6)
 
-It reads names only, never values. Paste it into the SQL editor, or save it as `preflight.sql` outside the repo and run it with `--file preflight.sql` as above.
+It reads names only, never values. Paste it into the SQL editor.
 
 ```sql
 SELECT 'name rule' AS what, i.indexrelid::regclass::text AS detail
@@ -184,7 +202,7 @@ UNION ALL SELECT 'stored twice', key_name::text FROM public.credentials GROUP BY
 UNION ALL SELECT 'column', column_name::text FROM information_schema.columns
   WHERE table_schema = 'public' AND table_name = 'credentials' AND column_name IN ('is_default', 'category', 'environment')
 UNION ALL SELECT 'function', proname::text FROM pg_proc
-  WHERE pronamespace = 'public'::regnamespace AND proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories')
+  WHERE pronamespace = 'public'::regnamespace AND proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories', 'capture_credential')
 ORDER BY 1, 2;
 ```
 
@@ -197,21 +215,43 @@ Before step 1:
 | Any `stored twice` row | Stop. Decide which copy of each name is the right one before applying anything. |
 | Some or all `column` / `function` rows | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
 
-Before step 5 (the preflight cannot see the eBay function, so run `npm run deploy:ebay-comps -- <live ref> --check` as well; apply 042 only if it passes):
+Before step 6 (the preflight cannot see the eBay function, so run `npm run deploy:ebay-comps -- <live ref> --check` as well; apply 042 only if it passes):
 
 | Answer | Do |
 |---|---|
-| A `name rule` row, no `stored twice`, three `column` and three `function` rows | Expected. Apply 042 once `--check` has passed. |
-| Fewer than three `column` or `function` rows | Do not apply 042. Apply 040 and 041 again, then repeat the preflight. |
-| Any `stored twice` row | Stop: something removed the rule early. Make sure every reader in step 3 runs the new code before anything else. |
-| No `name rule` row, everything else as expected | 042 has already run. Check the smoke test (step 4) passed; nothing to apply. |
+| A `name rule` row, no `stored twice`, three `column` and four `function` rows | Expected. Apply 042 once `--check` has passed. |
+| Fewer than three `column` or four `function` rows | Do not apply 042. Apply 040 and 041 again, then repeat the preflight. |
+| Any `stored twice` row | Stop: something removed the rule early. Make sure every reader in steps 2 to 4 runs the new code before anything else. |
+| No `name rule` row, everything else as expected | 042 has already run. Check the smoke test (step 5) passed; nothing to apply. |
 
 ### Steps
 
-1. CodexQC passes. Run the preflight. Apply 040, then 041, to live, and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
-2. Merge: this deploys the MC app.
-3. Move every reader to the new code:
-   - **First compare the deployed eBay function with the repo** (from the repo folder, PowerShell; it only downloads). Every file the function ships must match one of two versions: `69ec09d`, which is `main` as it was before this change, or `main` as it is now (after this merge, a later reviewed change, or a second start at this step):
+The eBay function goes first, before the merge. The old one takes the only row of a name, default or not, so it must be gone before new code can store an eBay row that the owner did not choose. The new one works with the old app, and its request and response are unchanged for FlipRadar.
+
+1. CodexQC passes. Run the preflight. Apply 040, then 041, to live (Applying a migration), and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
+2. Deploy the new eBay function **before the merge**, from the reviewed branch checkout: the exact commit that will be merged.
+   - Check the commit. The first command must print nothing, and the other two the same id:
+
+     ```powershell
+     git status --porcelain
+     ```
+
+     ```powershell
+     git rev-parse HEAD
+     ```
+
+     ```powershell
+     gh pr view --json headRefOid --jq .headRefOid
+     ```
+
+   - Check that both eBay names have a default row (SQL editor, names only). **Not two rows: do not deploy.**
+
+     ```sql
+     SELECT key_name FROM public.credentials
+     WHERE is_default AND key_name IN ('EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN') ORDER BY key_name;
+     ```
+
+   - **Compare the deployed eBay function with the repo** (from the same folder, PowerShell; it only downloads). Every file the function ships must match one of three versions: `69ec09d` (`main` as it was before this change), `origin/main` (a later reviewed change), or `HEAD` (this checkout, on a second start):
 
      ```powershell
      $t = Join-Path $env:TEMP "ebay-deployed"; Remove-Item -Recurse -Force $t -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$t\supabase" | Out-Null
@@ -228,26 +268,69 @@ Before step 5 (the preflight cannot see the eBay function, so run `npm run deplo
      ```powershell
      $dir = "supabase/functions/ebay-sold-comps"
      $names = @("index.ts", "comparable.ts") + @(Get-ChildItem "$t\$dir" -Recurse -File | ForEach-Object { $_.FullName.Substring("$t\$dir\".Length).Replace('\', '/') }) | Sort-Object -Unique
-     foreach ($ref in "69ec09d", "origin/main") {
+     foreach ($ref in "69ec09d", "origin/main", "HEAD") {
        $bad = @($names | Where-Object { if (-not (Test-Path "$t\$dir\$_")) { return $true }; git diff --quiet --ignore-space-at-eol "${ref}:$dir/$_" (git hash-object -w "$t\$dir\$_") 2>$null; $LASTEXITCODE -ne 0 })
        if ($bad) { "$ref differs: $($bad -join ', ')" } else { "$ref MATCHES" }
      }
      ```
 
-     Either line says `MATCHES`: carry on. Both say `differs`: the live function was changed outside the repo (a dashboard edit, or a deploy from an uncommitted checkout). **Do not deploy yet**, or it is overwritten. See what changed with `git diff --ignore-space-at-eol "origin/main:$dir/index.ts" (git hash-object -w "$t\$dir\index.ts")` (same for any other file named). Then either bring the change into `main` through a reviewed PR and repeat this step, or write down that it is dropped (what, and why, in `decisions.md`) and carry on: that note is the pass for the files it names. A failed download is not a match.
-   - eBay function, from an up-to-date checkout of `main` (needs `supabase login`): `npm run deploy:ebay-comps -- <live ref>`. It refuses a checkout whose function does not ask for the default row, runs `supabase functions deploy ebay-sold-comps --no-verify-jwt` (JWT checking stays off as today; the function checks its own token), then waits until the deployed function answers `GET` with its new reader name. The old function answers 405, so it cannot pass. The script reads no key.
+     Any line says `MATCHES`: carry on. All say `differs`: the live function was changed outside the repo (a dashboard edit, or a deploy from an uncommitted checkout). **Do not deploy yet**, or it is overwritten. See what changed with `git diff --ignore-space-at-eol "origin/main:$dir/index.ts" (git hash-object -w "$t\$dir\index.ts")` (same for any other file named). Then either bring the change in through review (into this branch before the merge, into `main` after it) and repeat this step, or write down that it is dropped (what, and why, in `decisions.md`) and carry on: that note is the pass for the files it names. A failed download is not a match.
+   - Deploy (needs `supabase login`). The script refuses source whose credential query does not filter on the default row, runs `supabase functions deploy ebay-sold-comps --no-verify-jwt` (JWT checking stays off as today; the function checks its own token), then waits until the endpoint reports the default-row-only reader on `GET`. The old function answers 405, so it cannot pass. The script reads no key.
+
+     ```powershell
+     npm run deploy:ebay-comps -- <live ref>
+     ```
+
+   - Make one real comps call: have FlipRadar look up one item. It must return results. FlipRadar sends the token itself; never type it. If it fails, see Rollback, "Before the merge".
+3. Merge exactly that commit: this deploys the MC app. If the eBay function on `main` then differs from what was deployed, repeat step 2 from `main`.
+4. Move the other readers (Who reads stored keys):
    - Re-point the pinned alias: `vercel alias set <new deployment url> personal-os-git-main-jsg1.vercel.app`
    - On every machine and agent that runs `mcp-server.mjs`: `git pull` in that checkout, `npm ci` if `package-lock.json` changed, **then** restart it. A restart without the pull keeps running the old code.
-4. Smoke test. Each check must fail on the old code, not just work:
+   - The CodexQC skill: see the table.
+5. Smoke test. Each check must fail on the old code, not just work:
    - In the app, add a **Global** key `SMOKE_TEST` with the value `made-up-value`, environment Development. Edit it, tick "Agents can read this key", save, and reveal it.
    - `mc_get_credential` for `SMOKE_TEST`, through the alias and again through each local MCP server. Never use a real key here: the answer puts the value in the agent's transcript. The answer must contain an `environment` field. Old code answers without it: that reader is still old. Delete `SMOKE_TEST` when every reader has passed.
    - `npm run deploy:ebay-comps -- <live ref> --check` passes, and one eBay comps call returns results. The call alone proves nothing: the old function answers it too while names are unique.
-5. Only when all of step 4 passed: run the preflight and `--check` again, then apply 042 and record it (Migration history).
-6. Then imports into live (promotion, once built, or the import screen).
+6. Only when all of step 5 passed: run the preflight and `--check` again, then apply 042 and record it (Migration history).
+7. Then imports into live (promotion, once built, or the import screen).
+
+### Who reads stored keys
+
+| Reader | Moves at | Note |
+|---|---|---|
+| MC app (vault page, `/api/mcp`) | step 3 | |
+| Pinned alias `personal-os-git-main-jsg1.vercel.app` | step 4 | Stays on one deployment until re-pointed. |
+| Each checkout running `mcp-server.mjs` | step 4 | Pull, then restart. |
+| `ebay-sold-comps` function | step 2 | Reads the default rows of its two names only. |
+| CodexQC skill (`~/.claude/skills/CodexQC/codex-qc.mjs`, outside this repo) | before step 6 | Looks up `OPENAI_API_KEY` over REST, by key name and then by name, takes the first row, and uses it only if it is stored as plain text. Before 042, either add `is_default=eq.true` to both lookups or declare its vault lookup unused (it then takes the key from its env sources). |
+
+For every name other than the two eBay ones, old MCP or app code asking by name alone (not yet moved, or rolled back) gets the only stored row, default or not; the row's agent-access switch still applies.
+
+**After 042, fix forward.** Old code looks keys up by name alone and would fail or pick the wrong row once a name is stored twice.
 
 ### Rollback
 
-Before 042, redeploying the previous version is safe. After 042, every eBay function deploy or rollback goes through `npm run deploy:ebay-comps -- <live ref>`, which refuses source that does not ask for the default row. **Running `supabase functions deploy` by hand, or editing the function in the dashboard, bypasses that check**, and nothing at all stops an old app or MCP server (a Vercel rollback, an old checkout). So this part is done by hand. Before putting any older version back, put the one-row-per-name rule back. The database refuses if any name is stored twice, and otherwise keeps old code safe from new duplicates:
+**Before the merge**, the old eBay function may go back, as long as the only rows are ones the old code made (no new app or MCP server has written to live). Run the two-row query from step 2 first: not two rows, do not roll back. Then deploy the version the compare block matched (`69ec09d` unless it matched something newer):
+
+```powershell
+git fetch origin
+```
+
+```powershell
+git worktree add --detach "$env:TEMP\ebay-old" 69ec09d
+```
+
+```powershell
+supabase functions deploy ebay-sold-comps --no-verify-jwt --project-ref <live ref> --workdir "$env:TEMP\ebay-old"
+```
+
+```powershell
+git worktree remove "$env:TEMP\ebay-old"
+```
+
+**After the merge, the old eBay function is never put back.** Fix forward, and deploy with `npm run deploy:ebay-comps -- <live ref>`.
+
+**An app or MCP rollback keeps the new eBay function**, which works with the old app because 040 stays. Before 042 nothing else is needed. After 042, first put the one-row-per-name rule back. The database refuses if any name is stored twice (then fix forward), and otherwise keeps old code safe from new duplicates:
 
 ```sql
 BEGIN;
@@ -256,15 +339,13 @@ ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT true; -- for 
 COMMIT;
 ```
 
-Then, if 042 was recorded, un-record it: `supabase migration repair --status reverted 042 --linked --project-ref <live ref>`. An eBay function older than this change is deployed with the raw command, from its own checkout, only after the rule is back (the script refuses it).
-
-To go forward again, start at step 3. If the database refused, this lists the names (names only):
+Then, if 042 was recorded, un-record it: `supabase migration repair --status reverted 042 --linked --project-ref <live ref>`. To go forward again, start at step 3 or 4 (whichever reader was rolled back), then steps 5 and 6. If the database refused, this lists the names (names only):
 
 ```sql
 SELECT key_name FROM public.credentials GROUP BY key_name HAVING count(*) > 1;
 ```
 
-**Any name stored twice means fix forward.** Old code looks keys up by name alone and would fail or pick the wrong one. (Promotion, once built, has its own `--restore`, which removes the rows it added.)
+(Promotion, once built, has its own `--restore`, which removes the rows it added.)
 
 ## Running MC as the master record
 
@@ -287,7 +368,7 @@ Move one by hand, and never delete the only copy:
 1. Open the old item and reveal it.
 2. Add it with "+ New Item" > Credential: same project, pick the environment. If the value has spaces at the start or end that belong to it, untick the box that removes them.
 3. Reveal the new one on the vault page and compare.
-4. Turn on "Agents can read this key" if agents need it.
+4. Turn on "Agents can read this key" if agents need it. If anything asks for it by key name only, also use **Make default** on the new one, or have the caller pass `project_id` (and `environment`): agent access alone does not make a project's row answer by name.
 5. Only then delete the old item.
 
 ## How iterations work
