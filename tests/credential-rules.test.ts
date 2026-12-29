@@ -16,6 +16,21 @@ describe('key names', () => {
   it('refuses fragments of secret text', () => {
     for (const name of ['', '1A', 'a.b', 'a-b', 'a+b', 'Qk9'.repeat(14), 'A_'.repeat(51), 7]) expect(isKeyName(name)).toBe(false)
   })
+  it('refuses a name shaped like a pasted token, in any letter case', () => {
+    // Made up, and joined from pieces so that secret scanners stay quiet.
+    const run = (n: number) => 'Fake0'.repeat(n).slice(0, n)
+    const prefixes: [string, number][] = [['sk_live_', 24], ['rk_test_', 24], ['pk_live_', 24], ['whsec_', 32], ['ghp_', 36], ['ghs_', 36],
+      ['github_pat_', 22], ['sbp_', 24], ['sb_secret_', 22], ['sb_publishable_', 22], ['AKIA', 16], ['ASIA', 16]]
+    for (const [prefix, length] of prefixes) {
+      const token = prefix + run(length)
+      for (const name of [token, token.toUpperCase()]) expect(isKeyName(name), prefix).toBe(false)
+    }
+    expect(isKeyName(['KEY', 'sk', 'live', run(24)].join('_'))).toBe(false)
+  })
+  it('keeps real names that start the same way', () => {
+    for (const name of ['SK_LIVE_KEY', 'STRIPE_SK_LIVE_SECRET_KEY', 'GITHUB_PAT_TOKEN', 'SBP_ACCESS_TOKEN', 'AKIA_REGION',
+      'WHSEC_SIGNING_SECRET', 'SB_SECRET_KEY', 'ASIA_PACIFIC_REGION_ENDPOINT']) expect(isKeyName(name), name).toBe(true)
+  })
 })
 
 describe('import screen rules', () => {
