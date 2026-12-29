@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { createAdminSupabaseClient } from '@/lib/supabase'
-import { readListFile, stopWorkdir } from '../scripts/sandbox.mjs'
+import { publishSettings, readListFile, stopWorkdir } from '../scripts/sandbox.mjs'
 import { assertSandboxStart, assertSandboxUrl, isLoopbackUrl } from '../scripts/lib/sandbox-guard.mjs'
 import {
   SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
@@ -332,4 +332,36 @@ describe('stop', () => {
     expect(existsSync(migration)).toBe(true)
     rmSync(work, { recursive: true, force: true })
   })
+})
+
+describe('publishing the settings file', () => {
+  const inTemp = (test: (root: string, path: string) => void) => {
+    const root = mkdtempSync(join(tmpdir(), 'mc-publish-'))
+    try { test(root, join(root, '.env.local')) } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+
+  it('writes it when nothing changed since setup read it, after checking the stored key', () => inTemp((root, path) => {
+    const check = vi.fn()
+    publishSettings(root, null, 'MADE_UP=first\n', check)
+    publishSettings(root, 'MADE_UP=first\n', 'MADE_UP=second\n', check)
+    expect(readFileSync(path, 'utf8')).toBe('MADE_UP=second\n')
+    expect(check).toHaveBeenCalledTimes(2)
+  }))
+
+  it('leaves it alone when it was changed, appeared or disappeared meanwhile', () => inTemp((root, path) => {
+    const refused = (before: string | null) => expect(() => publishSettings(root, before, 'MADE_UP=new\n', () => {}))
+      .toThrow(/changed, added or removed[^]*npm run sandbox:setup/)
+    refused('MADE_UP=old\n') // disappeared
+    expect(existsSync(path)).toBe(false)
+    writeFileSync(path, 'MADE_UP=edited\n')
+    refused('MADE_UP=old\n') // changed
+    refused(null) // appeared
+    expect(readFileSync(path, 'utf8')).toBe('MADE_UP=edited\n')
+  }))
+
+  it('leaves it alone when the key no longer reads what is stored', () => inTemp((root, path) => {
+    writeFileSync(path, 'MADE_UP=old\n')
+    expect(() => publishSettings(root, 'MADE_UP=old\n', 'MADE_UP=new\n', () => { throw new Error('wrong key') })).toThrow('wrong key')
+    expect(readFileSync(path, 'utf8')).toBe('MADE_UP=old\n')
+  }))
 })

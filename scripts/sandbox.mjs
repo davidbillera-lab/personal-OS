@@ -272,6 +272,22 @@ export function checkFirewall() {
 const envPath = (root) => join(root, '.env.local')
 const readEnvFile = (root) => (existsSync(envPath(root)) ? readFileSync(envPath(root), 'utf8') : null)
 
+/**
+ * The password prompt leaves time for the settings file to be edited, restored or deleted, and writing over that
+ * could lose its key. `before` is what setup read at the start (null: there was no file).
+ */
+export function publishSettings(root, before, text, checkKey) {
+  if (readEnvFile(root) !== before) {
+    throw new Error('The env file in this folder was changed, added or removed while setup was running, so setup left it as it is. ' +
+      'Make sure the folder holds the file you want (its encryption key should match your password manager), then run npm run sandbox:setup again.')
+  }
+  checkKey()
+  // Written beside it and renamed, so a crash cannot leave a half-written file without its key.
+  const draft = join(root, '.env.sandbox-draft.local')
+  writeFileSync(draft, text, { mode: 0o600 })
+  renameSync(draft, envPath(root))
+}
+
 export function readListFile(listPath) {
   const how = 'Make it first (step 4 of docs/runbooks/sandbox.md), then run: npm run sandbox:setup <path to that file>. Nothing was done.'
   if (!listPath) throw new Error(`Give the path of the project list. ${how}`)
@@ -312,10 +328,8 @@ async function setup(root, listPath, removeMissing) {
     const owner = password ? await saveOwner(SANDBOX.projectId, keys, password) : id
     if (password) done.push('the login was saved')
 
-    // Written beside it and renamed, so a crash cannot leave a half-written file without its key.
-    const draft = join(root, '.env.sandbox-draft.local')
-    writeFileSync(draft, envFileText(sandboxSettings({ ...keys, encryptionKey, ownerId: owner })), { mode: 0o600 })
-    renameSync(draft, envPath(root))
+    publishSettings(root, existing, envFileText(sandboxSettings({ ...keys, encryptionKey, ownerId: owner })),
+      () => checkStoredKey(SANDBOX.projectId, encryptionKey))
   } catch (err) {
     throw new Error(`${err.message}\n\nSetup did not finish. Already done: ${done.join('; ') || 'nothing'}. The env file was not written. Running setup again is safe.`)
   }
