@@ -403,7 +403,9 @@ async function serve(root, settings, done) {
     if (!await portAnswers(port)) throw new Error(`The local Supabase does not answer on port ${port}.`)
   }
 
-  const env = { ...childEnv(process.env), MC_SANDBOX_RUNNER: '1' } // next.config.ts refuses the sandbox without it
+  // The settings checked above win over the file, which Next reads again: an edit during the build must not run unchecked.
+  // next.config.ts refuses the sandbox without the runner mark.
+  const env = { ...childEnv(process.env), ...settings, MC_SANDBOX_RUNNER: '1' }
   const marker = join(root, '.next', 'sandbox-build')
   const id = buildId(root, settings)
   if (!id || !existsSync(marker) || readFileSync(marker, 'utf8') !== id) {
