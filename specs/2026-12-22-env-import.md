@@ -64,7 +64,8 @@ Lookup rule, identical in both MCP servers:
 - The `is_mcp_accessible` check applies to the row chosen. If it is blocked, refuse; do not try another row.
 
 Other callers:
-- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if nothing answers that name yet (no default and no global row). The database makes that choice and the insert in one step (`capture_credential`, 041), one capture, save or Make default of a name at a time. The two eBay names (`EBAY_COMPS_SERVICE_TOKEN`, `APIFY_API_TOKEN`) never become default by capture: the owner chooses with Make default.
+- `mc_capture_credential`: accepts an optional `environment`. `is_default = true` only if nothing answers that name yet (no default and no global row). The database makes that choice and the insert in one step (`capture_credential`, 041), one capture, save or Make default of a name at a time. The two eBay names (`EBAY_COMPS_SERVICE_TOKEN`, `APIFY_API_TOKEN`) never become default by capture: the owner chooses with Make default. The answer carries a note when a request by name only now gets another row or none, and a capture that got no answer from the database says it might have been stored.
+- eBay default rule (040, a trigger on `credentials`): a row **added or renamed** into either eBay name is stored as not the default, whatever code writes it, including old code that leaves `is_default` out. Only Make default changes that. Existing defaults are kept.
 - `ebay-sold-comps`: add `is_default = true` to its query, and answer `GET` with the name of its credential reader (`docs/shared-services/ebay-sold-comps.md`). Compare the repo copy with the deployed version before redeploying.
 - `seed-vault.mjs`: removed. It was a run-once loader; the import screen replaces it.
 - Imports never set `is_default`. Global imports are found by the global fallback.
@@ -115,7 +116,6 @@ A separate worktree at `C:\Users\david\Documents\mc-sandbox` with its own full l
 - **PC-only:** local Supabase ships well-known default keys (setup gives each sandbox its own and takes everything away from the `anon` role, see "Web pages on this PC" in the runbook) and Docker can publish ports to the whole network. Bind the stack and the app to `127.0.0.1`. If Docker Desktop ignores the binding, add a Windows Firewall block. Test from another device either way.
 - **Production build:** run with `next build` and `next start`, not `next dev`, whenever real keys are used.
 - **Project list:** made from live MC with a read-only query (see the runbook): `id`, `name`, `slug`, `tier`, `protected`, `stage`, keeping the same ids so rows land on the right project later. Copy no credentials down. Re-running setup keeps projects that are not in the list unless `--remove-missing` is confirmed.
-- **A sandbox built before `capture_credential` was added to 041** never gets it, because setup does not re-run a migration. Erase it and set it up again (`docs/runbooks/sandbox.md`, "What erases the sandbox"; its stored keys are lost, so keep copies).
 - **Data survives restarts.** Tests use a separate throwaway database, never this one. Document that `supabase db reset` and `supabase stop --no-backup` erase the sandbox.
 
 - **One way to start it:** with the sandbox env file present, `npm run dev`, `npm start` and `npm run build` refuse; only `sandbox:start` sets the marker `next.config.ts` asks for. `start` also refuses to create a database: after a rename or an erase, `setup` does that.
@@ -144,7 +144,7 @@ The order is what prevents breakage: until 042 runs, the database itself refuses
 
 ### Applying a migration
 
-Apply 040, 041 and 042 in the live project's SQL editor, one file at a time. Replace anything in `<angle brackets>`, brackets included. From the reviewed branch checkout, copy the file, paste it into the editor and run it. Do not use `supabase db push`: it would apply 042 early.
+Apply 040, 041 and 042 in the live project's SQL editor, one file at a time. Replace anything in `<angle brackets>`, brackets included. **Check the target before every paste:** the project ref in the SQL editor's address (`supabase.com/dashboard/project/<ref>/sql/...`) must equal `<live ref>`. From the reviewed branch checkout, copy the file, paste it into the editor and run it. Do not use `supabase db push`: it would apply 042 early.
 
 ```powershell
 Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
@@ -164,7 +164,7 @@ Get-Content -Raw -Encoding UTF8 supabase\migrations\041_save_credentials.sql | S
 Get-Content -Raw -Encoding UTF8 supabase\migrations\042_allow_duplicate_key_names.sql | Set-Clipboard
 ```
 
-Then check it worked with the preflight below (names only): after 040 and 041, three `column` rows and four `function` rows; after 042, no `name rule` row.
+Then check it worked with the preflight below (names only): after 040 and 041, three `column` rows, four `function` rows and one `trigger` row; after 042, no `name rule` row.
 
 ### Migration history
 
@@ -196,7 +196,7 @@ After step 6, and only once 042 has really been applied:
 supabase migration repair --status applied 042 --linked --project-ref <live ref>
 ```
 
-To see whether it worked, run the select above again: it should now list them. If the command fails or they are missing, stop and ask; nothing else depends on this record.
+To see whether it worked, run the select above again: it should now list them. If the command fails or they are missing, stop and ask; nothing else depends on this record. A failed history step does **not** mean the SQL failed: the SQL already ran in the editor, and the preflight shows what is there. Do not undo it.
 
 ### Preflight (read-only, run before step 1 and again before step 6)
 
@@ -212,6 +212,8 @@ UNION ALL SELECT 'column', column_name::text FROM information_schema.columns
   WHERE table_schema = 'public' AND table_name = 'credentials' AND column_name IN ('is_default', 'category', 'environment')
 UNION ALL SELECT 'function', proname::text FROM pg_proc
   WHERE pronamespace = 'public'::regnamespace AND proname IN ('save_credentials', 'make_default_credential', 'latest_credential_categories', 'capture_credential')
+UNION ALL SELECT 'trigger', tgname::text FROM pg_trigger
+  WHERE tgrelid = 'public.credentials'::regclass AND tgname = 'credentials_ebay_not_default' AND tgenabled <> 'D'
 ORDER BY 1, 2;
 ```
 
@@ -219,7 +221,7 @@ Before step 1:
 
 | Answer | Do |
 |---|---|
-| One or more `name rule` rows, no `stored twice`, no `column` or `function` rows | Expected. Go on. |
+| One or more `name rule` rows, no `stored twice`, no `column`, `function` or `trigger` rows | Expected. Go on. |
 | No `name rule` row, no `stored twice` | Live does not have the rule the order relies on. Add it, run the preflight again, then go on: `CREATE UNIQUE INDEX credentials_key_name_key ON public.credentials (key_name);` (042 removes it later.) |
 | Any `stored twice` row | Stop. Decide which copy of each name is the right one before applying anything. |
 | `name rule` row(s) and some or all `column` / `function` rows, no `stored twice` | 040 or 041 was applied before. Apply both again (safe to repeat) and go on. |
@@ -228,14 +230,34 @@ Before step 6 (the preflight cannot see the eBay function, so run `npm run deplo
 
 | Answer | Do |
 |---|---|
-| A `name rule` row, no `stored twice`, three `column` and four `function` rows | Expected. Apply 042 once `--check` has passed. |
-| Fewer than three `column` or four `function` rows | Do not apply 042. Apply 040 and 041 again, then repeat the preflight. |
+| A `name rule` row, no `stored twice`, three `column`, four `function` and one `trigger` row | Expected. Apply 042 once `--check` has passed. |
+| Fewer than three `column`, four `function` or one `trigger` row | Do not apply 042. Apply 040 and 041 again, then repeat the preflight. |
 | Any `stored twice` row | Stop: something removed the rule early. Make sure every reader in steps 2 to 4 runs the new code before anything else. |
 | No `name rule` row, everything else as expected | 042 has already run. Check the smoke test (step 5) passed; nothing to apply. |
 
 ### Steps
 
 The eBay function goes first, before the merge. The old one takes the only row of a name, default or not, so it must be gone before new code can store an eBay row that the owner did not choose. The new one works with the old app, and its request and response are unchanged for FlipRadar.
+
+**Release record.** Fill it in as you go, in a note outside the checkout (editing this file mid-launch fails step 2's clean check), then paste it here and commit after the launch. No keys or values.
+
+| Item | Value |
+|---|---|
+| Merged commit | |
+| Live ref | |
+| eBay backup folder (the dated folder name under `mc-ebay-backups`, from the first cutover) | |
+| Old app URL | |
+| New app URL | |
+| Readers checked (alias, each MCP checkout, eBay function, CodexQC skill) | |
+
+**Looking up one item without the cache.** The eBay function saves each search for 7 days (same words, ignoring capitals and extra spaces) and answers repeats from that, without using the Apify key. So pick something nobody has searched for: an unusual, specific item with its model number. Then run this in the SQL editor:
+
+```sql
+SELECT query_norm, scraped_at FROM public.ebay_sold_comps
+WHERE data_source = 'ebay_sold_apify_v2' ORDER BY scraped_at DESC LIMIT 3;
+```
+
+The top row must be your search, dated after your lookup. If it is not, the answer came from the cache or found no sales: try another item. That is the only result that counts.
 
 1. CodexQC passes. Push the branch and open the PR (if it says one already exists, go on). Push again after any later commit.
 
@@ -251,7 +273,7 @@ The eBay function goes first, before the merge. The old one takes the only row o
    gh pr create --base main --head feat/env-import --fill
    ```
 
-   Run the preflight. Apply 040, then 041, to live (Applying a migration), and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them.
+   Run the preflight. Apply 040, then 041, to live (Applying a migration), and record them (Migration history). The old code keeps working, and keys it adds in this window still become the name's default (040's column default), so lookups keep finding them. **Except the two eBay names:** 040's trigger stores them as not the default. So from here, change an eBay key by editing its existing row; do not delete it and add it again (the old app has no Make default). If that happens after step 2 and before step 3, comps stop: finish step 3 and press Make default on the new row.
 2. Deploy the new eBay function **before the merge**, from the reviewed branch checkout: the exact commit that will be merged.
    - Check the commit. `git status` must print nothing, and the last two commands the same id:
 
@@ -278,10 +300,14 @@ The eBay function goes first, before the merge. The old one takes the only row o
      WHERE is_default AND key_name IN ('EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN') ORDER BY key_name;
      ```
 
-   - **Compare the deployed eBay function with the repo** (same window; it only downloads). Each run saves into a new dated folder under `mc-ebay-backups` in your user folder. **Never delete those**: the first one is the only copy of the old live function. Every file the function ships must match one of: `69ec09d` (`main` as it was before this change), `origin/main` (a later reviewed change), `feat/env-import` (the reviewed branch) or `HEAD` (this checkout):
+   - **Compare the deployed eBay function with one named version** (same window; it only downloads). Each run saves into a new dated folder under `mc-ebay-backups` in your user folder. **Never delete those**: the first one is the only copy of the old live function. **Write that folder's name in the release record**; rollback uses exactly it. Every file the function ships must match `$base`: for the first cutover `69ec09d` (`main` as it was before this change). Only when repeating this step after a deploy, set `$base` to the commit that was last deployed.
 
      ```powershell
-     $t = Join-Path $HOME ("mc-ebay-backups\" + (Get-Date -Format "yyyy-MM-dd_HHmmss")); New-Item -ItemType Directory -Force "$t\supabase" | Out-Null
+     $base = "69ec09d"
+     ```
+
+     ```powershell
+     $t = Join-Path $HOME ("mc-ebay-backups\" + (Get-Date -Format "yyyy-MM-dd_HHmmss")); New-Item -ItemType Directory -Force "$t\supabase" | Out-Null; Split-Path $t -Leaf
      ```
 
      ```powershell
@@ -296,20 +322,18 @@ The eBay function goes first, before the merge. The old one takes the only row o
      $dir = "supabase/functions/ebay-sold-comps"
      $names = @("index.ts", "comparable.ts") + @(Get-ChildItem "$t\$dir" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring("$t\$dir\".Length).Replace('\', '/') }) | Sort-Object -Unique
      if (-not (Test-Path "$t\$dir\index.ts")) { "NOTHING DOWNLOADED: do not deploy" }
-     foreach ($ref in "69ec09d", "origin/main", "feat/env-import", "HEAD") {
-       $bad = @($names | Where-Object { if (-not (Test-Path "$t\$dir\$_")) { return $true }; git diff --quiet --ignore-space-at-eol "${ref}:$dir/$_" (git hash-object -w "$t\$dir\$_") 2>$null; $LASTEXITCODE -ne 0 })
-       if ($bad) { "$ref differs: $($bad -join ', ')" } else { "$ref MATCHES" }
-     }
+     $bad = @($names | Where-Object { if (-not (Test-Path "$t\$dir\$_")) { return $true }; git diff --quiet --ignore-space-at-eol "${base}:$dir/$_" (git hash-object -w "$t\$dir\$_") 2>$null; $LASTEXITCODE -ne 0 })
+     if ($bad) { "$base differs: $($bad -join ', ')" } else { "$base MATCHES" }
      ```
 
-     Any line says `MATCHES`: carry on. All say `differs`: the live function was changed outside the repo (a dashboard edit, or a deploy from an uncommitted checkout). **Do not deploy yet**, or it is overwritten. See what changed with `git diff --ignore-space-at-eol "origin/main:$dir/index.ts" (git hash-object -w "$t\$dir\index.ts")` (same for any other file named). Then either bring the change in through review (into this branch before the merge, into `main` after it) and repeat this step, or write down that it is dropped (what, and why, in `decisions.md`) and carry on: that note is the pass for the files it names. A failed download is not a match.
+     `MATCHES`: carry on. `differs`, even if the live copy matches some other commit: the live function is not what this launch expects (a later change, a dashboard edit, or a deploy from an uncommitted checkout). **Do not deploy yet**, or it is overwritten. See what changed with `git diff --ignore-space-at-eol "${base}:$dir/index.ts" (git hash-object -w "$t\$dir\index.ts")` (same for any other file named). Then either bring the change in through review (into this branch before the merge, into `main` after it) and repeat this step, or write down that it is dropped (what, and why, in `decisions.md`) and carry on: that note is the pass for the files it names. A failed download is not a match.
    - Deploy (needs `supabase login`). The script refuses source whose credential query does not filter on the default row, runs `supabase functions deploy ebay-sold-comps --no-verify-jwt` (JWT checking stays off as today; the function checks its own token), then waits until the endpoint reports the default-row-only reader on `GET`. The old function answers 405, so it cannot pass. The script reads no key.
 
      ```powershell
      npm run deploy:ebay-comps -- <live ref>
      ```
 
-   - Make one real comps call: have FlipRadar look up one item. It must return results. FlipRadar sends the token itself; never type it. If it fails, see Rollback, "Before the merge".
+   - Make one real comps call: have FlipRadar look up one item that is not in the cache (above). It must return results and pass the cache check. FlipRadar sends the token itself; never type it. If it fails, see Rollback, "Before the merge".
 3. Note the app's current production deployment, merge exactly that commit (this deploys the MC app), then note the new one (Rollback needs both). `<old app url>` is the newest production URL that is Ready in the first list. Right after the merge the new build is not Ready yet, and the newest Ready one is still the old app: run the second `vercel ls` until the **top** production row is Ready **and** its URL differs from `<old app url>`, and only then write it down as `<new app url>`. If the top row shows Error, stop and ask.
 
    ```powershell
@@ -389,7 +413,7 @@ The eBay function goes first, before the merge. The old one takes the only row o
 5. Smoke test. Each check must fail on the old code, not just work:
    - In the app, add a **Global** key `SMOKE_TEST` with the value `made-up-value`, environment Development. Edit it, tick "Agents can read this key", save, and reveal it.
    - `mc_get_credential` for `SMOKE_TEST`, through the alias and again through each local MCP server. Never use a real key here: the answer puts the value in the agent's transcript. The answer must contain an `environment` field. Old code answers without it: that reader is still old. Delete `SMOKE_TEST` when every reader has passed.
-   - This passes, and one eBay comps call returns results:
+   - This passes, and one eBay comps call for an item not in the cache (above) returns results:
 
      ```powershell
      Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
@@ -419,18 +443,18 @@ For every name other than the two eBay ones, old MCP or app code asking by name 
 
 ### Rollback
 
-**Before the merge**, the old eBay function may go back, as long as the only rows are ones the old code made (no new app or MCP server has written to live). Run the two-row query from step 2 first: not two rows, do not roll back. Then deploy the first download from step 2, which is what was live (not tried against live):
+**Before the merge**, the old eBay function may go back, as long as the only rows are ones the old code made (no new app or MCP server has written to live). Run the two-row query from step 2 first: not two rows, do not roll back. Then deploy the backup folder named in the release record, which is what was live (not tried against live):
 
 ```powershell
 Set-Location C:\Users\david\Documents\personal-os-worktrees\env-import
 ```
 
 ```powershell
-$old = Get-ChildItem "$HOME\mc-ebay-backups" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Where-Object { Test-Path "$($_.FullName)\supabase\functions\ebay-sold-comps\index.ts" } | Select-Object -First 1
+$old = Join-Path $HOME "mc-ebay-backups\<eBay backup folder>"
 ```
 
 ```powershell
-if ($old) { $old.FullName; supabase functions deploy ebay-sold-comps --no-verify-jwt --use-api --project-ref <live ref> --workdir $old.FullName } else { "No download found: stop and ask." }
+if (Test-Path "$old\supabase\functions\ebay-sold-comps\index.ts") { supabase functions deploy ebay-sold-comps --no-verify-jwt --use-api --project-ref <live ref> --workdir $old } else { "That folder has no download: stop and ask." }
 ```
 
 **After the merge, the old eBay function is never put back.** Fix forward, and deploy from the main folder, brought up to date first. If `git switch main` or `git pull` refuses (uncommitted changes, or the branch has diverged), stop and ask: an old folder would deploy old code and still say it passed.
@@ -451,7 +475,18 @@ git pull
 npm run deploy:ebay-comps -- <live ref>
 ```
 
-**An app or MCP rollback keeps the new eBay function**, which works with the old app because 040 stays. Before 042 nothing else is needed. After 042, first put the one-row-per-name rule back. The database refuses if any name is stored twice (then fix forward), and otherwise keeps old code safe from new duplicates:
+**An app or MCP rollback keeps the new eBay function**, which works with the old app because 040 stays. Its trigger stays too: an eBay key that old code adds or renames is not the default, and the old app has no Make default. So change an eBay key by editing its existing row. If one was deleted and added again, choose the new row by hand in the SQL editor (names and ids only):
+
+```sql
+SELECT id, key_name, project_id, created_at, is_default FROM public.credentials
+WHERE key_name IN ('EBAY_COMPS_SERVICE_TOKEN', 'APIFY_API_TOKEN') ORDER BY key_name, created_at;
+```
+
+```sql
+UPDATE public.credentials SET is_default = true WHERE id = '<row id>';
+```
+
+The database refuses if that name already has a default. Before 042 nothing else is needed. After 042, first put the one-row-per-name rule back. The database refuses if any name is stored twice (then fix forward), and otherwise keeps old code safe from new duplicates:
 
 ```sql
 BEGIN;

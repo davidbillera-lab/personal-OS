@@ -109,6 +109,10 @@ merged, the old function is never put back: fix forward.
 
 Empty result: `count:0`, `listings:[]`, prices `0` (not cached/persisted).
 
+Cache rule: a search with at least one sale is saved under its text (lower case, spaces collapsed; `limit` is not
+part of it) and answered from there for 7 days, without calling Apify. A test that must prove the Apify key works
+needs a search nobody has made (`specs/2026-12-22-env-import.md`, "Launch order").
+
 ## Error codes
 
 | Status | Meaning |

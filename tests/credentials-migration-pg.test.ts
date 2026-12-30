@@ -8,6 +8,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest'
 import { resolveCredential } from '../scripts/lib/credential-lookup.mjs'
+import { EBAY_COMPS_KEYS } from '../scripts/lib/credential-rules.mjs'
 import { ANON_LOCK_SQL } from '../scripts/lib/sandbox.mjs'
 
 const root = join(__dirname, '..')
@@ -273,6 +274,7 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
         const query = {
           select: () => query,
           eq: (column: string, value: string | boolean) => { where.push(`${column} = ${lit(value)}`); return query },
+          or: (filter: string) => { where.push(`(${filter.split(',').map(c => c.split('.eq.')).map(([k, v]) => `${k} = ${lit(v)}`).join(' OR ')})`); return query },
           then: (done: (r: unknown) => unknown) =>
             done({ data: JSON.parse(psql(db, `SELECT coalesce(json_agg(c), '[]') FROM credentials c WHERE ${where.join(' AND ')}`)), error: null }),
         }
@@ -371,13 +373,30 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     const db = clone('capture')
     migrate(db)
     const captured = (over: object, mayDefault?: boolean) => JSON.parse(psql(db, `SET ROLE service_role; ${captureSql(over, mayDefault)}`))
-    expect(captured({ key_name: 'NO' }, false)).toMatchObject({ name: 'PAIR', defaulted: false })
+    expect(captured({ key_name: 'NO' }, false)).toMatchObject({ name: 'PAIR', answer: 'none' })
     expect(defaultId(db, 'NO')).toBeNull()
-    expect(captured({}).defaulted).toBe(false)
-    expect(captured({ project_id: P2 }).defaulted).toBe(true)
+    expect(captured({}).answer).toBe('this')
+    expect(captured({ project_id: P2 }).answer).toBe('default')
     expect(pairRows(db)).toBe('project|t|f\nproject|f|f')
     expect(() => captured({})).toThrow('23505')
     expect(() => captured({ key_name: 'GONE', project_id: randomUUID() })).toThrow('23503')
+  })
+
+  it('capture answers who a name-only request gets once the row is in', (ctx) => {
+    needPg(ctx)
+    const db = clone('capture_answer')
+    migrate(db)
+    const answer = (over: object, mayDefault = true) => JSON.parse(psql(db, captureSql(over, mayDefault))).answer
+    // Not allowed to default: a lone global row still answers by name, itself or another.
+    expect(answer({ tier: 'global', project_id: null, environment: 'development' }, false)).toBe('this')
+    expect(answer({}, false)).toBe('global')
+    expect(answer({ tier: 'global', project_id: null, environment: 'live' }, false)).toBe('ambiguous')
+    expect(answer({ project_id: P2 }, false)).toBe('ambiguous')
+  })
+
+  it('the eBay comps names are the same list in SQL and JS', () => {
+    const list = /NEW\.key_name IN \(([^)]*)\)/.exec(MIGRATIONS[0])![1]
+    expect(list.split(',').map(s => s.trim().replace(/'/g, ''))).toEqual(EBAY_COMPS_KEYS)
   })
 
   it('capture waits for a global row being saved, and does not take the name over', async (ctx) => {

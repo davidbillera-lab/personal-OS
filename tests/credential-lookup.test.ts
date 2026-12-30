@@ -23,7 +23,7 @@ import { decrypt, encrypt } from '@/lib/crypto'
 import { callTool } from '@/lib/mcp-tools'
 
 type Row = Record<string, unknown>
-const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, logHang: false, oldRule: false, beforeValue: null as null | (() => void), valuesSent: 0 }
+const db = { credentials: [] as Row[], log: [] as Row[], inserts: 0, fail: false, logFail: false, logHang: false, oldRule: false, beforeValue: null as null | (() => void), valuesSent: 0, lookups: 0, noAnswer: false }
 const WARNING = 'The activity log entry for this could not be confirmed as written.'
 
 function conflicts(row: Row) {
@@ -72,19 +72,27 @@ beforeAll(async () => {
         db.inserts++
         const { p_row, p_may_default } = JSON.parse(body)
         const named = db.credentials.filter(r => r.key_name === p_row.key_name)
-        const defaulted = named.some(r => r.is_default)
-        const is_default = p_may_default && !defaulted && !named.some(r => r.tier === 'global')
+        const is_default = p_may_default && !named.some(r => r.is_default) && !named.some(r => r.tier === 'global')
         const row = { id: randomUUID(), ...p_row, is_default, is_mcp_accessible: false }
         if (conflicts(row)) return send(409, { code: '23505', message: 'duplicate key value violates unique constraint' })
         db.credentials.push(row)
-        return send(200, { id: row.id, name: row.name, defaulted })
+        if (db.noAnswer) return void req.socket.destroy() // committed, and the answer is lost
+        const all = [...named, row] as Row[]
+        const chosen = all.find(r => r.is_default)
+        const global = all.filter(r => r.tier === 'global')
+        const answer = chosen ? (chosen === row ? 'this' : 'default')
+          : global.length > 1 ? 'ambiguous' : global.length ? (global[0] === row ? 'this' : 'global') : 'none'
+        return send(200, { id: row.id, name: row.name, answer })
       }
-      const filters = [...url.searchParams].filter(([k]) => k !== 'select')
+      const filters = [...url.searchParams].filter(([k]) => k !== 'select' && k !== 'or')
+      const either = url.searchParams.get('or')?.slice(1, -1).split(',').map(c => c.split('.eq.')) // (a.eq.x,b.eq.y)
       const columns = url.searchParams.get('select')!.split(',')
       const wantsValue = columns.includes('value')
       if (wantsValue) db.beforeValue?.()
-      const matching = db.credentials.filter(r => filters.every(([k, v]) => `eq.${String(r[k])}` === v))
+      const matching = db.credentials.filter(r => filters.every(([k, v]) => `eq.${String(r[k])}` === v)
+        && (!either || either.some(([k, v]) => String(r[k]) === v)))
       if (wantsValue) db.valuesSent += matching.length
+      else db.lookups++
       send(200, matching
         .slice(0, 1000) // PostgREST's row cap
         .map(r => Object.fromEntries(columns.map(c => [c, r[c]]))))
@@ -125,7 +133,7 @@ afterAll(async () => {
   await new Promise(done => server.close(done))
 })
 
-beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, logHang: false, oldRule: false, beforeValue: null, valuesSent: 0 }) })
+beforeEach(() => { Object.assign(db, { credentials: [], log: [], inserts: 0, fail: false, logFail: false, logHang: false, oldRule: false, beforeValue: null, valuesSent: 0, lookups: 0, noAnswer: false }) })
 
 type Args = Record<string, string | undefined>
 type Call = (tool: string, args: Args) => Promise<string>
@@ -330,6 +338,32 @@ describe.each(servers)('%s', (_label, call, actor) => {
     expect(await capture('NEW_KEY', A)).toBeUndefined()
     db.credentials.push({ ...db.credentials[0], id: 'other', project_id: 'elsewhere', is_default: true })
     expect(await capture('NEW_KEY', B)).toMatch(/requests by key name only still go to the stored default, not this copy/)
+  })
+
+  it('chooses from one query, which never returns another project\'s non-default row', async () => {
+    add('b-only', { project_id: B })
+    add('global', { environment: 'live' })
+    add('default', { project_id: B, environment: 'development', is_default: true })
+    for (const [args, value] of [[{}, 'default'], [{ project_id: A }, 'global'], [{ environment: 'live' }, 'global']] as const) {
+      db.lookups = 0
+      expect((await get(args)).value).toBe(value)
+      expect(db.lookups).toBe(1)
+    }
+  })
+
+  it('capture says when name-only requests go to a global copy, or are refused', async () => {
+    const note = async (args: Args) => JSON.parse(await call('mc_capture_credential', { name: 'my key', value: 'x', ...args })).note
+    add('global-dev', { environment: 'development' })
+    expect(await note({ project_id: A })).toMatch(/still go to the stored global copy, not this one\. Pass project_id/)
+    expect(await note({ environment: 'live' })).toMatch(/refused: there are several global copies\. Pass environment/)
+    expect(await note({ project_id: B })).toMatch(/several global copies/)
+  })
+
+  it('a capture that got no answer is said to be possibly stored, not refused', async () => {
+    db.noAnswer = true
+    await expect(call('mc_capture_credential', { name: 'my key', value: 'x' })).rejects.toThrow(
+      'No answer from the database for MY_KEY: it might have been stored. Check the Vault before trying again.')
+    expect(db.log).toHaveLength(0)
   })
 
   it('vault writes refuse the credential type', async () => {

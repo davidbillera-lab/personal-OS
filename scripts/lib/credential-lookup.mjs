@@ -30,20 +30,16 @@ export async function resolveCredential(supabase, { key_name, project_id, enviro
   const pid = projectId(project_id)
   const env = oneOf(environment, ['development', 'live'])
 
-  // Only the rows that can answer: never every project's copy of the name (those can pass the row cap).
-  const fetchRows = async (column, value) => {
-    const { data, error } = await supabase.from('credentials').select(LOOKUP_COLUMNS).eq('key_name', key_name).eq(column, value)
-    if (error || !data) throw new Error(`Credential lookup failed for ${key_name}: database error`)
-    return data
-  }
+  // Only the rows that can answer, never every project's copy of the name (those can pass the row cap).
+  // One query, so the choice is made from one state of the table. pid is a checked UUID: safe in filter text.
+  const byNameOnly = !pid && !env
+  const inPlay = ['tier.eq.global', ...(pid ? [`project_id.eq.${pid}`] : []), ...(byNameOnly ? ['is_default.eq.true'] : [])].join(',')
 
   // Twice: if the chosen row changes before its value is read, the choice is made again, once.
   for (let attempt = 0; attempt < 2; attempt++) {
-    let row = !pid && !env ? (await fetchRows('is_default', true))[0] : undefined
-    if (!row) {
-      const rows = [...(await fetchRows('tier', 'global')), ...(pid ? await fetchRows('project_id', pid) : [])]
-      row = choose(rows, key_name, pid, env)
-    }
+    const found = await supabase.from('credentials').select(LOOKUP_COLUMNS).eq('key_name', key_name).or(inPlay)
+    if (found.error || !found.data) throw new Error(`Credential lookup failed for ${key_name}: database error`)
+    const row = (byNameOnly ? found.data.find((r) => r.is_default === true) : undefined) ?? choose(found.data, key_name, pid, env)
     // Checked after choosing: a blocked row is refused, never swapped for another.
     if (row.is_mcp_accessible !== true) throw new Error(`Credential ${key_name} is not MCP-accessible`)
     const { data, error } = await supabase
@@ -80,7 +76,8 @@ function choose(rows, key_name, pid, env) {
 /**
  * Encrypts and stores a value with agent access off. It becomes the name-only default only if
  * nothing answers that name yet: no default, and no global row (which name-only lookups fall back to).
- * Never for the eBay names: there the owner chooses, and `note` says so.
+ * Never for the eBay names: there the owner chooses. `note` says when a request by name only gets another
+ * row or none, and what to do.
  * @returns {Promise<{ id: string, name: string, key_name: string, project_id: string | null, environment: string | null, note?: string }>}
  */
 export async function captureCredential(supabase, { name, value, encrypt, description, project_id, environment }) {
@@ -125,12 +122,28 @@ export async function captureCredential(supabase, { name, value, encrypt, descri
       : `${key_name} is already stored under another project or environment, and the database cannot hold a second copy of a name until its upgrade is finished. Nothing was saved.`)
   }
   if (error?.code === '23503') throw new Error('Project not found')
-  if (error || !data) throw new Error(`Could not store ${key_name}: database error`)
-  const { defaulted, ...stored } = data
-  const note = defaulted
-    ? `${key_name} was stored, but requests by key name only${ownerChooses ? ' and eBay comps' : ''} still go to the stored default, not this copy, until the owner edits that row or uses Make default in the Vault.`
-    : ownerChooses
-      ? `${key_name} was stored but not made the default. eBay comps will not use it until the owner chooses Make default in the Vault.`
-      : undefined
+  // No error code: the database never answered (timeout, dropped connection), so the write may have landed.
+  if (error ? !error.code : !data) {
+    throw new Error(`No answer from the database for ${key_name}: it might have been stored. Check the Vault before trying again.`)
+  }
+  if (error) throw new Error(`Could not store ${key_name}: database error`)
+  const { answer, ...stored } = data
+  const note = captureNote(key_name, answer, ownerChooses)
   return { ...stored, key_name, project_id: pid, environment: env, ...(note ? { note } : {}) }
+}
+
+// `answer`: who a request by name only gets now, from capture_credential.
+function captureNote(key_name, answer, ebay) {
+  if (answer === 'default') {
+    return `${key_name} was stored, but requests by key name only${ebay ? ' and eBay comps' : ''} still go to the stored default, not this copy, until the owner edits that row or uses Make default in the Vault.`
+  }
+  const elsewhere = {
+    global: 'Requests by key name only still go to the stored global copy, not this one. Pass project_id (and environment if asked) to get this one once agent access is on, or the owner uses Make default in the Vault.',
+    ambiguous: 'Requests by key name only are refused: there are several global copies. Pass environment (development or live), or the owner uses Make default in the Vault.',
+  }[answer]
+  if (ebay) {
+    return [`${key_name} was stored but not made the default. eBay comps will not use it until the owner chooses Make default in the Vault.`, elsewhere]
+      .filter(Boolean).join(' ')
+  }
+  return elsewhere && `${key_name} was stored. ${elsewhere}`
 }

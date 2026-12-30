@@ -89,24 +89,32 @@ GRANT EXECUTE ON FUNCTION public.make_default_credential(uuid, timestamptz, uuid
 
 -- One MCP capture: whether the new row becomes the name-only default is decided and written in one step, one capture
 -- or save of that name at a time. It does only if the caller allows it and nothing answers the name yet (no default,
--- no global row). Agent access is off. "defaulted" says whether a default was already there.
+-- no global row). Agent access is off. "answer" says who a request by name only gets now, read in the same step:
+-- 'this' row, the other 'default', another 'global' row, refused as 'ambiguous', or 'none'.
 CREATE OR REPLACE FUNCTION public.capture_credential(p_row jsonb, p_may_default boolean) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   wanted text := p_row->>'key_name';
-  had_default boolean;
   made jsonb;
+  answer text;
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended('credentials:' || wanted, 0));
-  had_default := EXISTS (SELECT 1 FROM public.credentials WHERE key_name = wanted AND is_default);
   INSERT INTO public.credentials AS c (name, key_name, value, tier, project_id, environment, notes, is_default, is_mcp_accessible)
   SELECT name, key_name, value, tier, project_id, environment, notes,
-    p_may_default AND NOT had_default
+    p_may_default
+      AND NOT EXISTS (SELECT 1 FROM public.credentials d WHERE d.key_name = wanted AND d.is_default)
       AND NOT EXISTS (SELECT 1 FROM public.credentials g WHERE g.key_name = wanted AND g.tier = 'global'),
     false
   FROM jsonb_populate_record(NULL::public.credentials, p_row)
-  RETURNING jsonb_build_object('id', c.id, 'name', c.name, 'defaulted', had_default) INTO made;
-  RETURN made;
+  RETURNING jsonb_build_object('id', c.id, 'name', c.name) INTO made;
+  SELECT CASE
+      WHEN bool_or(is_default) THEN CASE WHEN bool_or(is_default AND id = (made->>'id')::uuid) THEN 'this' ELSE 'default' END
+      WHEN count(*) FILTER (WHERE tier = 'global') > 1 THEN 'ambiguous'
+      WHEN bool_or(tier = 'global') THEN CASE WHEN bool_or(tier = 'global' AND id = (made->>'id')::uuid) THEN 'this' ELSE 'global' END
+      ELSE 'none'
+    END INTO answer
+  FROM public.credentials WHERE key_name = wanted;
+  RETURN made || jsonb_build_object('answer', answer);
 EXCEPTION WHEN OTHERS THEN
   RAISE EXCEPTION 'credential capture refused' USING ERRCODE = SQLSTATE;
 END $$;
