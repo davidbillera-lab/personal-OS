@@ -3,7 +3,7 @@ import { parseEnv } from '../lib/env-parse'
 import {
   buildCandidates, buildImportRows, isKeyName, keptText, noteText, resultText,toSaveRows, tooBigToSend,
   copyValue, dropFlight, landFlight, newFlight, startFlight, valueToSend,
-  deleteText, draftChanged, keepOnly, landReveal, makeDefaultText, mergeRefresh, standing, unfoundText, type NameRow, type Standing, selectAllNew, tickRow,MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
+  deleteText, draftChanged, keepOnly, landReveal, makeDefaultText, mergeRefresh, standing, unfoundText, type NameRow, type Standing, selectAllNew, tickRow, movedAway, movedText, newest, nowText, revealKey,MAX_EXAMPLES, MAX_REQUEST_BYTES, MAX_ROWS, MAX_VALUE_BYTES, type PreviewRow,
 } from '../lib/credential-rules'
 import { valueProblem } from '../scripts/lib/credential-rules.mjs'
 
@@ -215,7 +215,7 @@ describe('what is said before a change', () => {
     expect(del(mine, [mine, named('g'), named('h')])).toMatch(/refused until they name an environment/)
     expect(del(named('g'), [named('g')])).toMatch(/only global copy[\s\S]*will stop working/)
     expect(del(named('g'), [named('g'), named('h', { environment: 'development' })])).toMatch(/refused now\. After this they will select the Global, Development value\./)
-    expect(del(named('g'), [named('g'), mine])).toBe('Delete "n"? This cannot be undone.')
+    expect(del(named('g'), [named('g'), mine])).toMatch(/^Delete "n"\? This cannot be undone\.\n\nThis goes by the keys as this page last loaded them\./)
     expect(del(mine, [mine], 'EBAY_COMPS_SERVICE_TOKEN')).toMatch(/eBay comps stops within 5 minutes and stays stopped until you use Make default on another row\. Nothing else fills it\./)
     expect(standing('A', 'g', [named('g')])).toMatchObject({ answer: 'this', noDefault: true })
   })
@@ -236,5 +236,54 @@ describe('drafts and revealed values', () => {
     expect(landReveal(held, 'b', 'two')).toEqual({ a: 'one', b: 'two' })
     expect(landReveal(keepOnly(held, ['a']), 'b', 'two')).toEqual({ a: 'one' })
     expect(landReveal(held, 'a', null)).toEqual({ b: null })
+  })
+})
+
+describe('what is said after a change', () => {
+  const at = { project_id: null, tier: 'global' as const, environment: 'live' as const }
+
+  it('words a confirmation as of the last load, and the outcome as stored now', () => {
+    expect(makeDefaultText('A', 'Global, Live', null, true)).toMatch(/as this page last loaded them/)
+    expect(nowText('A', { key_name: 'A', answer: 'other', noDefault: true, at, off: true }, []))
+      .toBe('As stored now, requests for A by key name only select the Global, Live value, where agent access is off, so they are refused.')
+    expect(nowText('A', { key_name: 'A', answer: 'this', noDefault: false }, [])).toMatch(/select this row\.$/)
+    expect(nowText('APIFY_API_TOKEN', { key_name: 'APIFY_API_TOKEN', answer: 'none', noDefault: true }, [])).toMatch(/find nothing\. eBay comps has no key/)
+    expect(nowText('A', null, [])).toMatch(/could not be checked/)
+  })
+
+  const item = (id: string, over: Partial<NameRow> = {}): NameRow => ({ id, project_id: 'x', tier: 'project', environment: 'live', is_default: false, is_mcp_accessible: true, ...over })
+  const shared = (id: string, over: Partial<NameRow> = {}) => item(id, { project_id: null, tier: 'global', ...over })
+
+  it('names only the environments that stop getting the edited row', () => {
+    const row = item('p') // now Live, was Both
+    expect(movedAway([row], row, 'both')).toEqual([{ environment: 'development' }])
+    expect(movedAway([row, shared('g', { environment: 'development' })], row, 'both'))
+      .toEqual([{ environment: 'development', at: { project_id: null, tier: 'global', environment: 'development' }, off: false }])
+    // Another project row covered Development all along, so this row never answered it.
+    expect(movedAway([row, item('q', { environment: 'development' })], row, 'both')).toEqual([])
+    // A gained match is not a lost one.
+    expect(movedAway([row], row, null)).toEqual([])
+    const lone = shared('g', { environment: null })
+    expect(movedAway([lone], lone, 'live')).toEqual([{ environment: 'live' }])
+    expect(movedText('A', [{ environment: 'live' }], null, [])).toBe('Because the label changed, a request for A naming no project (or one with no copy of its own) and Live no longer gets this row: it finds nothing.')
+    expect(movedText('A', undefined, 'x', [{ id: 'x', name: 'Alpha' }])).toBe('')
+    expect(movedText('A', undefined, 'x', [], true)).toMatch(/could not be checked/)
+  })
+})
+
+describe('after a write from this page', () => {
+  it('drops what was revealed and lands nowhere what was pending, though the row is the same', () => {
+    const row = { id: 'r', updated_at: 'v1' }
+    const held = { [revealKey(0, row)]: 'old', [revealKey(0, { id: 's', updated_at: 'v1' })]: null }
+    const after = keepOnly(held, [revealKey(1, row), revealKey(1, { id: 's', updated_at: 'v1' })])
+    expect(after).toEqual({})
+    expect(landReveal(after, revealKey(0, { id: 's', updated_at: 'v1' }), 'old')).toEqual({})
+  })
+
+  it('lets only the newest load set the list', () => {
+    const load = newest()
+    const first = load()
+    const second = load()
+    expect([first(), second()]).toEqual([false, true])
   })
 })

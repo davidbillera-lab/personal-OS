@@ -1,6 +1,6 @@
 import { processEnv, resetEnv } from '@next/env'
 import { describe, expect, it } from 'vitest'
-import { environmentWarning, parseEnv } from '../lib/env-parse'
+import { decodeEnvFile, environmentWarning, parseEnv } from '../lib/env-parse'
 
 // What Next itself would load from these contents (no files are read).
 function nextLoads(contents: string): Record<string, string> {
@@ -248,5 +248,26 @@ describe('limits on what is listed', () => {
     const [entry] = parseEnv('ZQA=1\n'.repeat(1000)).entries
     expect(entry.warnings[0].message).toBe(`ZQA is set on lines ${Array.from({ length: 20 }, (_, i) => i + 1).join(', ')} and 980 more; line 1000 is used`)
     expect(parseEnv('ZQA=1\n'.repeat(30) + 'ZQA=').problems[0].reason).toContain('and 10 more)')
+  })
+})
+
+describe('decodeEnvFile', () => {
+  const text = 'A=caf\u00e9 \u{1F511}\n'
+  const utf16 = (s: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(s, 'utf16le')])
+
+  it('reads UTF-8 with or without a mark, and UTF-16 with one', () => {
+    for (const bytes of [Buffer.from(text), Buffer.from('\ufeff' + text), utf16(text), Buffer.from(utf16(text)).swap16()]) {
+      expect(decodeEnvFile(new Uint8Array(bytes))).toBe(text)
+    }
+  })
+
+  it('refuses anything else instead of guessing', () => {
+    for (const bytes of [
+      Buffer.from('A=caf\u00e9', 'latin1'),        // a Windows legacy code page
+      Buffer.from('A=1', 'utf16le'),              // UTF-16 with no mark
+      utf16('A=1').subarray(0, 7),                // cut in half
+      utf16('A=\ud800'),                          // half a character
+      Buffer.from([0x41, 0x3d, 0x00]),
+    ]) expect(decodeEnvFile(new Uint8Array(bytes))).toBeNull()
   })
 })

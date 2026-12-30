@@ -138,6 +138,26 @@ const EXAMPLES = 20
 const listed = (lines: number[], total: number) =>
   total > lines.length ? `${lines.join(', ')} and ${total - lines.length} more` : lines.join(', ')
 
+// A chosen file's text, or null unless it is UTF-8, or UTF-16 with a byte-order mark (PowerShell 5.1 writes that).
+// Never a best guess: a swapped-in replacement character would be saved as part of a value.
+export function decodeEnvFile(bytes: Uint8Array): string | null {
+  const le = bytes[0] === 0xff && bytes[1] === 0xfe
+  const be = bytes[0] === 0xfe && bytes[1] === 0xff
+  let data = bytes
+  if (be) {
+    if (bytes.length % 2) return null
+    data = new Uint8Array(bytes)
+    for (let i = 0; i < data.length; i += 2) [data[i], data[i + 1]] = [data[i + 1], data[i]]
+  }
+  try {
+    const text = new TextDecoder(le || be ? 'utf-16le' : 'utf-8', { fatal: true }).decode(data)
+    // A NUL means another encoding (UTF-16 without a mark, UTF-32) or not a text file at all.
+    return text.includes('\0') ? null : text
+  } catch {
+    return null
+  }
+}
+
 export function parseEnv(text: string): { entries: EnvEntry[]; problems: EnvProblem[]; problemCount: number } {
   const s = text.replace(/\r\n?/g, '\n')
   const { skip, lineEnd, match } = scanner(s)

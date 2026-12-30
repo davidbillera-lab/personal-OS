@@ -102,6 +102,58 @@ export function keptText(kept: Standing[] | undefined, projects: ProjectName[], 
   ].filter(Boolean).join(' ')
 }
 
+// Said in a confirmation: it was worked out in the browser, and another tab may have changed things since.
+const AS_LOADED = 'This goes by the keys as this page last loaded them. What answers by name is checked again afterwards.'
+
+// After a delete or a default move: `now` is what the database says answers the name. null: it could not be asked.
+export function nowText(key: string, now: Standing | null, projects: ProjectName[]): string {
+  if (!now) return `Done, but who now answers requests for ${key} by key name only could not be checked. Look in the Vault for the Default badge, or a single Global copy.`
+  const off = now.off ? ', where agent access is off, so they are refused' : ''
+  const who = now.answer === 'this' ? `select this row${off}`
+    : now.answer === 'other' ? `select the ${placeName(now.at!, projects)} value${off}`
+    : now.answer === 'choose' ? 'are refused until they name an environment'
+    : 'find nothing'
+  const ebay = !isEbay(key) ? ''
+    : now.noDefault ? ' eBay comps has no key to use until you press Make default on a row.'
+    : ' eBay comps uses the default too, within 5 minutes.'
+  return `As stored now, requests for ${key} by key name only ${who}.${ebay}`
+}
+
+type ScopedEnvironment = 'development' | 'live'
+// A request that names an environment used to get the edited row and now does not. `at`: what it gets instead.
+export type Moved = { environment: ScopedEnvironment; at?: Place; off?: boolean }
+
+// The lookup rule of credential-lookup.mjs for a request that names an environment.
+function scopedAnswer(rows: NameRow[], project_id: string | null, environment: ScopedEnvironment): NameRow | undefined {
+  const global = rows.filter(r => r.tier === 'global')
+  for (const set of project_id ? [rows.filter(r => r.project_id === project_id), global] : [global]) {
+    const match = set.find(r => r.environment === environment) ?? set.find(r => r.environment === 'both')
+    if (match) return match
+  }
+}
+
+/** `rows`: this name's global rows and its project's, as stored now. `was`: the row's label before the edit. */
+export function movedAway(rows: NameRow[], row: { id: string; project_id: string | null }, was: Environment | null): Moved[] {
+  const before = rows.map(r => (r.id === row.id ? { ...r, environment: was } : r))
+  return (['development', 'live'] as const).flatMap(environment => {
+    if (scopedAnswer(before, row.project_id, environment)?.id !== row.id) return []
+    const next = scopedAnswer(rows, row.project_id, environment)
+    if (next?.id === row.id) return []
+    if (!next) return [{ environment }]
+    const { project_id, tier } = next
+    return [{ environment, at: { project_id, tier, environment: next.environment }, off: !next.is_mcp_accessible }]
+  })
+}
+
+export function movedText(key: string, moved: Moved[] | undefined, project_id: string | null, projects: ProjectName[], unchecked?: boolean): string {
+  if (unchecked) return `Saved, but what requests naming an environment now get for ${key} could not be checked.`
+  const who = project_id ? `the project ${projectName({ project_id, tier: 'project' }, projects)}` : 'no project (or one with no copy of its own)'
+  return (moved ?? []).map(m => {
+    const gets = m.at ? `gets the ${placeName(m.at, projects)} value${m.off ? ', where agent access is off, so it is refused' : ''}` : 'finds nothing'
+    return `Because the label changed, a request for ${key} naming ${who} and ${ENVIRONMENT_LABELS[m.environment]} no longer gets this row: it ${gets}.`
+  }).join(' ')
+}
+
 // After a timeout the entry may or may not have landed, so this does not say it failed.
 export const LOG_FAILED_NOTE = 'but the activity log entry could not be confirmed.'
 
@@ -120,6 +172,7 @@ export function makeDefaultText(key: string, to: string, from: string | null, ag
     agentsCanRead ? '' : 'Agent access is off on this row, so those requests will be refused until you turn it on.',
     isEbay(key) ? 'eBay comps will use this value too, within 5 minutes.' : '',
     losesDraft ? DRAFT_LOST : '',
+    AS_LOADED,
   ].filter(Boolean).join('\n\n')
 }
 
@@ -144,10 +197,21 @@ export function deleteText(row: { id: string; name: string; key_name: string; is
     `Delete "${row.name}"? This cannot be undone.`,
     effect,
     row.is_default && isEbay(key) ? 'eBay comps stops within 5 minutes and stays stopped until you use Make default on another row. Nothing else fills it.' : '',
+    AS_LOADED,
   ].filter(Boolean).join('\n\n')
 }
 
 // Revealed values (null: asked for, no answer yet) are held only for the row versions on screen.
+// `changes` counts the writes this page has made: after one, nothing revealed before it stands, reloaded or not.
+export const revealKey = (changes: number, row: { id: string; updated_at: string }) => `${changes} ${row.id} ${row.updated_at}`
+/** @returns a function that starts a load and answers whether it is still the newest one */
+export function newest() {
+  let last = 0
+  return () => {
+    const mine = ++last
+    return () => mine === last
+  }
+}
 /** @returns `held` itself when nothing has to go */
 export function keepOnly<T>(held: Record<string, T>, keys: string[]): Record<string, T> {
   const stay = Object.keys(held).filter(k => keys.includes(k))

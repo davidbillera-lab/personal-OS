@@ -6,8 +6,8 @@ import { Credential, VaultItem, VaultItemType } from '@/lib/types'
 import { revalidatePath } from 'next/cache'
 import { embedVaultItem } from '@/lib/vault'
 import { requireOwner } from '@/lib/owner'
-import { CONFLICT, DEFAULT_STALE, DELETE_STALE, EDIT_STALE, editUpdates, followUp, isUuid, isVersion, type CredentialEdit } from '@/lib/credential-write'
-import { LOG_FAILED_NOTE, type Environment, type Standing } from '@/lib/credential-rules'
+import { CONFLICT, DEFAULT_STALE, DELETE_STALE, EDIT_STALE, answersNow, editUpdates, followUp, isUuid, labelMoves, isVersion, type CredentialEdit } from '@/lib/credential-write'
+import { LOG_FAILED_NOTE, type Environment, type Moved, type Standing } from '@/lib/credential-rules'
 import { environmentWarning } from '@/lib/env-parse'
 import { fetchAllRows } from '@/lib/paginate'
 import { decryptAndLog, logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
@@ -44,31 +44,36 @@ async function committed(done: string, action: string, userId: string, row: LogR
   return logged ? {} : { warning: `${done}, ${LOG_FAILED_NOTE}` }
 }
 
-// A label change with the value left as it is gets the same test/live check as a new value.
-async function labelCheck(id: string, version: string, environment: Environment): Promise<{ error?: string; confirm?: string } | null> {
+const UNCHECKED = 'Could not check the change. Nothing was saved.'
+
+// The row as the form was opened, read before a label change: its old label, and the value to check.
+async function beforeChange(id: string, version: string): Promise<{ row: { value: string; environment: Environment | null } } | { error: string }> {
   try {
     const { data, error } = await createAdminSupabaseClient()
       .from('credentials').select('value, environment').eq('id', id).eq('updated_at', version).maybeSingle()
-    if (error) return { error: 'Could not check the change. Nothing was saved.' }
-    if (!data) return { error: EDIT_STALE }
-    if (data.environment === environment) return null
-    let value
-    try {
-      value = decrypt(data.value)
-    } catch {
-      return null // unreadable: there is nothing to check
-    }
-    const warning = environmentWarning(value, environment)
-    return warning ? { confirm: warning.message } : null
+    if (error) return { error: UNCHECKED }
+    return data ? { row: data } : { error: EDIT_STALE }
   } catch {
-    return { error: 'Could not check the change. Nothing was saved.' }
+    return { error: UNCHECKED }
   }
+}
+
+// A label change with the value left as it is gets the same test/live check as a new value.
+function labelWarning(stored: string, environment: Environment): string | null {
+  let value
+  try {
+    value = decrypt(stored)
+  } catch {
+    return 'Could not check the stored value' // it cannot be read, so it is not known to fit the label
+  }
+  return environmentWarning(value, environment)?.message ?? null
 }
 
 // version: the updated_at the form or row was opened with.
 // confirmed: the label the user agreed to after being warned, for this version.
 // kept, unchecked: what requests by name only select after a changed value, or that it could not be asked.
-export async function updateCredential(id: string, version: string, params: CredentialEdit, confirmed?: Environment): Promise<Changed & { confirm?: string; kept?: Standing[]; unchecked?: boolean }> {
+// moved, movesUnchecked: the same for requests naming an environment, after a changed label.
+export async function updateCredential(id: string, version: string, params: CredentialEdit, confirmed?: Environment): Promise<Changed & { confirm?: string; kept?: Standing[]; unchecked?: boolean; moved?: Moved[]; movesUnchecked?: boolean }> {
   const { userId } = await requireOwner()
   if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
   let edit
@@ -79,9 +84,17 @@ export async function updateCredential(id: string, version: string, params: Cred
   }
   if ('error' in edit) return { error: edit.error }
   const { environment, value } = edit.updates
-  if (environment && value === undefined && confirmed !== environment) {
-    const refused = await labelCheck(id, version, environment)
-    if (refused) return refused
+  let was: Environment | null | undefined // set only when the label is changing
+  if (environment !== undefined) {
+    const before = await beforeChange(id, version)
+    if ('error' in before) return { error: before.error }
+    if (before.row.environment !== environment) {
+      was = before.row.environment
+      if (environment && value === undefined && confirmed !== environment) {
+        const warning = labelWarning(before.row.value, environment)
+        if (warning) return { confirm: warning }
+      }
+    }
   }
   let row: LogRow
   try {
@@ -95,14 +108,23 @@ export async function updateCredential(id: string, version: string, params: Cred
   } catch {
     return { error: unconfirmed('change') }
   }
-  const [answer, after] = await Promise.all([
+  const [answer, after, moves] = await Promise.all([
     committed('Saved', 'edit', userId, row),
     value === undefined ? {} : followUp(createAdminSupabaseClient(), [row]),
+    was === undefined ? {} : labelMoves(createAdminSupabaseClient(), row, was),
   ])
+  return { ...answer, ...after, ...moves }
+}
+
+// now, unchecked: who answers the name after the change, read from the database, or that it could not be asked.
+type Rerouted = Changed & { now?: Standing; unchecked?: boolean }
+
+async function rerouted(done: string, action: string, userId: string, row: LogRow): Promise<Rerouted> {
+  const [answer, after] = await Promise.all([committed(done, action, userId, row), answersNow(createAdminSupabaseClient(), row)])
   return { ...answer, ...after }
 }
 
-export async function deleteCredential(id: string, version: string): Promise<Changed> {
+export async function deleteCredential(id: string, version: string): Promise<Rerouted> {
   const { userId } = await requireOwner()
   if (!isUuid(id) || !isVersion(version)) return { error: 'That key was not found.' }
   let row: LogRow
@@ -115,12 +137,12 @@ export async function deleteCredential(id: string, version: string): Promise<Cha
   } catch {
     return { error: unconfirmed('delete') }
   }
-  return committed('Deleted', 'delete', userId, row)
+  return rerouted('Deleted', 'delete', userId, row)
 }
 
 // Makes one row the answer to name-only lookups. Agent access is left as it is.
 // currentDefault: the default the user was told about, or null for none.
-export async function makeDefaultCredential(id: string, version: string, currentDefault: string | null): Promise<Changed> {
+export async function makeDefaultCredential(id: string, version: string, currentDefault: string | null): Promise<Rerouted> {
   const { userId } = await requireOwner()
   if (!isUuid(id) || !isVersion(version) || (currentDefault !== null && !isUuid(currentDefault))) return { error: 'That key was not found.' }
   let row: LogRow
@@ -137,7 +159,7 @@ export async function makeDefaultCredential(id: string, version: string, current
   } catch {
     return { error: unconfirmed('change') }
   }
-  return committed('Default changed', 'make_default', userId, row)
+  return rerouted('Default changed', 'make_default', userId, row)
 }
 
 // version: the one the row on screen shows. A value is only given for that version.

@@ -128,6 +128,11 @@ function query(table: string) {
     update: (p: Row) => { op = 'update'; patch = p; return q },
     delete: () => { op = 'delete'; return q },
     eq: (c: string, v: unknown) => { if (asked) asked.eq[c] = v; filters.push(r => r[c] === v); return q },
+    or: (expr: string) => {
+      const any = expr.split(',').map(part => part.split('.eq.'))
+      filters.push(r => any.some(([c, v]) => String(r[c]) === v))
+      return q
+    },
     in: (c: string, v: unknown[]) => { filters.push(r => v.includes(r[c])); return q },
     not: (c: string) => { filters.push(r => r[c] !== null && r[c] !== undefined); return q },
     order: (c: string, o?: { ascending?: boolean }) => { orders.push([c, o?.ascending ?? true]); return q },
@@ -420,9 +425,9 @@ describe('save', () => {
     creds().push(stored())
     const note = (done: string) => ({ warning: `${done}, but the activity log entry could not be confirmed.` })
     expect(await revealCredential(ROW_ID, V0)).toEqual({ value: 'old-value', ...note('Shown') })
-    expect(await makeDefaultCredential(ROW_ID, V0, ROW_ID)).toEqual(note('Default changed'))
+    expect(await makeDefaultCredential(ROW_ID, V0, ROW_ID)).toMatchObject(note('Default changed'))
     expect(await updateCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string, { notes: 'n' })).toEqual(note('Saved'))
-    expect(await deleteCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string)).toEqual(note('Deleted'))
+    expect(await deleteCredential(ROW_ID, creds().find(r => r.id === ROW_ID)!.updated_at as string)).toMatchObject(note('Deleted'))
     spy.mockRestore()
     expect(new Set(logs.flat())).toEqual(new Set(['[credentials] activity log write failed']))
   })
@@ -516,7 +521,7 @@ describe('editing a stored credential', () => {
   beforeEach(() => { creds().push(stored()) })
 
   it('stores exactly the string it is sent, and can clear the notes', async () => {
-    expect(await updateCredential(ROW_ID, V0, { value: ' padded\nvalue ', notes: null, environment: null })).toEqual({})
+    expect(await updateCredential(ROW_ID, V0, { value: ' padded\nvalue ', notes: null, environment: null })).toEqual({ moved: [{ environment: 'development' }] })
     expect(decrypt(creds()[0].value as string)).toBe(' padded\nvalue ')
     expect(creds()[0]).toMatchObject({ notes: null, environment: null })
     expect(creds()[0].updated_at).not.toBe(V0)
@@ -546,7 +551,7 @@ describe('editing a stored credential', () => {
 
   it('moves the name-only default without touching agent access', async () => {
     creds().push(stored({ id: OTHER_ID, project_id: PROJECT2, is_default: false, is_mcp_accessible: false }))
-    expect(await makeDefaultCredential(OTHER_ID, V0, ROW_ID)).toEqual({})
+    expect(await makeDefaultCredential(OTHER_ID, V0, ROW_ID)).toEqual({ now: { key_name: 'API_KEY', answer: 'this', noDefault: false, off: true } })
     expect(creds().map(r => [r.is_default, r.is_mcp_accessible])).toEqual([[false, true], [true, false]])
   })
 
@@ -585,7 +590,7 @@ describe('editing a stored credential', () => {
     expect(warned).toEqual({ confirm: 'This is a Stripe test key, being saved as Live' })
     expect(await updateCredential(ROW_ID, V0, { environment: 'live' }, 'both')).toEqual(warned)
     expect(state.writes).toEqual([])
-    expect(await updateCredential(ROW_ID, V0, { environment: 'live' }, 'live')).toEqual({})
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' }, 'live')).toEqual({ moved: [{ environment: 'development' }] })
     expect(creds()[0].environment).toBe('live')
     // Saving again with the label unchanged asks nothing.
     expect(await updateCredential(ROW_ID, creds()[0].updated_at as string, { environment: 'live', notes: 'n' })).toEqual({})
@@ -674,5 +679,58 @@ describe('editing a stored credential', () => {
     expect(list).toHaveLength(1002)
     expect(list.filter(c => c.is_default)).toHaveLength(1)
     expect(state.selects.filter(s => /[ :]value/.test(s))).toEqual([])
+  })
+})
+
+describe('what is said after a change, as the database has it', () => {
+  const fallback = { project_id: null, tier: 'global', environment: 'development' }
+  const global = (over: Row = {}) => stored({ id: OTHER_ID, tier: 'global', project_id: null, is_default: false, ...over })
+
+  it('answers a delete with who has the name now, a row added since the page loaded included', async () => {
+    creds().push(stored(), global({ is_mcp_accessible: false }))
+    expect((await deleteCredential(ROW_ID, V0)).now).toEqual({ key_name: 'API_KEY', answer: 'other', noDefault: true, at: fallback, off: true })
+    creds().splice(0, Infinity, stored())
+    expect((await deleteCredential(ROW_ID, V0)).now).toEqual({ key_name: 'API_KEY', answer: 'none', noDefault: true })
+  })
+
+  it('says so when that cannot be asked, and the change still stands', async () => {
+    creds().push(stored(), global({ is_default: false }))
+    state.slow = true
+    expect(await deleteCredential(ROW_ID, V0)).toMatchObject({ unchecked: true })
+    expect(creds()).toHaveLength(1)
+    expect(await makeDefaultCredential(OTHER_ID, V0, null)).toMatchObject({ unchecked: true })
+    expect(creds()[0].is_default).toBe(true)
+  })
+
+  it('says where scoped requests go when a new label takes a row out of their way', async () => {
+    creds().push(stored({ is_default: false }), global({ environment: 'both' }))
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' })).toEqual({
+      moved: [{ environment: 'development', at: { ...fallback, environment: 'both' }, off: false }],
+    })
+    // The label left as it is: nothing to say.
+    expect(await updateCredential(ROW_ID, creds()[0].updated_at as string, { environment: 'live', notes: 'n' })).toEqual({})
+  })
+
+  it('asks before relabelling a value it cannot read', async () => {
+    creds().push(stored({ value: 'not-ciphertext' }))
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' })).toEqual({ confirm: 'Could not check the stored value' })
+    expect(state.writes).toEqual([])
+    expect(await updateCredential(ROW_ID, V0, { environment: 'live' }, 'live')).toMatchObject({ moved: [{ environment: 'development' }] })
+  })
+
+  it('reads the default and the global rows in one query', async () => {
+    creds().push(stored())
+    await previewEnvImport({ project_id: PROJECT, environment: 'development', key_names: ['API_KEY'] })
+    expect(state.filtered.filter(f => /is_default/.test(f.columns))).toHaveLength(1)
+  })
+
+  it('has the database check the versions of a batch that changes nothing', async () => {
+    creds().push(stored())
+    state.beforeRpc = () => { creds()[0].updated_at = '2026-03-03T00:00:00+00:00' }
+    expect((await save([row('API_KEY', 'old-value', true)])).error).toMatch(/Refresh the preview/)
+    state.beforeRpc = null
+    creds()[0].updated_at = V0
+    expect(await save([row('API_KEY', 'old-value', true)])).toEqual({ added: 0, updated: 0, unchanged: 1 })
+    expect(log()).toEqual([])
   })
 })

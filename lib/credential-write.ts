@@ -7,8 +7,8 @@ import { encrypt, decrypt } from './crypto'
 import { CATEGORIES, suggestCategory, type Category } from './env-categories'
 import { fetchAllRows } from './paginate'
 import {
-  ENVIRONMENTS, MAX_NOTES, MAX_ROWS, isKeyName, needsSaying, standing, tooBigToSend,
-  type Environment, type NameRow, type PreviewRow, type SaveCounts, type Standing, type StoredVersion,
+  ENVIRONMENTS, MAX_NOTES, MAX_ROWS, isKeyName, movedAway, needsSaying, standing, tooBigToSend,
+  type Environment, type Moved, type NameRow, type PreviewRow, type SaveCounts, type Standing, type StoredVersion,
 } from './credential-rules'
 import type { Credential } from './types'
 import { logEntry, writeLog } from '@/scripts/lib/credential-audit.mjs'
@@ -106,18 +106,19 @@ async function storedRows<T = Meta>(db: Db, project_id: string | null, names: st
   return all
 }
 
+const NAME_COLUMNS = 'id, key_name, project_id, tier, environment, is_default, is_mcp_accessible'
+
 // Every row that can answer a request by name only: the default, in any project, and the global ones.
+// One query, so the default and the global rows are of one moment.
 async function nameRows(db: Db, names: string[], signal?: AbortSignal): Promise<Map<string, NameRow[]>> {
   const found = new Map<string, NameRow[]>()
-  const read = async (batch: string[], column: 'is_default' | 'tier', value: boolean | string) => {
-    let query = db.from('credentials').select('id, key_name, project_id, tier, environment, is_default, is_mcp_accessible').in('key_name', batch).eq(column, value)
+  const reads = batches(names).map(async batch => {
+    let query = db.from('credentials').select(NAME_COLUMNS).in('key_name', batch).or('is_default.eq.true,tier.eq.global')
     if (signal) query = query.abortSignal(signal)
     const { data, error } = await query
     if (error) throw new Error('read failed (credential defaults)')
     return (data ?? []) as (NameRow & { key_name: string })[]
-  }
-  const reads = batches(names).flatMap(batch => [read(batch, 'is_default', true), read(batch, 'tier', 'global')])
-  // A global default comes back twice, which changes nothing: with a default, global rows are not counted.
+  })
   for (const row of (await Promise.all(reads)).flat()) found.set(row.key_name, [...(found.get(row.key_name) ?? []), row])
   return found
 }
@@ -132,6 +133,37 @@ export async function followUp(db: Db, saved: SavedRow[]): Promise<{ kept?: Stan
     return kept.length ? { kept } : {}
   } catch {
     return { unchecked: true }
+  }
+}
+
+/** Who answers the name now, after a delete or a default move of `row`. Never fails. */
+export async function answersNow(db: Db, { key_name, id }: SavedRow): Promise<{ now?: Standing; unchecked?: boolean }> {
+  if (!key_name) return { unchecked: true }
+  try {
+    const rows = (await nameRows(db, [key_name], AbortSignal.timeout(FOLLOW_UP_MS))).get(key_name) ?? []
+    const now = standing(key_name, id, rows)
+    const off = now.answer === 'this' && rows.some(r => r.id === id && !r.is_mcp_accessible)
+    return { now: off ? { ...now, off } : now }
+  } catch {
+    return { unchecked: true }
+  }
+}
+
+/** After a label change: the requests naming an environment that no longer get this row. Never fails. */
+export async function labelMoves(
+  db: Db,
+  row: { id: string; key_name: string; project_id: string | null },
+  was: Environment | null,
+): Promise<{ moved?: Moved[]; movesUnchecked?: boolean }> {
+  try {
+    let query = db.from('credentials').select(NAME_COLUMNS).eq('key_name', row.key_name)
+    query = row.project_id ? query.or(`tier.eq.global,project_id.eq.${row.project_id}`) : query.eq('tier', 'global')
+    const { data, error } = await query.abortSignal(AbortSignal.timeout(FOLLOW_UP_MS))
+    if (error) return { movesUnchecked: true }
+    const moved = movedAway((data ?? []) as NameRow[], row, was)
+    return moved.length ? { moved } : {}
+  } catch {
+    return { movesUnchecked: true }
   }
 }
 
@@ -280,8 +312,7 @@ export async function writeCredentials(
   }
   if ('error' in planned) return planned as Failure
   const { counts, inserts, updates, checks, written, newValues } = planned
-  if (!written.length) return counts
-
+  // A batch with nothing to write still goes through: the database checks the versions it was told are unchanged.
   const { error } = await db.rpc('save_credentials', { p_inserts: inserts, p_updates: updates, p_checks: checks })
   if (error?.code === 'MC001') return { error: REFRESH, stale: true }
   if (error?.code === '23505') {
@@ -293,6 +324,7 @@ export async function writeCredentials(
   }
   // Without a code the database never replied, and it may have saved first.
   if (error) return { error: error.code ? WRITE_FAILED : UNCONFIRMED }
+  if (!written.length) return counts
 
   const [after, logged] = await Promise.all([
     followUp(db, newValues),

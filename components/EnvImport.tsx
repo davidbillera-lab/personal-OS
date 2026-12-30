@@ -3,9 +3,9 @@
 // The bulk importer and the single-credential form. The paste box shows what is pasted; the other value
 // fields and the check list mask it. Nothing here logs values or writes them to browser storage.
 
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { previewEnvImport, saveEnvImport, saveCredential } from '@/app/(app)/vault/import-actions'
-import { environmentWarning, parseEnv, type EnvProblem } from '@/lib/env-parse'
+import { decodeEnvFile, environmentWarning, parseEnv, type EnvProblem } from '@/lib/env-parse'
 import { CATEGORIES, suggestCategory, type Category } from '@/lib/env-categories'
 import {
   ENVIRONMENTS, ENVIRONMENT_LABELS, KEY_NAME_LIMITS, LOG_FAILED_NOTE, MAX_REQUEST_BYTES, MAX_ROWS, SECRET_INPUT_PROPS,
@@ -24,6 +24,50 @@ export const MASKED_STYLE = { WebkitTextSecurity: 'disc' } as CSSProperties
 
 const projectIdFor = (scope: string) => (scope === 'global' ? null : scope)
 
+// The browser's own modal dialog: Tab stays inside and the page behind is unusable. It never closes itself:
+// Escape only asks `onCancel`, and a click on the backdrop does nothing.
+export function Dialog({ labelledBy, onCancel, className, children }: {
+  labelledBy: string
+  onCancel?: () => void
+  className: string
+  children: ReactNode
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const cancelRef = useRef(onCancel)
+  useEffect(() => { cancelRef.current = onCancel })
+
+  useEffect(() => {
+    const dialog = ref.current!
+    const opener = document.activeElement as HTMLElement | null
+    dialog.showModal()
+    // Stopped at the key: a browser can close a dialog on a second Escape whatever its cancel handler says.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      cancelRef.current?.()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      dialog.close()
+      opener?.focus()
+    }
+  }, [])
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={labelledBy}
+      // Only the dialog's own: a cancelled file picker sends the same event up from its input.
+      onCancel={e => { if (e.target !== e.currentTarget) return; e.preventDefault(); cancelRef.current?.() }}
+      onClose={e => { if (!e.currentTarget.open && e.currentTarget.isConnected) e.currentTarget.showModal() }}
+      className={`m-auto bg-gray-900 text-white border border-white/10 rounded-xl w-[calc(100%-2rem)] max-h-[calc(100%-2rem)] overflow-y-auto p-6 shadow-2xl backdrop:bg-black/60 backdrop:backdrop-blur-sm ${className}`}
+    >
+      {children}
+    </dialog>
+  )
+}
+
 // Shown under a typed value: stray spaces at the ends, a test/live mix-up, and a browser that cannot mask.
 export function ValueNotes({ value, environment, trim, onTrim }: {
   value: string
@@ -41,7 +85,7 @@ export function ValueNotes({ value, environment, trim, onTrim }: {
           Remove the spaces or line breaks at the start and end
         </label>
       )}
-      {warning && <p className="text-xs text-amber-400">{warning.message}</p>}
+      {warning && <p className="text-xs text-amber-400">{warning.message}. This is advice only: saving will not stop to ask.</p>}
       {typeof CSS !== 'undefined' && !CSS.supports('-webkit-text-security', 'disc') && (
         <p className="text-xs text-amber-400">This browser cannot hide the value: it shows as you type.</p>
       )}
@@ -79,7 +123,8 @@ function TargetFields({ projects, scope, environment, onScope, onEnvironment }: 
   )
 }
 
-export function EnvImport({ projects, onClose, onImported }: { projects: Project[]; onClose: () => void; onImported: (saved: Saved) => void }) {
+// onChanged: called when a save comes back, whatever it says, since something may have been written.
+export function EnvImport({ projects, onClose, onImported, onChanged }: { projects: Project[]; onClose: () => void; onImported: (saved: Saved) => void; onChanged: () => void }) {
   const [step, setStep] = useState<'load' | 'check' | 'done'>('load')
   const [scope, setScope] = useState('')
   const [environment, setEnvironment] = useState<Environment | ''>('')
@@ -91,7 +136,6 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   const [busy, setBusy] = useState<'preview' | 'save' | null>(null)
   const [error, setError] = useState('')
   const [result, setResult] = useState<Saved | null>(null)
-  const dialogRef = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const flight = useRef(newFlight()) // its counters are bumped to drop answers that arrive too late
 
@@ -111,22 +155,18 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     clearSecrets()
     onClose()
   }
-  const closeRef = useRef(close)
   const clearRef = useRef(clearSecrets)
+  const closeRef = useRef(close)
   useEffect(() => { closeRef.current = close; clearRef.current = clearSecrets })
 
   useEffect(() => {
     const counters = flight.current
-    dialogRef.current?.focus()
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeRef.current() }
     // Leaving the page drops the values even while a save is in flight; its result still shows if the page returns.
     const onLeave = () => { clearRef.current(); closeRef.current() }
-    window.addEventListener('keydown', onKey)
     window.addEventListener('pagehide', onLeave)
     return () => {
       counters.request++
       counters.file++
-      window.removeEventListener('keydown', onKey)
       window.removeEventListener('pagehide', onLeave)
     }
   }, [])
@@ -156,8 +196,14 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     setError('')
     if (picked.size > MAX_REQUEST_BYTES) { setError('That file is too large. The limit is about 900 KB.'); return }
     try {
-      const text = await picked.text()
+      const text = decodeEnvFile(new Uint8Array(await picked.arrayBuffer()))
       if (read !== flight.current.file) return
+      if (text === null) {
+        // Cleared, so choosing the same file again after re-saving it is noticed.
+        if (fileInput.current) fileInput.current.value = ''
+        setError('That file is not saved as UTF-8 text. Save it as UTF-8 and choose it again.')
+        return
+      }
       setFile({ name: picked.name, text })
     } catch {
       if (read === flight.current.file) setError('Could not read that file.')
@@ -194,6 +240,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
     const id = start('save')
     if (id === null) return
     const res = await settle(() => saveEnvImport(payload))
+    onChanged()
     if (!finish(id)) return
     if (res.error !== undefined || !('added' in res)) { setError(res.error ?? 'Could not save.'); return }
     clearSecrets()
@@ -216,15 +263,7 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
   const projectName = scope === 'global' ? 'Global' : projects.find(p => p.id === scope)?.name ?? ''
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="env-import-title"
-        className="bg-gray-900 border border-white/10 rounded-xl w-full max-w-2xl max-h-full overflow-y-auto p-6 shadow-2xl focus:outline-none"
-      >
+    <Dialog labelledBy="env-import-title" onCancel={close} className="max-w-2xl">
         <h2 id="env-import-title" className="text-lg font-semibold text-white mb-4">Import .env</h2>
 
         {step === 'load' && (
@@ -328,14 +367,14 @@ export function EnvImport({ projects, onClose, onImported }: { projects: Project
             </button>
           )}
         </div>
-      </div>
-    </div>
+    </Dialog>
   )
 }
 
-export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
+export function CredentialForm({ projects, onClose, onSaved, onBusy, onChanged }: {
   projects: Project[]
   onClose: () => void
+  onChanged: () => void
   onSaved: (saved: Saved) => void
   onBusy: (busy: boolean) => void
 }) {
@@ -385,6 +424,7 @@ export function CredentialForm({ projects, onClose, onSaved, onBusy }: {
     onBusy(true)
     setError('')
     const res = await settle(() => saveCredential(payload))
+    onChanged()
     landFlight(flight.current, ticket)
     setSaving(false)
     onBusy(false)

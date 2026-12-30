@@ -5,8 +5,8 @@ import Link from 'next/link'
 import { listVaultItems, listCredentials, listProjectNames, createVaultItem, revealCredential, updateCredential, deleteCredential, makeDefaultCredential, type VaultItemListItem, type CredentialListItem } from './actions'
 import { VaultList, BRAIN_TRUST_TAG, type VaultFilter } from '@/components/VaultList'
 import { VaultSidePanel } from '@/components/VaultSidePanel'
-import { CredentialForm, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
-import { ENVIRONMENTS, ENVIRONMENT_LABELS, DRAFT_LOST, SECRET_INPUT_PROPS, copyValue, deleteText, draftChanged, keepOnly, keptText, landReveal, makeDefaultText, placeName, projectName, settle, standing, valueToSend, type Draft, type Environment, type Saved } from '@/lib/credential-rules'
+import { CredentialForm, Dialog, EnvImport, MASKED_STYLE, ValueNotes } from '@/components/EnvImport'
+import { ENVIRONMENTS, ENVIRONMENT_LABELS, DRAFT_LOST, SECRET_INPUT_PROPS, copyValue, deleteText, draftChanged, keepOnly, keptText, landReveal, makeDefaultText, movedText, newest, nowText, placeName, projectName, revealKey, settle, standing, valueToSend, type Draft, type Environment, type Saved, type Standing, EBAY_COMPS_KEYS } from '@/lib/credential-rules'
 import type { VaultItemType } from '@/lib/types'
 
 // 'brain_trust' saves as a knowledge item tagged brain-trust, agent-accessible by default.
@@ -25,7 +25,7 @@ type Tone = 'ok' | 'warning' | 'error'
 type Report = (tone: Tone, text: string) => void
 const TONE: Record<Tone, string> = { ok: 'text-green-300', warning: 'text-amber-400', error: 'text-red-400' }
 
-function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; name: string }[]; onClose: () => void; onSaved: (saved?: Saved) => void }) {
+function AddItemModal({ projects, onClose, onSaved, onChanged }: { projects: { id: string; name: string }[]; onClose: () => void; onSaved: (saved?: Saved) => void; onChanged: () => void }) {
   const [type, setType] = useState<NewItemOption>('knowledge')
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
@@ -57,9 +57,9 @@ function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; 
   const inputCls = 'w-full bg-white/5 border border-white/10 rounded px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-violet-500'
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-gray-900 border border-white/10 rounded-xl w-full max-w-lg max-h-full overflow-y-auto p-6 shadow-2xl">
-        <h2 className="text-lg font-semibold text-white mb-4">New Vault Item</h2>
+    // No onCancel: Escape does not close this one, so typed text is only dropped by pressing Cancel.
+    <Dialog labelledBy="add-item-title" className="max-w-lg">
+        <h2 id="add-item-title" className="text-lg font-semibold text-white mb-4">New Vault Item</h2>
         <div className="flex flex-col gap-3">
           <select className={inputCls} style={{ colorScheme: 'dark' }} value={type} disabled={credentialSaving} onChange={e => {
             const next = e.target.value as NewItemOption
@@ -71,7 +71,7 @@ function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; 
             ))}
           </select>
           {type === 'credential' ? (
-            <CredentialForm projects={projects} onClose={onClose} onSaved={onSaved} onBusy={setCredentialSaving} />
+            <CredentialForm projects={projects} onClose={onClose} onSaved={onSaved} onBusy={setCredentialSaving} onChanged={onChanged} />
           ) : (<>
           <input className={inputCls} placeholder="Title" value={title} onChange={e => setTitle(e.target.value)} />
           <textarea
@@ -110,8 +110,7 @@ function AddItemModal({ projects, onClose, onSaved }: { projects: { id: string; 
             {saving ? 'Saving…' : 'Save'}
           </button>
         </div>}
-      </div>
-    </div>
+    </Dialog>
   )
 }
 
@@ -139,20 +138,22 @@ const keysInScope = (credentials: CredentialListItem[], projectFilter: string, s
 
 // Stays mounted while hidden, so a change in flight and an open form survive the type filter.
 // Results go to `report`, at page level: the row they are about may be filtered out or gone.
-function CredentialsSection({ credentials, search, projects, projectFilter, hidden, onReload, report, onForm }: {
+function CredentialsSection({ credentials, search, projects, projectFilter, hidden, changes, onChanged, onReload, report, onForm }: {
   credentials: CredentialListItem[]
   search: string
   projects: { id: string; name: string }[]
   projectFilter: string
   hidden: boolean
+  changes: number // writes made from this page
+  onChanged: () => Promise<void> // after any write: drops what was revealed, at once, and reloads the list
   onReload: () => Promise<void>
   report: Report
   onForm: (open: OpenForm) => void // so a reload can say that the row being edited has gone
 }) {
-  // Keyed by version too: after an import or replace, the old value must not stay on screen as if nothing was saved.
+  // Keyed by version and by the writes made here: after one, an old value must not stay on screen, reloaded or not.
   // null: asked for, not answered yet. Dropping the entry is also what makes a late answer go nowhere.
   const [revealed, setRevealed] = useState<Record<string, string | null>>({})
-  const version = (c: CredentialListItem) => `${c.id} ${c.updated_at}`
+  const version = (c: CredentialListItem) => revealKey(changes, c)
   const [revealErrors, setRevealErrors] = useState<Record<string, { text: string; stale?: boolean }>>({}) // by version too
   const [copied, setCopied] = useState<Record<string, string>>({})
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -234,10 +235,10 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     setLabelConfirm(null)
   }
 
-  const labelKey = `${editVersion}|${editEnvironment}`
+  const labelKey = `${editVersion}|${editEnvironment}|${editValue ? 'new value' : 'kept value'}`
   const labelWarning = labelConfirm?.for === labelKey ? labelConfirm.message : ''
 
-  async function handleSave({ id, name }: CredentialListItem, confirmed?: Environment) {
+  async function handleSave({ id, name, key_name, project_id }: CredentialListItem, confirmed?: Environment) {
     setSaving(true)
     setSaveError('')
     setLabelConfirm(null)
@@ -248,18 +249,30 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
       environment: editEnvironment || null,
       is_mcp_accessible: editAccess,
     }, confirmed))
-    if (res.error) { setSaving(false); setSaveError(res.error); report('error', `${name}: ${res.error}`); return }
     if ('confirm' in res && res.confirm) { setSaving(false); setLabelConfirm({ for: labelKey, message: res.confirm }); return }
+    const reloaded = onChanged() // whatever the answer: without one, it may have saved
+    if (res.error) { setSaving(false); setSaveError(res.error); report('error', `${name}: ${res.error}`); return }
     onForm(null) // the form is the one just saved: no other can be opened while saving
     setEditValue('')
     setEditingId(current => (current === id ? null : current))
     report('ok', `Saved ${name}.`)
     const kept = keptText('kept' in res ? res.kept : undefined, projects, 'unchecked' in res && res.unchecked)
     if (kept) report('warning', kept)
+    const moved = movedText(key_name, 'moved' in res ? res.moved : undefined, project_id, projects, 'movesUnchecked' in res && res.movesUnchecked)
+    if (moved) report('warning', moved)
     if ('warning' in res && res.warning) report('warning', `${name}: ${res.warning}`)
-    // The row buttons stay off until the new version is loaded, so no form opens on the old one.
-    await onReload()
+    // The row buttons stay off until the reload is over, so no form opens on the old version.
+    await reloaded
     setSaving(false)
+  }
+
+  // Who answers the name after a delete or a default move, as the database has it.
+  function reportNow(key: string, res: object) {
+    const now = 'now' in res ? (res.now as Standing | undefined) : undefined
+    const unchecked = 'unchecked' in res && res.unchecked
+    if (!now && !unchecked) return
+    const fine = now && (now.answer === 'this' || now.answer === 'other') && !now.off && !(now.noDefault && EBAY_COMPS_KEYS.includes(key))
+    report(fine ? 'ok' : 'warning', nowText(key, now ?? null, projects))
   }
 
   async function handleDelete(cred: CredentialListItem) {
@@ -267,12 +280,14 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     if (!confirm(deleteText(cred, sameName(cred.key_name), projects))) return
     setDeleting(prev => ({ ...prev, [id]: true }))
     const res = await settle(() => deleteCredential(id, updated_at))
+    const reloaded = onChanged()
     if (res.error) report('error', `${name}: ${res.error}`)
     else {
       report('ok', `Deleted ${name}.`)
+      reportNow(cred.key_name, res)
       if ('warning' in res && res.warning) report('warning', `${name}: ${res.warning}`)
-      await onReload()
     }
+    await reloaded
     setDeleting(prev => ({ ...prev, [id]: false }))
   }
 
@@ -285,16 +300,18 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
     if (!confirm(makeDefaultText(cred.key_name, placeLabel(cred), from, cred.is_mcp_accessible, closesForm && unsaved))) return
     setSaving(true)
     const res = await settle(() => makeDefaultCredential(cred.id, cred.updated_at, current?.id ?? null))
+    const reloaded = onChanged()
     if (res.error) report('error', `${cred.name}: ${res.error}`)
     else {
       report('ok', `${placeLabel(cred)} is now the default for ${cred.key_name}.`)
+      reportNow(cred.key_name, res)
       if ('warning' in res && res.warning) report('warning', `${cred.name}: ${res.warning}`)
       if (closesForm) {
         cancelEdit()
         if (unsaved) report('warning', `${current?.name ?? cred.name}: the edit form was closed without saving, because this change moved the default. Press Edit to open it again.`)
       }
-      await onReload()
     }
+    await reloaded
     setSaving(false)
   }
 
@@ -339,7 +356,7 @@ function CredentialsSection({ credentials, search, projects, projectFilter, hidd
                 aria-label="New value"
                 placeholder="New value (leave blank to keep existing)"
                 value={editValue}
-                onChange={e => { setEditValue(e.target.value); if (!e.target.value) setEditTrim(true) }}
+                onChange={e => { setEditValue(e.target.value); setLabelConfirm(null); if (!e.target.value) setEditTrim(true) }}
               />
               <ValueNotes value={editValue} environment={editEnvironment} trim={editTrim} onTrim={setEditTrim} />
               <label className="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
@@ -489,6 +506,9 @@ export default function VaultPage() {
   const [projectFilter, setProjectFilter] = useState<'all' | 'none' | string>('all')
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [keysStale, setKeysStale] = useState(false) // the last reload of the key list failed
+  const [changes, setChanges] = useState(0)
+  const listLoad = useRef(newest())
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<VaultFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -496,26 +516,45 @@ export default function VaultPage() {
   const [importOpen, setImportOpen] = useState(false)
   const [, startLoad] = useTransition()
   const [reports, setReports] = useState<{ tone: Tone; text: string }[]>([])
-  const report: Report = (tone, text) => setReports(prev => [...prev, { tone, text }].slice(-6))
+  const report: Report = (tone, text) => setReports(prev => [...prev, { tone, text }].slice(-8))
   const reportSaved = ({ ok, warning, kept }: Saved) => {
     report('ok', ok)
     if (kept) report('warning', kept)
     if (warning) report('warning', warning)
   }
 
-  async function load() {
-    setLoading(true)
-    setLoadError(null)
+  // Only the newest of these may set the list: one that finishes late is dropped.
+  async function loadCredentials() {
+    const isNewest = listLoad.current()
     try {
-      const [data, creds, projs] = await Promise.all([listVaultItems(), listCredentials(), listProjectNames()])
-      setItems(data)
+      const creds = await listCredentials()
+      if (!isNewest()) return
       setCredentials(creds)
-      setProjects(projs)
+      setKeysStale(false)
       const form = openForm.current
       if (form && !creds.some(c => c.id === form.id)) {
         openForm.current = null
         report('warning', `${form.name}: this key is no longer there, so its edit form was closed. Nothing typed in it was saved.`)
       }
+    } catch {
+      if (isNewest()) setKeysStale(true)
+    }
+  }
+
+  // After any write, confirmed or not: nothing revealed before it stays, whether or not the reload works.
+  function changed() {
+    setChanges(n => n + 1)
+    return loadCredentials()
+  }
+
+  // The keys load on their own, so a failing vault items request cannot hold them back.
+  async function load() {
+    setLoading(true)
+    setLoadError(null)
+    loadCredentials()
+    listProjectNames().then(setProjects, () => {})
+    try {
+      setItems(await listVaultItems())
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to load vault')
     } finally {
@@ -641,13 +680,22 @@ export default function VaultPage() {
         </>
       )}
 
+      {keysStale && (
+        <div role="alert" className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-4 py-3">
+          <p className="text-sm text-amber-300">Could not refresh the list of keys, so what is listed may be out of date.</p>
+          <button type="button" onClick={loadCredentials} className="mt-2 text-xs text-amber-300 hover:text-amber-200 underline">Retry</button>
+        </div>
+      )}
+
       <CredentialsSection
         credentials={credentials}
         search={search}
         projects={projects}
         projectFilter={projectFilter}
         hidden={typeFilter !== 'all' && typeFilter !== 'credential'}
-        onReload={load}
+        changes={changes}
+        onChanged={changed}
+        onReload={loadCredentials}
         report={report}
         onForm={open => { openForm.current = open }}
       />
@@ -673,12 +721,13 @@ export default function VaultPage() {
         <AddItemModal
           projects={projects}
           onClose={() => setModalOpen(false)}
+          onChanged={changed}
           onSaved={saved => { setModalOpen(false); if (saved) reportSaved(saved); load() }}
         />
       )}
 
       {importOpen && (
-        <EnvImport projects={projects} onClose={() => setImportOpen(false)} onImported={saved => { reportSaved(saved); load() }} />
+        <EnvImport projects={projects} onClose={() => setImportOpen(false)} onImported={reportSaved} onChanged={changed} />
       )}
     </div>
   )
