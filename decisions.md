@@ -1193,10 +1193,10 @@ Reveal only answers for the row version on screen. Changing just the Development
 
 ## 2026-12-28 Env import: eBay function deploys first, never rolls back after the merge; capture decides in the database
 
-**Decision:** the new `ebay-sold-comps` is deployed from the reviewed commit before the merge. After the merge the old one is never put back (fix forward). MCP capture decides "default or not" and inserts in one database function (`capture_credential`, 041), one capture, save or Make default of a name at a time.
+**Decision:** the new `ebay-sold-comps` is deployed from the reviewed commit before the merge. After the merge the old one is never put back (fix forward). MCP capture decides "default or not" and inserts in one database function (`capture_credential`, 041), one capture, save or Make default of a name at a time. Only the owner's Make default may make an eBay comps row the default: a trigger in 040 stores rows added or renamed into those two names as not default, whoever writes them.
 
 **Reasoning:** the old eBay function takes the only row of a name, chosen or not, which could bill the wrong Apify account. Capture's separate checks let a global row saved in between be overtaken.
 
-**Trade-off:** an app rollback keeps the new eBay function, and a bad eBay release is fixed forward. Before the merge, the eBay rollback deploys the first dated download of the old live function (`mc-ebay-backups` in David's user folder, never deleted), not a git commit, because live may match no commit. The app is rolled back in Vercel, never by reverting the merge.
+**Trade-off:** an app rollback keeps the new eBay function, and a bad eBay release is fixed forward. Before the merge, the eBay rollback deploys the download of the old live function that was written down at the deploy step (in `mc-ebay-backups` in David's user folder, never deleted), not a git commit, because live may match no commit. The app is rolled back in Vercel, never by reverting the merge.
 
-**Made by:** agent session, from two CodexQC runs; David to confirm at merge.
+**Made by:** agent session, from three CodexQC runs; David to confirm at merge.

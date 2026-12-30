@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { importProjects, query } from '../scripts/sandbox.mjs'
 
 const id = `mc-sbx-pg-${process.pid}`
@@ -53,9 +53,9 @@ describe('project import on a real database', () => {
   })
 
   it('removes a project whose counts are still the ones shown', async () => {
-    let shown: string[] = []
-    const result = await importProjects(id, [kept], { removeMissing: true, confirm: async (lines: string[]) => { shown = lines; return true } })
-    expect(shown.join('\n')).toContain('tasks 1')
+    const confirm = vi.fn(async () => true)
+    const result = await importProjects(id, [kept], { removeMissing: true, confirm })
+    expect(String(confirm.mock.calls[0])).toContain('tasks 1')
     expect(result.removed).toHaveLength(1)
     expect(slugs()).toBe('kept')
     expect(query(id, 'SELECT count(*) FROM tasks')).toBe('0')
