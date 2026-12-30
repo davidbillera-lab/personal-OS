@@ -139,7 +139,7 @@ In this folder, `npm run sandbox:start` is the only way to run the app. `npm run
 
 ## After a code update
 
-**First: was this sandbox set up before 2026-12-29? Then it has to be erased and set up again.** Its database already ran an older version of migration 041, which does not run a second time, so it lacks `capture_credential` (agents cannot save keys into it). **Erasing loses the keys stored only in the sandbox, and the login:** keep a copy of anything you need from somewhere else. The encryption key stays. (A sandbox made before 2026-12-26 starts empty anyway: follow "Upgrading" below instead.)
+Updating keeps your data: there is nothing to delete. (A sandbox made before 2026-12-26 is the one exception to these steps: follow "Upgrading" below instead.)
 
 In the window where the app runs, press Ctrl+C first. Then, in the `mc-sandbox` folder (before the merge, skip the fetch and use `feat/env-import` instead of `origin/main`):
 
@@ -154,20 +154,6 @@ git checkout --detach origin/main
 ```powershell
 npm ci
 ```
-
-**Only if it has to be erased** (see the top of this section), do these two before you start it. Erase:
-
-```powershell
-supabase stop --no-backup --project-id mc-sandbox-local-stack
-```
-
-Set it up again (it asks you to choose a password):
-
-```powershell
-npm run sandbox:setup "$HOME\Documents\mc-projects.json"
-```
-
-**Then, either way:**
 
 ```powershell
 npm run sandbox:start
@@ -258,7 +244,7 @@ It is safe. It keeps the encryption key and the stored keys, and adds or updates
 node scripts/sandbox.mjs setup "$HOME\Documents\mc-projects.json" --remove-missing
 ```
 
-Before you type `REMOVE`, read the list. Under each project it says how many records are **also deleted** with it (tasks, decisions and the like) and how many are **kept, but no longer linked to a project** (vault items and the like). It shows counts only. A project that stored keys belong to is never deleted.
+Before you type `REMOVE`, read the list. Under each project it says how many records are **also deleted** with it (tasks, decisions and the like) and how many are **kept, but no longer linked to a project** (vault items and the like). It shows counts only, and only of records linked **directly** to the project: records that depend on those may be deleted or changed too. If a count changes while the question is waiting, nothing is removed and setup says so. A project that stored keys belong to is never deleted.
 
 If setup fails, or you stop it at a question, it says which steps were already done. Running it again is safe, also after closing the window part way.
 
@@ -268,7 +254,7 @@ If you press Ctrl+C or close the window while the database is still starting, it
 
 ## One window at a time
 
-Only one setup or start can run for this folder. A second one says `A sandbox setup or start is already running` and does nothing. Find the other PowerShell window: finish the setup there, or press Ctrl+C to stop the app, or close that window. Then run your command again. Closing the window or restarting the PC always clears this; there is no file to delete. `npm run sandbox:stop` works at any time.
+Only one setup or start can run on this PC, even from a second folder: they would share one database. A second one says `A sandbox setup or start is already running` and does nothing. Find the other PowerShell window: finish the setup there, or press Ctrl+C to stop the app, or close that window. Then run your command again. Closing the window or restarting the PC always clears this; there is no file to delete. `npm run sandbox:stop` works at any time.
 
 ## If setup or start says the database is not safe to use
 

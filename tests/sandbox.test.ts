@@ -11,7 +11,7 @@ import { assertSandboxStart, assertSandboxUrl, isLoopbackUrl } from '../scripts/
 import {
   SANDBOX, TESTED_CLI, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey, cliVersion, dockerEndpointProblem, envFileText,
   firewallProblem, noDatabaseProblem, oldStackProblem,placeProblem, planProjectImport, projectImportSql, readProjectList, readSettings, sandboxSettings,
-  settingsProblem, makeApiSecrets, signedBy, signsWith, withApiSecrets, IMPORTED_MARK, removalLines, stopOnFailure,
+  settingsProblem, makeApiSecrets, signedBy, signsWith, withApiSecrets, IMPORTED_MARK, removalLines, stopOnFailure, API_URL, linkCountSql,
 } from '../scripts/lib/sandbox.mjs'
 import { lockName } from '../scripts/lib/sandbox-lock.mjs'
 
@@ -187,7 +187,11 @@ describe('env', () => {
     expect(settingsProblem(settings)).toBeNull()
   })
   it('refuses to start with another URL, no flag, a damaged key or a missing owner', () => {
-    expect(settingsProblem({ ...settings, NEXT_PUBLIC_SUPABASE_URL: 'https://fake-project.supabase.co' })).toMatch(/not on this PC/)
+    // Local is not enough: it must be this sandbox's own address and API port.
+    expect(API_URL).toBe(settings.NEXT_PUBLIC_SUPABASE_URL)
+    for (const url of ['https://fake-project.supabase.co', 'http://127.0.0.1:54321', 'http://localhost:44321']) {
+      expect(settingsProblem({ ...settings, NEXT_PUBLIC_SUPABASE_URL: url })).toContain(API_URL)
+    }
     expect(settingsProblem({ ...settings, MC_SANDBOX: '' })).toMatch(/MC_SANDBOX/)
     expect(settingsProblem({ ...settings, CREDENTIAL_ENCRYPTION_KEY: 'abc' })).toMatch(/encryption key/)
     expect(settingsProblem({ ...settings, MC_OWNER_USER_ID: '' })).toMatch(/not complete/)
@@ -260,7 +264,17 @@ describe('project import', () => {
     expect(removalLines([project(1), project(3)], rows)).toEqual([
       '  Fixture 1\n    also deleted: decisions 1, tasks 3\n    kept, but no longer linked to a project: vault items 2',
       '  Fixture 3\n    nothing else is linked to it',
+      expect.stringMatching(/direct links only.*may be deleted or changed too/),
     ])
+  })
+  it('counts again, with those tables locked, inside the removal transaction', () => {
+    const links = [{ tbl: 'tasks', col: 'project_id', rule: 'c' }]
+    const sql = projectImportSql({ remove: [project(9)], write: [] }, links, [{ tbl: 'tasks', rule: 'c', id: ID(9), n: 3 }])
+    expect(sql).toContain('LOCK TABLE credentials, projects, tasks IN SHARE ROW EXCLUSIVE MODE;')
+    expect(sql).toContain(linkCountSql(links, [ID(9)]))
+    expect(sql).toContain('"n":3')
+    expect(sql.indexOf('changed after they were shown')).toBeLessThan(sql.indexOf('DELETE FROM projects'))
+    expect(projectImportSql({ remove: [], write: [] }, links)).not.toContain('tasks')
   })
   it('escapes text and runs as one transaction', () => {
     const sql = projectImportSql({ remove: [project(9)], write: [project(1, { name: "O'Fixture'; DROP TABLE x; --" })] })
@@ -271,35 +285,48 @@ describe('project import', () => {
 })
 
 describe('one setup or start at a time', () => {
-  it('gives one folder one lock, however its path is written', () => {
-    for (const platform of ['win32', 'linux'] as const) {
-      expect(lockName('C:\\X\\mc-sandbox\\', platform)).toBe(lockName('c:/x/mc-sandbox', platform))
-      expect(lockName('C:/x/mc-sandbox', platform)).not.toBe(lockName('C:/y/mc-sandbox', platform))
-    }
+  it('locks on the sandbox\'s Docker project, which every folder shares', () => {
+    for (const platform of ['win32', 'linux'] as const) expect(lockName('one', platform)).not.toBe(lockName('two', platform))
+    expect(readFileSync('scripts/sandbox.mjs', 'utf8')).toContain('await takeLock(SANDBOX.projectId)')
   })
 
   // Real processes: each says "held" and stays, or says why it was refused.
-  const holder = (root: string) => {
+  const holder = (projectId: string, cwd?: string) => {
     const code = `import(${JSON.stringify(pathToFileURL(resolve('scripts/lib/sandbox-lock.mjs')).href)}).then((m) => m.takeLock(process.argv[1]))`
       + `.then(() => { console.log('held'); setInterval(() => {}, 1000) }, (e) => console.log(e.message))`
-    const child = spawn(process.execPath, ['-e', code, root])
+    const child = spawn(process.execPath, ['-e', code, projectId], { cwd })
     return { child, said: new Promise<string>((done) => child.stdout.once('data', (d) => done(String(d).trim()))) }
   }
 
   it('refuses a second process, and frees the lock when the first is killed', async () => {
-    const root = `C:/made-up/${randomUUID()}/mc-sandbox`
-    const running = [holder(root)]
+    const id = `made-up-${randomUUID()}`
+    const running = [holder(id)]
     try {
       expect(await running[0].said).toBe('held')
-      running.push(holder(root.toUpperCase()))
+      running.push(holder(id))
       expect(await running[1].said).toContain('already running')
       const closed = new Promise((done) => running[0].child.once('close', done))
       running[0].child.kill('SIGKILL')
       await closed
-      running.push(holder(root))
+      running.push(holder(id))
       expect(await running[2].said).toBe('held')
     } finally {
       for (const { child } of running) child.kill('SIGKILL')
+    }
+  }, 30_000)
+
+  it('refuses a second folder while the first holds it', async () => {
+    const id = `made-up-${randomUUID()}`
+    const folders = [1, 2].map(() => mkdtempSync(join(tmpdir(), 'mc-lock-')))
+    const running: ReturnType<typeof holder>[] = []
+    try {
+      running.push(holder(id, folders[0]))
+      expect(await running[0].said).toBe('held')
+      running.push(holder(id, folders[1]))
+      expect(await running[1].said).toContain('for this folder or another one')
+    } finally {
+      await Promise.all(running.map(({ child }) => new Promise((done) => (child.exitCode === null ? child.once('close', done).kill('SIGKILL') : done(null)))))
+      for (const folder of folders) rmSync(folder, { recursive: true, force: true })
     }
   }, 30_000)
 })

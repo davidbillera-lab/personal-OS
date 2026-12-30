@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { createClient } from '@supabase/supabase-js'
 import {
   ADD_RULE, ANON_LOCK_SQL, FIREWALL_QUERY, IMPORTED_MARK, OWNER_EMAIL, RULE_NAME, SANDBOX, appExitProblem, canDecrypt, childEnv, chooseEncryptionKey,
-  cliVersion, dockerEndpointProblem, envFileText, firewallProblem, makeApiSecrets, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport,
+  cliVersion, dockerEndpointProblem, envFileText, firewallProblem, linkCountSql, makeApiSecrets, noDatabaseProblem, oldStackProblem, placeProblem, planProjectImport,
   projectImportSql, readProjectList, readSettings, removalLines, sandboxSettings, settingsProblem, signedBy, signsWith, stopOnFailure, withApiSecrets,
 } from './lib/sandbox.mjs'
 import { takeLock } from './lib/sandbox-lock.mjs'
@@ -126,16 +126,13 @@ export function checkStoredKey(projectId, encryptionKey) {
 
 const queryJson = (projectId, sql) => JSON.parse(query(projectId, `SELECT coalesce(jsonb_agg(t), '[]'::jsonb) FROM (${sql}) t`))
 
-// Every table with a foreign key to projects, asked of the database so that a later table cannot be left out. Counts only.
-function linkedRows(projectId, ids) {
-  const links = queryJson(projectId, `SELECT c.conrelid::regclass::text AS tbl, quote_ident(a.attname) AS col, c.confdeltype AS rule
-    FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
-    WHERE c.contype = 'f' AND c.confrelid = 'public.projects'::regclass`)
-  if (!links.length) return []
-  const wanted = ids.map((id) => `'${id}'`).join(', ') // ids read from the database's own uuid column
-  return queryJson(projectId, links.map(({ tbl, col, rule }) =>
-    `SELECT '${tbl}' AS tbl, '${rule}' AS rule, ${col} AS id, count(*)::int AS n FROM ${tbl} WHERE ${col} IN (${wanted}) GROUP BY ${col}`).join(' UNION ALL '))
-}
+// Every foreign key to projects, asked of the database so that a later table cannot be left out.
+const projectLinks = (projectId) => queryJson(projectId, `SELECT c.conrelid::regclass::text AS tbl, quote_ident(a.attname) AS col, c.confdeltype AS rule
+  FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+  WHERE c.contype = 'f' AND c.confrelid = 'public.projects'::regclass`)
+
+const linkedRows = (projectId, links, ids) => (links.length ? queryJson(projectId, linkCountSql(links, ids)) : [])
+const sameRows = (a, b) => JSON.stringify(a.map((r) => JSON.stringify(r)).sort()) === JSON.stringify(b.map((r) => JSON.stringify(r)).sort())
 
 /** `confirm` is asked before anything listed by `removeMissing` is deleted. */
 export async function importProjects(projectId, list, { removeMissing = false, confirm = async () => false } = {}) {
@@ -149,10 +146,18 @@ export async function importProjects(projectId, list, { removeMissing = false, c
   if (plan.clash.length) {
     throw new Error(`These projects are not in the list but use the same short name (slug) as one that is: ${names(plan.clash).join(', ')}. No project was changed. Run setup with --remove-missing to replace them.`)
   }
-  if (plan.remove.length && !await confirm(removalLines(plan.remove, linkedRows(projectId, plan.remove.map((p) => p.id))))) {
+  const ids = plan.remove.map((p) => p.id)
+  const links = ids.length ? projectLinks(projectId) : []
+  const shown = linkedRows(projectId, links, ids)
+  if (ids.length && !await confirm(removalLines(plan.remove, shown))) {
     throw new Error('Nothing was removed, and no project was changed.')
   }
-  query(projectId, projectImportSql(plan)) // also when nothing differs: it records that a list was imported
+  try {
+    query(projectId, projectImportSql(plan, links, shown)) // also when nothing differs: it records that a list was imported
+  } catch (err) {
+    if (sameRows(shown, linkedRows(projectId, links, ids))) throw err
+    throw new Error('The records under those projects changed after you were shown them, so nothing was removed and no project was changed. Run setup again to see the new counts.')
+  }
   return { removed: names(plan.remove), kept: names(plan.keep), written: plan.write.length, total: list.length }
 }
 
@@ -405,6 +410,7 @@ async function serve(root, settings, done) {
     console.log('Building the app. This takes a few minutes.')
     rmSync(marker, { force: true }) // a build that fails half way must not pass for the old one
     if ((await finished(next(root, ['build'], env))).code !== 0) throw new Error('The build failed.')
+    if (id && buildId(root, settings) !== id) throw new Error('The code in this folder changed while the app was being built. Run npm run sandbox:start again.')
     if (id) writeFileSync(marker, id)
     done.push('the app was built')
   }
@@ -429,8 +435,8 @@ async function main([command, ...args]) {
     supabase(stopWorkdir(root), ['stop'])
     return console.log('The sandbox has stopped. Its data is kept.')
   }
-  // Held until this process ends: a second setup or start of this folder is refused before it starts or chooses anything.
-  await takeLock(realpathSync.native(root))
+  // Held until this process ends: a second setup or start, from any folder, is refused before it starts or chooses anything.
+  await takeLock(SANDBOX.projectId)
   checkCli()
   checkDocker()
   checkOldStack()

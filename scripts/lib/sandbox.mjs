@@ -1,10 +1,10 @@
 // Pure rules for scripts/sandbox.mjs. Nothing here touches files, processes or the network.
 import { createDecipheriv, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
-import { isLoopbackUrl } from './sandbox-guard.mjs'
 
 // Never a folder name: without a config file the Supabase CLI names a project after its folder, so `supabase db reset`
 // in a config-less folder of the same name would hit this stack.
 export const SANDBOX = { projectId: 'mc-sandbox-local-stack', oldProjectId: 'mc-sandbox', apiPort: 44321, dbPort: 44322, appPort: 44330 }
+export const API_URL = `http://127.0.0.1:${SANDBOX.apiPort}`
 export const TESTED_CLI = '2.117.0'
 export const OWNER_EMAIL = 'owner@sandbox.local'
 export const RULE_NAME = 'MC-Sandbox-Block'
@@ -255,7 +255,7 @@ export function sandboxSettings({ url, anonKey, serverKey, encryptionKey, ownerI
 
 export function settingsProblem(settings) {
   if (settings.MC_SANDBOX !== '1') return 'it has no MC_SANDBOX=1'
-  if (!isLoopbackUrl(settings.NEXT_PUBLIC_SUPABASE_URL)) return 'its Supabase URL is not on this PC'
+  if (settings.NEXT_PUBLIC_SUPABASE_URL !== API_URL) return `its Supabase URL is not the sandbox's own (${API_URL})`
   if (!KEY_HEX.test(settings.CREDENTIAL_ENCRYPTION_KEY ?? '')) return 'its encryption key is missing or damaged'
   if (!settings.NEXT_PUBLIC_SUPABASE_ANON_KEY || !settings.SUPABASE_SERVICE_ROLE_KEY || !UUID.test(settings.MC_OWNER_USER_ID ?? '')) return 'it is not complete'
   return null
@@ -321,9 +321,16 @@ const literal = (text) => `'${text.replace(/'/g, "''")}'`
  */
 export const IMPORTED_MARK = 'mc-sandbox: project list imported'
 
+/** Counts the rows that point straight at these projects. `links`: each foreign key to projects. */
+export const linkCountSql = (links, ids) => {
+  const wanted = ids.map((id) => `'${id}'`).join(', ') // ids read from the database's own uuid column
+  return links.map(({ tbl, col, rule }) =>
+    `SELECT '${tbl}' AS tbl, '${rule}' AS rule, ${col} AS id, count(*)::int AS n FROM ${tbl} WHERE ${col} IN (${wanted}) GROUP BY ${col}`).join(' UNION ALL ')
+}
+
 /** `rows`: how many rows of each table point at each project, and what the database does to them (confdeltype). */
 export function removalLines(projects, rows) {
-  return projects.map((p) => {
+  const lines = projects.map((p) => {
     const mine = rows.filter((r) => r.id === p.id)
     const part = (rules, label) => {
       const found = mine.filter((r) => rules.includes(r.rule)).map((r) => `${r.tbl.replace(/_/g, ' ')} ${r.n}`)
@@ -336,6 +343,7 @@ export function removalLines(projects, rows) {
     ]
     return [`  ${p.name}`, ...(links.length ? links : ['    nothing else is linked to it'])].join('\n')
   })
+  return [...lines, 'These count direct links only. Records that depend on the ones counted may be deleted or changed too.']
 }
 
 /**
@@ -357,12 +365,27 @@ export async function stopOnFailure(startedHere, stop, steps) {
   }
 }
 
-/** One transaction. It checks for stored keys again itself, so nothing can slip in after the plan was made. */
-export function projectImportSql({ remove, write }) {
+/** One jsonb array in a fixed order, so that two sets of counts can be compared. */
+const sorted = (rows) => `(SELECT coalesce(jsonb_agg(t ORDER BY t::text), '[]'::jsonb) FROM (${rows}) r(t))`
+
+/**
+ * One transaction. It checks for stored keys again itself, so nothing can slip in after the plan was made, and that the
+ * direct counts are still the `shown` ones, with those tables locked until it ends.
+ */
+export function projectImportSql({ remove, write }, links = [], shown = []) {
   const ids = `(SELECT jsonb_array_elements_text(${literal(JSON.stringify(remove.map((p) => p.id)))}::jsonb)::uuid)`
   const set = FIELDS.slice(1).map((f) => `${f} = excluded.${f}`).join(', ')
+  const checked = remove.length ? links : []
+  const tables = [...new Set(['credentials', 'projects', ...checked.map((l) => l.tbl)])].join(', ')
+  const unchanged = !checked.length ? '' : `
+DO $$ BEGIN
+  IF ${sorted(`SELECT to_jsonb(c) FROM (${linkCountSql(checked, remove.map((p) => p.id))}) c`)}
+    IS DISTINCT FROM ${sorted(`SELECT jsonb_array_elements(${literal(JSON.stringify(shown))}::jsonb)`)}
+  THEN RAISE EXCEPTION 'the records under a project to be removed changed after they were shown';
+  END IF;
+END $$;`
   return `BEGIN;
-LOCK TABLE credentials, projects IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE ${tables} IN SHARE ROW EXCLUSIVE MODE;${unchanged}
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM credentials WHERE project_id IN ${ids}) THEN RAISE EXCEPTION 'stored keys point at a project that would be removed'; END IF;
 END $$;
