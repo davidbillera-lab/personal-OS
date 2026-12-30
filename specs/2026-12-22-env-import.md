@@ -254,10 +254,11 @@ The eBay function goes first, before the merge. The old one takes the only row o
 
 ```sql
 SELECT query_norm, scraped_at FROM public.ebay_sold_comps
-WHERE data_source = 'ebay_sold_apify_v2' ORDER BY scraped_at DESC LIMIT 3;
+WHERE data_source = 'ebay_sold_apify_v2' AND query_norm ILIKE '%<model number>%'
+ORDER BY scraped_at DESC LIMIT 3;
 ```
 
-The top row must be your search, dated after your lookup. If it is not, the answer came from the cache or found no sales: try another item. That is the only result that counts.
+A row for your search, dated after your lookup, means eBay was asked just now. No such row does not show that the key failed (the answer may have come from the cache, found no sales or not been saved): try another item. Only such a row counts.
 
 1. CodexQC passes. Push the branch and open the PR (if it says one already exists, go on). Push again after any later commit.
 
@@ -293,7 +294,7 @@ The top row must be your search, dated after your lookup. If it is not, the answ
      gh pr view --json headRefOid --jq .headRefOid
      ```
 
-   - Check that both eBay names have a default row (SQL editor, names only). **Not two rows: do not deploy.**
+   - Check that both eBay names have a default row (SQL editor, names only). **Not two rows: do not deploy** until both have one: choose the row with the two SQL statements under Rollback ("choose the new row by hand"). A name with no row at all has to be added first.
 
      ```sql
      SELECT key_name FROM public.credentials

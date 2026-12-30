@@ -343,7 +343,8 @@ export async function revealVaultItemContent(id: string): Promise<{ content?: st
 export async function listProjectNames(): Promise<{ id: string; name: string }[]> {
   await requireOwner()
   const supabase = createAdminSupabaseClient()
-  const { data } = await supabase.from('projects').select('id, name').order('name')
+  const { data, error } = await supabase.from('projects').select('id, name').order('name')
+  if (error) throw new Error('Could not load project names') // an empty list would read as "no projects"
   return (data ?? []) as { id: string; name: string }[]
 }
 

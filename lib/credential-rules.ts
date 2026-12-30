@@ -114,7 +114,7 @@ export function nowText(key: string, now: Standing | null, projects: ProjectName
     : now.answer === 'choose' ? 'are refused until they name an environment'
     : 'find nothing'
   const ebay = !isEbay(key) ? ''
-    : now.noDefault ? ' eBay comps has no key to use until you press Make default on a row.'
+    : now.noDefault ? ' eBay comps has no key to use until a row is made the default (add one first if none is left, then press Make default).'
     : ' eBay comps uses the default too, within 5 minutes.'
   return `As stored now, requests for ${key} by key name only ${who}.${ebay}`
 }
@@ -196,7 +196,7 @@ export function deleteText(row: { id: string; name: string; key_name: string; is
   return [
     `Delete "${row.name}"? This cannot be undone.`,
     effect,
-    row.is_default && isEbay(key) ? 'eBay comps stops within 5 minutes and stays stopped until you use Make default on another row. Nothing else fills it.' : '',
+    row.is_default && isEbay(key) ? 'eBay comps stops within 5 minutes and stays stopped until you use Make default on another row, adding one first if there is none. Nothing else fills it.' : '',
     AS_LOADED,
   ].filter(Boolean).join('\n\n')
 }

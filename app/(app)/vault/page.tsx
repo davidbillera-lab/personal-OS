@@ -509,6 +509,7 @@ export default function VaultPage() {
   const [keysStale, setKeysStale] = useState(false) // the last reload of the key list failed
   const [changes, setChanges] = useState(0)
   const listLoad = useRef(newest())
+  const [namesFailed, setNamesFailed] = useState(false) // the last load of the project names failed
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<VaultFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -541,6 +542,15 @@ export default function VaultPage() {
     }
   }
 
+  async function loadProjects() {
+    try {
+      setProjects(await listProjectNames())
+      setNamesFailed(false)
+    } catch {
+      setNamesFailed(true)
+    }
+  }
+
   // After any write, confirmed or not: nothing revealed before it stays, whether or not the reload works.
   function changed() {
     setChanges(n => n + 1)
@@ -552,7 +562,7 @@ export default function VaultPage() {
     setLoading(true)
     setLoadError(null)
     loadCredentials()
-    listProjectNames().then(setProjects, () => {})
+    loadProjects()
     try {
       setItems(await listVaultItems())
     } catch (err) {
@@ -680,10 +690,11 @@ export default function VaultPage() {
         </>
       )}
 
-      {keysStale && (
+      {(keysStale || namesFailed) && (
         <div role="alert" className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-4 py-3">
-          <p className="text-sm text-amber-300">Could not refresh the list of keys, so what is listed may be out of date.</p>
-          <button type="button" onClick={loadCredentials} className="mt-2 text-xs text-amber-300 hover:text-amber-200 underline">Retry</button>
+          {keysStale && <p className="text-sm text-amber-300">Could not refresh the list of keys, so what is listed may be out of date.</p>}
+          {namesFailed && <p className="text-sm text-amber-300">Could not load the project names, so a project may be missing or show as “Unknown project”.</p>}
+          <button type="button" onClick={() => { loadCredentials(); loadProjects() }} className="mt-2 text-xs text-amber-300 hover:text-amber-200 underline">Retry</button>
         </div>
       )}
 

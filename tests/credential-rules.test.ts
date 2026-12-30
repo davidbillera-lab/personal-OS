@@ -216,7 +216,7 @@ describe('what is said before a change', () => {
     expect(del(named('g'), [named('g')])).toMatch(/only global copy[\s\S]*will stop working/)
     expect(del(named('g'), [named('g'), named('h', { environment: 'development' })])).toMatch(/refused now\. After this they will select the Global, Development value\./)
     expect(del(named('g'), [named('g'), mine])).toMatch(/^Delete "n"\? This cannot be undone\.\n\nThis goes by the keys as this page last loaded them\./)
-    expect(del(mine, [mine], 'EBAY_COMPS_SERVICE_TOKEN')).toMatch(/eBay comps stops within 5 minutes and stays stopped until you use Make default on another row\. Nothing else fills it\./)
+    expect(del(mine, [mine], 'EBAY_COMPS_SERVICE_TOKEN')).toMatch(/eBay comps stops within 5 minutes and stays stopped until you use Make default on another row, adding one first if there is none\. Nothing else fills it\./)
     expect(standing('A', 'g', [named('g')])).toMatchObject({ answer: 'this', noDefault: true })
   })
 })
@@ -247,7 +247,7 @@ describe('what is said after a change', () => {
     expect(nowText('A', { key_name: 'A', answer: 'other', noDefault: true, at, off: true }, []))
       .toBe('As stored now, requests for A by key name only select the Global, Live value, where agent access is off, so they are refused.')
     expect(nowText('A', { key_name: 'A', answer: 'this', noDefault: false }, [])).toMatch(/select this row\.$/)
-    expect(nowText('APIFY_API_TOKEN', { key_name: 'APIFY_API_TOKEN', answer: 'none', noDefault: true }, [])).toMatch(/find nothing\. eBay comps has no key/)
+    expect(nowText('APIFY_API_TOKEN', { key_name: 'APIFY_API_TOKEN', answer: 'none', noDefault: true }, [])).toMatch(/find nothing\. eBay comps has no key to use until a row is made the default \(add one first if none is left/)
     expect(nowText('A', null, [])).toMatch(/could not be checked/)
   })
 
