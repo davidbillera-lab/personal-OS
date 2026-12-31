@@ -28,7 +28,7 @@ export type McpScope = 'read' | 'write'
 // deposit a planning artifact on its own submitted work, but never execute,
 // complete, fail, promote to queued, or touch the vault/credentials. Execution
 // stays with real workers.
-export type McpTokenScope = 'full' | 'read' | 'liaison' | 'orchestrator' | 'sync'
+export type McpTokenScope = 'full' | 'read' | 'liaison' | 'orchestrator' | 'sync' | 'grok'
 
 // The only write tools an 'orchestrator' token adds on top of the read set.
 // Widen ONLY by adding a name here — never by loosening the checks below.
@@ -615,7 +615,7 @@ export const MCP_TOOLS: McpTool[] = [
 ]
 
 // A 'full' token sees every tool; 'liaison' sees only the request-queue tools;
-// 'orchestrator' sees read tools + the two routing writes; 'read' sees read-scoped tools.
+// 'orchestrator' sees read tools + the two routing writes; 'read' and 'grok' see read-scoped tools.
 export function toolsForScope(tokenScope: McpTokenScope): McpTool[] {
   if (tokenScope === 'full') return MCP_TOOLS
   if (tokenScope === 'liaison') return MCP_TOOLS.filter(t => LIAISON_TOOLS.has(t.name))
@@ -875,7 +875,8 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
     const parsedLimit = limit ? Math.min(parseInt(limit, 10), 20) : 8
     const results = await queryVaultContext(query, parsedLimit)
     return JSON.stringify(
-      results.map(r => ({
+      // match_vault_items drops encrypted and personal rows but not a credential saved in plain text.
+      results.filter(r => r.type !== 'credential').map(r => ({
         id: r.id,
         type: r.type,
         title: r.title,
