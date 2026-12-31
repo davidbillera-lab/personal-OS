@@ -399,6 +399,54 @@ describe('migrations 040 to 042 against the real chain', { timeout: 120_000 }, (
     expect(list.split(',').map(s => s.trim().replace(/'/g, ''))).toEqual(EBAY_COMPS_KEYS)
   })
 
+  it('an eBay comps name gets its default only from the backfill or Make default, never from a written row', (ctx) => {
+    needPg(ctx)
+    const db = clone('ebay')
+    const [first] = EBAY_COMPS_KEYS
+    psql(db, insert({ key_name: first }))
+    apply(db, 0, 1)
+    const kept = defaultId(db, first)
+    expect(kept).not.toBeNull()
+    // Old code replacing the value, by upsert and by an edit that names the same key: the default stays.
+    psql(db, insert({ key_name: first, value: 'cipher-upserted' }).replace(/;$/, ' ON CONFLICT (key_name) DO UPDATE SET key_name = EXCLUDED.key_name, value = EXCLUDED.value;'))
+    psql(db, `UPDATE credentials SET key_name = '${first}', name = 'edited' WHERE id = '${kept}'`)
+    expect(defaultId(db, first)).toBe(kept)
+    expect(values(db)).toContain(`${first}=cipher-upserted`)
+
+    // One row per name in each stage; `oldDefault` is what an ordinary name gets when the writer does not say.
+    const stage = (oldDefault: string) => {
+      const only = (key_name: string) => psql(db, `SELECT is_default FROM credentials WHERE key_name = '${key_name}'`)
+      const clear = (key_name: string) => psql(db, `DELETE FROM credentials WHERE key_name IN ('${key_name}', 'ORDINARY', 'RENAMED')`)
+      for (const key_name of EBAY_COMPS_KEYS) {
+        clear(key_name)
+        psql(db, insert({ key_name, project_id: P1 }) + insert({ key_name: 'ORDINARY' }))
+        expect([only(key_name), only('ORDINARY')]).toEqual(['f', oldDefault])
+        clear(key_name)
+        psql(db, insert({ key_name, is_default: true }))
+        expect(only(key_name)).toBe('f')
+        clear(key_name)
+        psql(db, insert({ key_name: 'ORDINARY', is_default: true }) + `UPDATE credentials SET key_name = 'RENAMED' WHERE key_name = 'ORDINARY';`)
+        expect(only('RENAMED')).toBe('t')
+        psql(db, `UPDATE credentials SET key_name = '${key_name}' WHERE key_name = 'RENAMED'`)
+        expect(only(key_name)).toBe('f')
+        psql(db, moveSql(version(db, key_name), null))
+        expect(only(key_name)).toBe('t')
+      }
+    }
+    stage('t')
+    apply(db, 2)
+    stage('f')
+    // A second copy, possible from here on, does not take over.
+    const chosen = defaultId(db, first)
+    psql(db, insert({ key_name: first, project_id: P2 }))
+    expect(defaultId(db, first)).toBe(chosen)
+    psql(db, `DELETE FROM credentials WHERE key_name = '${first}' AND NOT is_default`)
+    // The spec's rollback SQL: old code's ordinary rows answer their name again, eBay rows still do not.
+    psql(db, `BEGIN; CREATE UNIQUE INDEX IF NOT EXISTS credentials_key_name_key ON public.credentials (key_name);
+      ALTER TABLE public.credentials ALTER COLUMN is_default SET DEFAULT true; COMMIT;`)
+    stage('t')
+  })
+
   it('capture waits for a global row being saved, and does not take the name over', async (ctx) => {
     needPg(ctx)
     const db = clone('race_capture_after')
