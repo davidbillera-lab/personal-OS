@@ -77,8 +77,8 @@ export function grantForClientScope(scope: string): TokenGrant {
 // Deployments older than the grok scope read any unknown client scope as 'liaison',
 // which can write, and they share this database (rollbacks, old immutable URLs). So
 // Grok's rows are stored in a form that code cannot match: marked redirect_uris (old
-// /authorize refuses the client) and a separate hash domain for its codes and refresh
-// tokens (old /token finds no row).
+// /authorize refuses the client) and marked hashes for its codes and refresh tokens. Old
+// /token looks up bare hex, so no value a caller sends it can equal a marked hash.
 const GROK_TOKEN_PREFIX = 'grok_'
 const GROK_REDIRECT_MARK = 'grok:'
 
@@ -86,7 +86,13 @@ function newStoredToken(scope: OAuthTokenScope | undefined): string {
   return (scope === 'grok' ? GROK_TOKEN_PREFIX : '') + randomToken(32)
 }
 export function storedTokenHash(token: string): string {
-  return hashCode(token.startsWith(GROK_TOKEN_PREFIX) ? `grok-v1:${token}` : token)
+  return token.startsWith(GROK_TOKEN_PREFIX) ? GROK_REDIRECT_MARK + hashCode(`grok-v1:${token}`) : hashCode(token)
+}
+// Grok's first sign-in (2026-12-31) was stored without the mark. Match it once more so the
+// next refresh can rewrite it. minimal: drop the second form once no unmarked grok row is left.
+function refreshHashForms(token: string): string[] {
+  const stored = storedTokenHash(token)
+  return stored.startsWith(GROK_REDIRECT_MARK) ? [stored, stored.slice(GROK_REDIRECT_MARK.length)] : [stored]
 }
 function unmarkRedirects(uris: string[]): string[] {
   return uris.map(u => (u.startsWith(GROK_REDIRECT_MARK) ? u.slice(GROK_REDIRECT_MARK.length) : u))
@@ -481,11 +487,11 @@ export async function consumeRefreshToken(
 ): Promise<{ resource: string | null } | RefreshTokenError> {
   const supabase = createAdminSupabaseClient()
   const cfg = getOAuthConfig()
-  const hashed = storedTokenHash(token)
+  const hashes = refreshHashForms(token)
   const { data: row, error } = await supabase
     .from('oauth_refresh_tokens')
     .select('client_id, resource, revoked_at, expires_at, issued_at')
-    .eq('token_hash', hashed)
+    .in('token_hash', hashes)
     .maybeSingle()
 
   if (error) {
@@ -512,8 +518,8 @@ export async function consumeRefreshToken(
   const renewedExpiry = new Date(Math.min(slidingExpiryMs, absoluteExpiryMs)).toISOString()
   const { data: renewed, error: renewError } = await supabase
     .from('oauth_refresh_tokens')
-    .update({ last_used_at: nowIso, expires_at: renewedExpiry })
-    .eq('token_hash', hashed)
+    .update({ last_used_at: nowIso, expires_at: renewedExpiry, token_hash: hashes[0] })
+    .in('token_hash', hashes)
     .eq('client_id', client_id)
     .is('revoked_at', null)
     .gt('expires_at', nowIso)
