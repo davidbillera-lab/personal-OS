@@ -47,9 +47,12 @@ export const CLAUDE_REDIRECT_URIS = new Set<string>([
   'https://claude.com/api/mcp/auth_callback',
 ])
 
-// Grok Bot's callback. It is Cursor's shared address, so it does not prove the caller
-// is Grok: the operator passcode is the gate. Exact match only.
+// Grok Bot's callbacks: Cursor's shared address, and the local listener its cloud
+// computer uses. Neither proves the caller is Grok: the operator passcode is the gate.
+// Exact match only.
 export const GROK_REDIRECT_URI = 'https://www.cursor.com/agents/mcp/oauth/callback'
+export const GROK_LOCAL_REDIRECT_URI = 'http://localhost:8787/callback'
+const GROK_REDIRECT_URIS = new Set<string>([GROK_REDIRECT_URI, GROK_LOCAL_REDIRECT_URI])
 
 // What each connector's tokens grant. Decided once, at client registration.
 export const CONNECTOR_GRANTS = {
@@ -93,8 +96,8 @@ function unmarkRedirects(uris: string[]): string[] {
 // rejected by /oauth/register.
 export function connectorForRedirects(uris: string[]): ConnectorId | null {
   if (uris.every(u => CLAUDE_REDIRECT_URIS.has(u))) return 'claude'
-  if (uris.every(u => u === GROK_REDIRECT_URI)) return 'grok'
-  if (uris.every(u => !CLAUDE_REDIRECT_URIS.has(u) && u !== GROK_REDIRECT_URI)) return 'chatgpt'
+  if (uris.every(u => GROK_REDIRECT_URIS.has(u))) return 'grok'
+  if (uris.every(u => !CLAUDE_REDIRECT_URIS.has(u) && !GROK_REDIRECT_URIS.has(u))) return 'chatgpt'
   return null
 }
 
@@ -262,7 +265,7 @@ export function verifyPkceS256(verifier: string, challenge: string): boolean {
 // is refused UNLESS bootstrap mode is explicitly enabled — in which case any
 // callback under the ChatGPT connector prefix is allowed, purely for first-connect.
 export function isRegistrableRedirectUri(uri: string, cfg: OAuthConfig): boolean {
-  if (CLAUDE_REDIRECT_URIS.has(uri) || uri === GROK_REDIRECT_URI) return true
+  if (CLAUDE_REDIRECT_URIS.has(uri) || GROK_REDIRECT_URIS.has(uri)) return true
   if (cfg.chatgptRedirectUri) return uri === cfg.chatgptRedirectUri
   if (cfg.allowDcrBootstrap) return uri.startsWith(CHATGPT_REDIRECT_PREFIX) && isHttpsUrl(uri)
   return false // fail closed: no exact redirect configured and no bootstrap

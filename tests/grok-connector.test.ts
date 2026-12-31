@@ -58,7 +58,7 @@ process.env.OAUTH_JWT_SECRET = 's'.repeat(32)
 process.env.OAUTH_CONSENT_PASSCODE = PASS
 
 import {
-  CONNECTOR_GRANTS, GROK_REDIRECT_URI, connectorForRedirects, getOAuthConfig, isRegistrableRedirectUri, signAccessToken,
+  CONNECTOR_GRANTS, GROK_LOCAL_REDIRECT_URI, GROK_REDIRECT_URI, connectorForRedirects, getOAuthConfig, isRegistrableRedirectUri, signAccessToken,
 } from '@/lib/oauth'
 import { MCP_TOOLS, isToolAllowed } from '@/lib/mcp-tools'
 import { POST as register } from '@/app/oauth/register/route'
@@ -75,8 +75,8 @@ const registerWith = (redirect_uris: string[]) =>
   register(new NextRequest(`${ISSUER}/oauth/register`, { method: 'POST', body: JSON.stringify({ redirect_uris }) }))
 const tokenWith = (fields: Record<string, string>) =>
   token(new NextRequest(`${ISSUER}/oauth/token`, { method: 'POST', body: new URLSearchParams(fields).toString() }))
-const authParams = (client_id: string) => ({
-  response_type: 'code', client_id, redirect_uri: GROK_REDIRECT_URI, scope: 'liaison sync grok offline_access',
+const authParams = (client_id: string, redirect_uri = GROK_REDIRECT_URI) => ({
+  response_type: 'code', client_id, redirect_uri, scope: 'liaison sync grok offline_access',
   state: 's', code_challenge: CHALLENGE, code_challenge_method: 'S256', resource: RESOURCE,
 })
 async function call(bearer: string, method: string, params?: object) {
@@ -87,14 +87,14 @@ async function call(bearer: string, method: string, params?: object) {
 }
 const grokToken = () => signAccessToken(getOAuthConfig(), CONNECTOR_GRANTS.grok).token
 
-async function signIn() {
-  const { client_id } = await (await registerWith([GROK_REDIRECT_URI])).json()
+async function signIn(redirect_uri = GROK_REDIRECT_URI) {
+  const { client_id } = await (await registerWith([redirect_uri])).json()
   const form = new FormData()
-  for (const [k, v] of Object.entries({ ...authParams(client_id), passcode: PASS })) form.set(k, v)
+  for (const [k, v] of Object.entries({ ...authParams(client_id, redirect_uri), passcode: PASS })) form.set(k, v)
   const res = await authorize(new NextRequest(`${ISSUER}/oauth/authorize`, { method: 'POST', body: form }))
   const code = new URL(res.headers.get('location')!).searchParams.get('code')!
   const tokens = await (await tokenWith({
-    grant_type: 'authorization_code', code, client_id, redirect_uri: GROK_REDIRECT_URI, code_verifier: VERIFIER,
+    grant_type: 'authorization_code', code, client_id, redirect_uri, code_verifier: VERIFIER,
   })).json()
   return { client_id, code, tokens }
 }
@@ -106,12 +106,12 @@ beforeEach(() => {
 })
 
 describe('registration', () => {
-  it('accepts only the exact Cursor callback', () => {
+  it('accepts only the two exact Grok callbacks', () => {
     const cfg = getOAuthConfig()
-    expect(isRegistrableRedirectUri(GROK_REDIRECT_URI, cfg)).toBe(true)
+    for (const uri of [GROK_REDIRECT_URI, GROK_LOCAL_REDIRECT_URI]) expect(isRegistrableRedirectUri(uri, cfg)).toBe(true)
     for (const uri of [
       `${GROK_REDIRECT_URI}/`, `${GROK_REDIRECT_URI}?a=1`, GROK_REDIRECT_URI.replace('www.', ''),
-      GROK_REDIRECT_URI.replace('https', 'http'), 'http://localhost:8787/callback', 'https://www.cursor.com.evil.com/agents/mcp/oauth/callback',
+      GROK_REDIRECT_URI.replace('https', 'http'), 'http://localhost:8788/callback', 'http://localhost:8787/callback/x', 'http://127.0.0.1:8787/callback', 'https://www.cursor.com.evil.com/agents/mcp/oauth/callback',
     ]) expect(isRegistrableRedirectUri(uri, cfg)).toBe(false)
   })
 
@@ -130,7 +130,12 @@ describe('sign-in', () => {
     const page = await authorizePage(new NextRequest(`${ISSUER}/oauth/authorize?${new URLSearchParams(authParams(client_id))}`))
     expect(page.status).toBe(200)
     expect(await page.text()).toContain('Authorize Grok Bot (read-only)')
-    expect(page.headers.get('content-security-policy')).toContain('https://www.cursor.com')
+    expect(page.headers.get('content-security-policy')).toContain('https://www.cursor.com http://localhost:8787;')
+  })
+
+  it('gives the localhost callback the same read-only grant', async () => {
+    const { tokens } = await signIn(GROK_LOCAL_REDIRECT_URI)
+    expect(tokens.scope).toBe('grok')
   })
 
   it('issues only the grok grant, on sign-in and on refresh, whatever scope is asked for', async () => {
