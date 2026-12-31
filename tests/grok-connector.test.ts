@@ -130,7 +130,7 @@ describe('sign-in', () => {
     const page = await authorizePage(new NextRequest(`${ISSUER}/oauth/authorize?${new URLSearchParams(authParams(client_id))}`))
     expect(page.status).toBe(200)
     expect(await page.text()).toContain('Authorize Grok Bot (read-only)')
-    expect(page.headers.get('content-security-policy')).toContain('https://www.cursor.com http://localhost:8787;')
+    expect(page.headers.get('content-security-policy')).toContain('https://www.cursor.com https://cursor.com http://localhost:8787;')
   })
 
   it('gives the localhost callback the same read-only grant', async () => {
