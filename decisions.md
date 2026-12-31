@@ -1166,3 +1166,37 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** rows inserted outside `captureToVault`/the vault UI have no embedding until `scripts/backfill-vault-embeddings.mjs` runs, so semantic search can miss them; the tag listing never does.
 
 **Made by:** David asked for a Brain Trust card in the vault; built by Claude.
+
+## 2026-12-24 MC is the master record for keys, with separate Development and Live values
+
+**Decision:** Mission Control, not Vercel, is the master record for keys. A project can hold separate Development and Live values for the same key name. Existing name-only lookups are pinned by an `is_default` flag, so they return the row they return today. The migration is 040 (`040_per_project_credentials.sql`; the spec says 039, which was taken).
+
+**Reasoning:**
+- One key name is used by many projects, and `key_name` being globally unique could not hold them.
+- One lookup rule for both MCP servers; Development and Live never stand in for each other.
+
+**Trade-off:** there is no automatic push to Vercel, so "change it in MC first" is a habit, not a guarantee.
+
+**Migrations:** 040 adds columns and indexes; 041 adds versioned saves, the default move and audit columns; 042 alone lets a name repeat.
+042 waits until the app, `ebay-sold-comps`, the `git-main` alias and local MCP servers run the new code; after that, no rollback to old code.
+Deleting a project leaves its keys, and a default stays the default ("Project deleted"), so name-only lookups do not break.
+Until 042, a row written by old code is a default (column default true from 040; 042 sets it false).
+
+**Writing rules:** a value is stored exactly as sent; the forms offer a ticked "remove spaces or line breaks at the start and end".
+MCP capture refuses the same key names and sizes as the vault page.
+Make default is refused if the current default is no longer the one the dialog named.
+For the two eBay comps names only the owner's "Make default" fills an empty default; capture never does.
+Reveal only answers for the row version on screen. Changing just the Development/Live label of a test or live key needs a confirmation. A read or reveal is logged as one only when decryption worked.
+`scripts/seed-vault.mjs` is retired: it was a run-once loader, and the import screen replaces it.
+
+**Made by:** David, 2026-12-22.
+
+## 2026-12-28 Env import: eBay function deploys first, never rolls back after the merge; capture decides in the database
+
+**Decision:** the new `ebay-sold-comps` is deployed from the reviewed commit before the merge. After the merge the old one is never put back (fix forward). MCP capture decides "default or not" and inserts in one database function (`capture_credential`, 041), one capture, save or Make default of a name at a time. Only the owner's Make default may make an eBay comps row the default: a trigger in 040 stores rows added or renamed into those two names as not default, whoever writes them.
+
+**Reasoning:** the old eBay function takes the only row of a name, chosen or not, which could bill the wrong Apify account. Capture's separate checks let a global row saved in between be overtaken.
+
+**Trade-off:** an app rollback keeps the new eBay function, and a bad eBay release is fixed forward. Before the merge, the eBay rollback deploys the download of the old live function that was written down at the deploy step (in `mc-ebay-backups` in David's user folder, never deleted), not a git commit, because live may match no commit. The app is rolled back in Vercel, never by reverting the merge.
+
+**Made by:** agent session, from three CodexQC runs; David to confirm at merge.

@@ -19,7 +19,11 @@
     "redteam:c6": "node scripts/redteam/c6-redteam.mjs",
     "redteam:c6:api": "node scripts/redteam/c6-redteam.mjs --with-api",
     "rig:wake": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rig-boot.ps1",
-    "rig:sleep": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rig-sleep.ps1"
+    "rig:sleep": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rig-sleep.ps1",
+    "deploy:ebay-comps": "node scripts/deploy-ebay-comps.mjs",
+    "sandbox:setup": "node scripts/sandbox.mjs setup",
+    "sandbox:start": "node scripts/sandbox.mjs start",
+    "sandbox:stop": "node scripts/sandbox.mjs stop"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

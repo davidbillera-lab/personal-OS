@@ -43,4 +43,4 @@ jobs:
       - run: npm ci
       # The test reads MC_TEST_PG_URL: set but unreachable fails the run instead of skipping.
       - name: Postgres tests
-        run: npx vitest run tests/cloud-fix-round-pg.test.ts
+        run: npx vitest run tests/cloud-fix-round-pg.test.ts tests/credentials-migration-pg.test.ts

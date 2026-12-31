@@ -172,6 +172,9 @@ export interface Credential {
   tier: CredentialTier
   project_id: string | null
   is_mcp_accessible: boolean
+  is_default: boolean
+  category: string | null
+  environment: 'development' | 'live' | 'both' | null
   notes: string | null
   created_at: string
   updated_at: string
@@ -191,6 +194,11 @@ export interface CredentialAccessLog {
   key_name: string
   accessed_by: string
   accessed_at: string
+  credential_id?: string | null
+  project_id?: string | null
+  environment?: string | null
+  action?: string | null
+  claimed_name?: string | null
 }
 
 export interface ModelCost {

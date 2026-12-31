@@ -129,9 +129,9 @@ Rules:
 - Use `mc_get_credential` only when a credential is explicitly needed, MCP-accessible, and appropriate for the current task. It is a privileged/write-scoped tool because it returns secrets.
 - Use `mc_capture_credential` for credential storage through MCP; it writes encrypted credential rows, not vault rows.
 - `.env.local`, `.mcp.json`, and `.claude/settings.local.json` hold live keys. Never read them whole and never print a value. Ask David first; retrieve names only.
-- The `/vault` page shows two secret stores that look alike. The `credentials` table is the only one `mc_get_credential` reads, and `key_name` is unique there. `vault_items` of type `credential` are entered by the operator in the UI, encrypted, and never MCP-accessible. Keep one entry per key, and record every place the key is used in that entry's notes (setting name and place, never the value).
+- Keys live in the `credentials` table, one row per name, project (or global) and environment; the `/vault` Credential form and `.env` import write there. At most one row per name is the default: it answers requests by key name only. eBay comps reads the default of its own two names (`EBAY_COMPS_SERVICE_TOKEN`, `APIFY_API_TOKEN`) and no others. `vault_items` of type `credential` are legacy rows, never MCP-accessible. Record every place a key is used in its row's notes (setting name and place, never the value).
 - Check vault changes with SQL on names and dates only (`updated_at` proves whether an edit landed). Never select `value` or `content`.
-- Known bug (2026-10-10): editing a `credentials` value from the `/vault` UI does not save. Until it is fixed, delete the entry and add it again.
+- Rotate a key with Edit on its row. Never delete and re-add it: the new row is not the default, so name-only requests (and eBay comps, for its two names) lose the key or get another one.
 - On Windows, MCP token propagation through OS environment variables can be unreliable. Claude's setup stores MCP API key material in local settings. For Codex, respect whatever connector/tooling is available in the session.
 
 ## MCP Tools
