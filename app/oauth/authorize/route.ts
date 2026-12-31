@@ -25,7 +25,7 @@ const SECURITY_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
   'Cache-Control': 'no-store',
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://claude.ai https://claude.com https://www.cursor.com; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://claude.ai https://claude.com https://www.cursor.com http://localhost:8787; frame-ancestors 'none'",
 }
 
 // Consent-screen wording per connector grant.
@@ -49,7 +49,7 @@ const CONSENT_COPY: Record<OAuthTokenScope, { title: string; can: string[] }> = 
     can: [
       'Read Mission Control: every project, task, request and result, plus vault knowledge and skills',
       'Read only. It cannot change anything',
-      'The sign-in returns to cursor.com, which other apps also use. Approve only if you just started this from Grok',
+      'The sign-in returns to cursor.com or to the computer this browser runs on. Approve only if you just started this from Grok',
     ],
   },
 }

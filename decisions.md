@@ -1178,3 +1178,5 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** all 16 Grok bots, and xAI as the provider, can see everything in Mission Control except credentials and personal entries.
 
 **Made by:** David; built by Claude.
+
+**Update, same day:** Grok also presented `http://localhost:8787/callback` at sign-in, so that exact address is allowed too, for the read-only `grok` grant only. The operator passcode is still the gate.
