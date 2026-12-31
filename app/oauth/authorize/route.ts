@@ -20,12 +20,13 @@ export const dynamic = 'force-dynamic'
 // Deny framing — an approval page must not be clickjackable. form-action allows
 // 'self' (the POST) AND the connector hosts, because approval 302-redirects the
 // auth code back to the connector's callback; a bare 'self' silently blocks that
-// cross-origin redirect (the browser spins and the flow dies).
+// cross-origin redirect (the browser spins and the flow dies). The check covers every
+// hop: www.cursor.com 308s to cursor.com, so both are listed.
 const SECURITY_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
   'Cache-Control': 'no-store',
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://claude.ai https://claude.com https://www.cursor.com http://localhost:8787; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://claude.ai https://claude.com https://www.cursor.com https://cursor.com http://localhost:8787; frame-ancestors 'none'",
 }
 
 // Consent-screen wording per connector grant.
