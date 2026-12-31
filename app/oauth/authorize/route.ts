@@ -25,7 +25,7 @@ const SECURITY_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
   'Cache-Control': 'no-store',
   'X-Frame-Options': 'DENY',
-  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://claude.ai https://claude.com; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com https://claude.ai https://claude.com https://www.cursor.com; frame-ancestors 'none'",
 }
 
 // Consent-screen wording per connector grant.
@@ -42,6 +42,14 @@ const CONSENT_COPY: Record<OAuthTokenScope, { title: string; can: string[] }> = 
     can: [
       'Read Mission Control (projects, tasks, queue, vault knowledge)',
       'Claim and complete tasks, and update project status',
+    ],
+  },
+  grok: {
+    title: 'Authorize Grok Bot (read-only)',
+    can: [
+      'Read status, next step and blockers for the projects you have approved for Grok',
+      'Read request and task titles, status and dates for those projects. It cannot change anything or read the vault',
+      'The sign-in returns to cursor.com, which other apps also use. Approve only if you just started this from Grok',
     ],
   },
 }

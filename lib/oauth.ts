@@ -47,10 +47,15 @@ export const CLAUDE_REDIRECT_URIS = new Set<string>([
   'https://claude.com/api/mcp/auth_callback',
 ])
 
+// Grok Bot's callback. It is Cursor's shared address, so it does not prove the caller
+// is Grok: the operator passcode is the gate. Exact match only.
+export const GROK_REDIRECT_URI = 'https://www.cursor.com/agents/mcp/oauth/callback'
+
 // What each connector's tokens grant. Decided once, at client registration.
 export const CONNECTOR_GRANTS = {
   chatgpt: { scope: 'liaison', sub: 'chatgpt-liaison' },
   claude: { scope: 'sync', sub: 'claude-ai' },
+  grok: { scope: 'grok', sub: 'grok-bot' },
 } as const
 export type ConnectorId = keyof typeof CONNECTOR_GRANTS
 export type OAuthTokenScope = (typeof CONNECTOR_GRANTS)[ConnectorId]['scope']
@@ -58,18 +63,38 @@ export type TokenGrant = (typeof CONNECTOR_GRANTS)[ConnectorId]
 
 // Scopes a client may name in /authorize. Naming one does not grant it: the
 // token always carries the registered client's scope.
-export const KNOWN_REQUEST_SCOPES = new Set<string>(['liaison', 'sync', 'offline_access'])
+export const KNOWN_REQUEST_SCOPES = new Set<string>(['liaison', 'sync', 'grok', 'offline_access'])
 
 // The grant for a stored client scope. Unknown or legacy values get the narrowest.
 export function grantForClientScope(scope: string): TokenGrant {
+  if (scope === 'grok') return CONNECTOR_GRANTS.grok
   return scope === 'sync' ? CONNECTOR_GRANTS.claude : CONNECTOR_GRANTS.chatgpt
 }
 
-// Which connector a set of redirect_uris belongs to. A set straddling both is
+// Deployments older than the grok scope read any unknown client scope as 'liaison',
+// which can write, and they share this database (rollbacks, old immutable URLs). So
+// Grok's rows are stored in a form that code cannot match: marked redirect_uris (old
+// /authorize refuses the client) and a separate hash domain for its codes and refresh
+// tokens (old /token finds no row).
+const GROK_TOKEN_PREFIX = 'grok_'
+const GROK_REDIRECT_MARK = 'grok:'
+
+function newStoredToken(scope: OAuthTokenScope | undefined): string {
+  return (scope === 'grok' ? GROK_TOKEN_PREFIX : '') + randomToken(32)
+}
+export function storedTokenHash(token: string): string {
+  return hashCode(token.startsWith(GROK_TOKEN_PREFIX) ? `grok-v1:${token}` : token)
+}
+function unmarkRedirects(uris: string[]): string[] {
+  return uris.map(u => (u.startsWith(GROK_REDIRECT_MARK) ? u.slice(GROK_REDIRECT_MARK.length) : u))
+}
+
+// Which connector a set of redirect_uris belongs to. A set straddling connectors is
 // rejected by /oauth/register.
 export function connectorForRedirects(uris: string[]): ConnectorId | null {
   if (uris.every(u => CLAUDE_REDIRECT_URIS.has(u))) return 'claude'
-  if (uris.every(u => !CLAUDE_REDIRECT_URIS.has(u))) return 'chatgpt'
+  if (uris.every(u => u === GROK_REDIRECT_URI)) return 'grok'
+  if (uris.every(u => !CLAUDE_REDIRECT_URIS.has(u) && u !== GROK_REDIRECT_URI)) return 'chatgpt'
   return null
 }
 
@@ -212,7 +237,7 @@ export function verifyAccessToken(token: string, cfg: OAuthConfig): VerifyResult
   if (typeof claims.exp !== 'number' || claims.exp < now) return { valid: false, reason: 'expired' }
   if (claims.iss !== cfg.issuer) return { valid: false, reason: 'wrong issuer' }
   if (claims.aud !== cfg.resource) return { valid: false, reason: 'wrong audience' }
-  if (claims.scope !== 'liaison' && claims.scope !== 'sync') return { valid: false, reason: 'insufficient scope' }
+  if (claims.scope !== 'liaison' && claims.scope !== 'sync' && claims.scope !== 'grok') return { valid: false, reason: 'insufficient scope' }
   return { valid: true, claims }
 }
 
@@ -237,7 +262,7 @@ export function verifyPkceS256(verifier: string, challenge: string): boolean {
 // is refused UNLESS bootstrap mode is explicitly enabled — in which case any
 // callback under the ChatGPT connector prefix is allowed, purely for first-connect.
 export function isRegistrableRedirectUri(uri: string, cfg: OAuthConfig): boolean {
-  if (CLAUDE_REDIRECT_URIS.has(uri)) return true
+  if (CLAUDE_REDIRECT_URIS.has(uri) || uri === GROK_REDIRECT_URI) return true
   if (cfg.chatgptRedirectUri) return uri === cfg.chatgptRedirectUri
   if (cfg.allowDcrBootstrap) return uri.startsWith(CHATGPT_REDIRECT_PREFIX) && isHttpsUrl(uri)
   return false // fail closed: no exact redirect configured and no bootstrap
@@ -269,7 +294,7 @@ export async function createOAuthClient(params: {
       client_id,
       client_secret: null, // public PKCE client
       client_name: params.client_name ?? null,
-      redirect_uris: params.redirect_uris,
+      redirect_uris: params.scope === 'grok' ? params.redirect_uris.map(u => GROK_REDIRECT_MARK + u) : params.redirect_uris,
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
       token_endpoint_auth_method: 'none',
@@ -278,7 +303,7 @@ export async function createOAuthClient(params: {
     .select('client_id, redirect_uris, client_name, scope')
     .single()
   if (error || !data) throw new Error(error?.message ?? 'client registration failed')
-  return { ...data, redirect_uris: data.redirect_uris as string[] }
+  return { ...data, redirect_uris: unmarkRedirects(data.redirect_uris as string[]) }
 }
 
 export async function getOAuthClient(client_id: string): Promise<OAuthClient | null> {
@@ -289,7 +314,7 @@ export async function getOAuthClient(client_id: string): Promise<OAuthClient | n
     .eq('client_id', client_id)
     .maybeSingle()
   if (!data) return null
-  return { ...data, redirect_uris: data.redirect_uris as string[] }
+  return { ...data, redirect_uris: unmarkRedirects(data.redirect_uris as string[]) }
 }
 
 export async function insertAuthCode(params: {
@@ -301,10 +326,10 @@ export async function insertAuthCode(params: {
   scope?: OAuthTokenScope
 }): Promise<string> {
   const supabase = createAdminSupabaseClient()
-  const code = randomToken(32)
+  const code = newStoredToken(params.scope)
   const expires_at = new Date(Date.now() + (params.ttlSeconds ?? 300) * 1000).toISOString()
   const { error } = await supabase.from('oauth_auth_codes').insert({
-    code: hashCode(code), // store only the hash; return the plaintext to the caller
+    code: storedTokenHash(code), // store only the hash; return the plaintext to the caller
     client_id: params.client_id,
     redirect_uri: params.redirect_uri,
     code_challenge: params.code_challenge,
@@ -381,7 +406,7 @@ export interface ConsumedCode {
 // guard — a replayed code updates zero rows and is rejected.
 export async function consumeAuthCode(code: string): Promise<ConsumedCode | { error: string }> {
   const supabase = createAdminSupabaseClient()
-  const hashed = hashCode(code)
+  const hashed = storedTokenHash(code)
   const nowIso = new Date().toISOString()
 
   // Single-use AND unexpired are both enforced in the conditional UPDATE, so
@@ -423,10 +448,10 @@ export async function issueRefreshToken(params: {
 }): Promise<string> {
   const supabase = createAdminSupabaseClient()
   const cfg = getOAuthConfig()
-  const token = randomToken(32)
+  const token = newStoredToken(params.scope)
   const expires_at = new Date(Date.now() + cfg.refreshTokenTtl * 1000).toISOString()
   const { error } = await supabase.from('oauth_refresh_tokens').insert({
-    token_hash: hashCode(token),
+    token_hash: storedTokenHash(token),
     client_id: params.client_id,
     scope: params.scope ?? 'liaison',
     resource: params.resource,
@@ -453,7 +478,7 @@ export async function consumeRefreshToken(
 ): Promise<{ resource: string | null } | RefreshTokenError> {
   const supabase = createAdminSupabaseClient()
   const cfg = getOAuthConfig()
-  const hashed = hashCode(token)
+  const hashed = storedTokenHash(token)
   const { data: row, error } = await supabase
     .from('oauth_refresh_tokens')
     .select('client_id, resource, revoked_at, expires_at, issued_at')

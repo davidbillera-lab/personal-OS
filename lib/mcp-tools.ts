@@ -28,7 +28,7 @@ export type McpScope = 'read' | 'write'
 // deposit a planning artifact on its own submitted work, but never execute,
 // complete, fail, promote to queued, or touch the vault/credentials. Execution
 // stays with real workers.
-export type McpTokenScope = 'full' | 'read' | 'liaison' | 'orchestrator' | 'sync'
+export type McpTokenScope = 'full' | 'read' | 'liaison' | 'orchestrator' | 'sync' | 'grok'
 
 // The only write tools an 'orchestrator' token adds on top of the read set.
 // Widen ONLY by adding a name here — never by loosening the checks below.
@@ -70,6 +70,25 @@ export const LIAISON_TOOLS = new Set<string>([
   'mc_get_workflow_result',
   'mc_assign_request',
   'mc_resume_request',
+])
+
+// The exact tool set a 'grok' token may see and call: status reads only, no vault,
+// skills, agents, credentials or writes. Run by lib/grok-tools.ts, never by callTool.
+export const GROK_TOOLS = new Set<string>([
+  'mc_list_projects',
+  'mc_get_project_summary',
+  'mc_get_project_context',
+  'mc_get_pending_tasks',
+  'mc_queue_status',
+  'mc_list_recent_requests',
+  'mc_get_request_status',
+  'mc_get_request',
+  'mc_get_result',
+  'mc_whats_stalled',
+  'mc_list_workers',
+  'mc_get_workflow_status',
+  'mc_get_workflow_result',
+  'mc_list_pending_approvals',
 ])
 
 export interface McpTool {
@@ -619,6 +638,7 @@ export const MCP_TOOLS: McpTool[] = [
 export function toolsForScope(tokenScope: McpTokenScope): McpTool[] {
   if (tokenScope === 'full') return MCP_TOOLS
   if (tokenScope === 'liaison') return MCP_TOOLS.filter(t => LIAISON_TOOLS.has(t.name))
+  if (tokenScope === 'grok') return MCP_TOOLS.filter(t => GROK_TOOLS.has(t.name))
   if (tokenScope === 'orchestrator') return MCP_TOOLS.filter(t => t.scope === 'read' || ORCHESTRATOR_EXTRA_TOOLS.has(t.name))
   if (tokenScope === 'sync') return MCP_TOOLS.filter(t => t.scope === 'read' || SYNC_EXTRA_TOOLS.has(t.name))
   return MCP_TOOLS.filter(t => t.scope === 'read')
@@ -628,6 +648,7 @@ export function toolsForScope(tokenScope: McpTokenScope): McpTool[] {
 export function isToolAllowed(name: string, tokenScope: McpTokenScope): boolean {
   if (tokenScope === 'full') return true
   if (tokenScope === 'liaison') return LIAISON_TOOLS.has(name)
+  if (tokenScope === 'grok') return GROK_TOOLS.has(name)
   const tool = MCP_TOOLS.find(t => t.name === name)
   if (tokenScope === 'orchestrator') return tool?.scope === 'read' || ORCHESTRATOR_EXTRA_TOOLS.has(name)
   if (tokenScope === 'sync') return tool?.scope === 'read' || SYNC_EXTRA_TOOLS.has(name)

@@ -1166,3 +1166,15 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 **Trade-off:** rows inserted outside `captureToVault`/the vault UI have no embedding until `scripts/backfill-vault-embeddings.mjs` runs, so semantic search can miss them; the tag listing never does.
 
 **Made by:** David asked for a Brain Trust card in the vault; built by Claude.
+
+## 2026-12-31 Grok Bot gets its own read-only connector
+
+**Decision:** Grok signs in through the existing OAuth endpoint with a dedicated `grok` scope: 14 read tools, FlipRadar only, status-level fields only, no vault. Its handlers live in `lib/grok-tools.ts`, not `callTool`. Refresh tokens are on. Spec and field contract: `specs/2026-12-31-grok-readonly-connector.md`.
+
+**Reasoning:**
+- No existing scope fits: `liaison` and `sync` can write, `read` includes the vault, and the shared handlers return full specs, plans and results for every project.
+- All 16 Grok bots share one connection, so whatever one can read, all can.
+
+**Trade-off:** Grok cannot see why a request is blocked or what it produced; Rio supplies that in packets. Project fields are free text, so they must stay free of client data.
+
+**Made by:** David and Rio's brief; project limit, hidden fields and refresh recommended by Claude, pending David's confirmation before release.
