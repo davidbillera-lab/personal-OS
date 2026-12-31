@@ -2,11 +2,17 @@ import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { createHash } from 'crypto'
 import { NextRequest } from 'next/server'
 
-// Small in-memory table store. select() returns only the columns asked for, so a
-// handler that selects a withheld column fails the leak test.
+// Small in-memory table store.
 type Row = Record<string, unknown>
 const { db } = vi.hoisted(() => ({ db: {} as Record<string, Record<string, unknown>[]> }))
 
+vi.mock('@/lib/vault', () => ({
+  captureToVault: vi.fn(),
+  queryVaultContext: async () => [
+    { id: 'v1', type: 'decision', title: 'how we work', content: 'open', tags: [] },
+    { id: 'v2', type: 'credential', title: 'a login', content: 'SECRET', tags: [] },
+  ],
+}))
 vi.mock('@/lib/supabase', () => {
   const from = (table: string) => {
     const rows = (db[table] ??= [])
@@ -54,13 +60,13 @@ process.env.OAUTH_CONSENT_PASSCODE = PASS
 import {
   CONNECTOR_GRANTS, GROK_REDIRECT_URI, connectorForRedirects, getOAuthConfig, isRegistrableRedirectUri, signAccessToken,
 } from '@/lib/oauth'
-import { GROK_TOOLS, MCP_TOOLS, isToolAllowed, toolsForScope } from '@/lib/mcp-tools'
-import { GROK_PROJECT_IDS, GROK_REFUSAL } from '@/lib/grok-tools'
+import { MCP_TOOLS, isToolAllowed } from '@/lib/mcp-tools'
 import { POST as register } from '@/app/oauth/register/route'
 import { GET as authorizePage, POST as authorize } from '@/app/oauth/authorize/route'
 import { POST as token } from '@/app/oauth/token/route'
 import { POST as mcp } from '@/app/api/mcp-liaison/route'
 
+const READS = MCP_TOOLS.filter(t => t.scope === 'read').map(t => t.name).sort()
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex')
 const VERIFIER = 'v'.repeat(50)
 const CHALLENGE = createHash('sha256').update(VERIFIER).digest('base64url')
@@ -93,25 +99,10 @@ async function signIn() {
   return { client_id, code, tokens }
 }
 
-const OPEN = GROK_PROJECT_IDS[0]
-const HIDDEN = '00000000-0000-4000-8000-000000000001'
-const request = (id: string, project_id: string | null) => ({
-  id, project_id, title: `title-${id}`, status: 'awaiting_approval', priority: 'high', assigned_to: 'claude', phase: 'planned',
-  approval_required: true, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', completed_at: null,
-  request_text: 'SECRET', plan: 'SECRET', plan_by: 'SECRET', latest_progress: 'SECRET', blocker: 'SECRET',
-  result_summary: 'SECRET', artifact_refs: ['SECRET'], reviewed_sha: 'SECRET', approved_by: 'SECRET',
-})
-
 beforeEach(() => {
   for (const k of Object.keys(db)) delete db[k]
-  db.projects = [OPEN, HIDDEN].map(id => ({
-    id, name: `name-${id}`, stage: 'build', status: 'live', next_action: 'n', blockers: 'b', last_update: 'd',
-    description: 'SECRET', repo_url: 'SECRET', lead_model: 'SECRET',
-  }))
-  db.mc_requests = [request('r-open', OPEN), request('r-hidden', HIDDEN), request('r-none', null)]
-  db.tasks = [OPEN, HIDDEN].map(project_id => ({
-    id: `t-${project_id}`, project_id, title: 't', status: 'todo', created_at: 'd', description: 'SECRET', generated_spec: 'SECRET',
-  }))
+  db.projects = ['p1', 'p2'].map(id => ({ id, name: `name-${id}` }))
+  db.mc_requests = [{ id: 'r1', project_id: 'p1', title: 't', status: 'completed', result_summary: 'what shipped' }]
 })
 
 describe('registration', () => {
@@ -150,7 +141,7 @@ describe('sign-in', () => {
     })).json()
     expect(refreshed.scope).toBe('grok')
     const { body } = await call(refreshed.access_token, 'tools/list')
-    expect(body.result.tools.map((t: { name: string }) => t.name).sort()).toEqual([...GROK_TOOLS].sort())
+    expect(body.result.tools.map((t: { name: string }) => t.name).sort()).toEqual(READS)
   })
 
   it('stores nothing that pre-grok code could match and turn into a liaison token', async () => {
@@ -169,47 +160,30 @@ describe('sign-in', () => {
 })
 
 describe('tool access', () => {
-  it('allows exactly 14 read tools and refuses every other tool at the endpoint', async () => {
-    expect(GROK_TOOLS.size).toBe(14)
-    expect(toolsForScope('grok').every(t => t.scope === 'read')).toBe(true)
-    const others = MCP_TOOLS.filter(t => !GROK_TOOLS.has(t.name)).map(t => t.name)
-    expect(others).toEqual(expect.arrayContaining(['mc_submit_request', 'mc_get_vault_item', 'mc_get_credential', 'mc_get_skill']))
-    const before = JSON.stringify(db.mc_requests)
+  it('refuses every tool that writes or returns credentials, and changes nothing', async () => {
+    const others = MCP_TOOLS.filter(t => t.scope !== 'read').map(t => t.name)
+    expect(others).toEqual(expect.arrayContaining(['mc_submit_request', 'mc_write_vault', 'mc_get_credential', 'mc_update_project_status']))
+    const before = JSON.stringify([db.mc_requests, db.projects])
     for (const name of others) {
       expect(isToolAllowed(name, 'grok')).toBe(false)
       expect((await call(grokToken(), 'tools/call', { name, arguments: {} })).status).toBe(403)
     }
-    expect(JSON.stringify(db.mc_requests)).toBe(before)
+    expect(JSON.stringify([db.mc_requests, db.projects])).toBe(before)
   })
 
-  it('never returns withheld fields or other projects, from any tool', async () => {
-    for (const name of GROK_TOOLS) {
-      const { body } = await call(grokToken(), 'tools/call', {
-        name, arguments: { project_id: OPEN, request_id: 'r-open', workflow_id: 'r-open' },
-      })
-      const text = body.result.content[0].text
-      expect(body.result.isError, name).toBeUndefined()
-      for (const leak of ['SECRET', HIDDEN, 'r-hidden', 'r-none']) expect(text, name).not.toContain(leak)
-      if (name !== 'mc_list_workers') expect(text, name).toMatch(new RegExp(`${OPEN}|r-open`))
-    }
+  it('reads every project, full results and vault knowledge, but never a credential entry', async () => {
+    const read = async (name: string, args: object = {}) =>
+      (await call(grokToken(), 'tools/call', { name, arguments: args })).body.result.content[0].text
+    const projects = await read('mc_list_projects')
+    for (const id of ['p1', 'p2']) expect(projects).toContain(id)
+    expect(await read('mc_get_result', { request_id: 'r1' })).toContain('what shipped')
+    const vault = await read('mc_get_vault_context', { query: 'x' })
+    expect(vault).toContain('how we work')
+    expect(vault).not.toContain('SECRET')
   })
 
-  it('gives the same refusal for a hidden record and a missing one', async () => {
-    for (const id of ['r-hidden', 'r-none', 'nope']) {
-      const { body } = await call(grokToken(), 'tools/call', { name: 'mc_get_request', arguments: { request_id: id } })
-      expect(body.result).toMatchObject({ isError: true, content: [{ text: `Error: ${GROK_REFUSAL}` }] })
-    }
-    for (const name of ['mc_get_project_summary', 'mc_get_pending_tasks']) {
-      const { body } = await call(grokToken(), 'tools/call', { name, arguments: { project_id: HIDDEN } })
-      expect(body.result.isError).toBe(true)
-    }
-  })
-
-  it('leaves the ChatGPT connector on its own tools and full request reads', async () => {
-    const liaison = signAccessToken(getOAuthConfig()).token
-    const { body } = await call(liaison, 'tools/list')
+  it('leaves the ChatGPT connector on its own tools', async () => {
+    const { body } = await call(signAccessToken(getOAuthConfig()).token, 'tools/list')
     expect(body.result.tools).toHaveLength(17)
-    const read = await call(liaison, 'tools/call', { name: 'mc_get_workflow_result', arguments: { workflow_id: 'r-hidden' } })
-    expect(read.body.result.content[0].text).toContain('SECRET')
   })
 })

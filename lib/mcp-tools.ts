@@ -72,25 +72,6 @@ export const LIAISON_TOOLS = new Set<string>([
   'mc_resume_request',
 ])
 
-// The exact tool set a 'grok' token may see and call: status reads only, no vault,
-// skills, agents, credentials or writes. Run by lib/grok-tools.ts, never by callTool.
-export const GROK_TOOLS = new Set<string>([
-  'mc_list_projects',
-  'mc_get_project_summary',
-  'mc_get_project_context',
-  'mc_get_pending_tasks',
-  'mc_queue_status',
-  'mc_list_recent_requests',
-  'mc_get_request_status',
-  'mc_get_request',
-  'mc_get_result',
-  'mc_whats_stalled',
-  'mc_list_workers',
-  'mc_get_workflow_status',
-  'mc_get_workflow_result',
-  'mc_list_pending_approvals',
-])
-
 export interface McpTool {
   name: string
   description: string
@@ -634,11 +615,10 @@ export const MCP_TOOLS: McpTool[] = [
 ]
 
 // A 'full' token sees every tool; 'liaison' sees only the request-queue tools;
-// 'orchestrator' sees read tools + the two routing writes; 'read' sees read-scoped tools.
+// 'orchestrator' sees read tools + the two routing writes; 'read' and 'grok' see read-scoped tools.
 export function toolsForScope(tokenScope: McpTokenScope): McpTool[] {
   if (tokenScope === 'full') return MCP_TOOLS
   if (tokenScope === 'liaison') return MCP_TOOLS.filter(t => LIAISON_TOOLS.has(t.name))
-  if (tokenScope === 'grok') return MCP_TOOLS.filter(t => GROK_TOOLS.has(t.name))
   if (tokenScope === 'orchestrator') return MCP_TOOLS.filter(t => t.scope === 'read' || ORCHESTRATOR_EXTRA_TOOLS.has(t.name))
   if (tokenScope === 'sync') return MCP_TOOLS.filter(t => t.scope === 'read' || SYNC_EXTRA_TOOLS.has(t.name))
   return MCP_TOOLS.filter(t => t.scope === 'read')
@@ -648,7 +628,6 @@ export function toolsForScope(tokenScope: McpTokenScope): McpTool[] {
 export function isToolAllowed(name: string, tokenScope: McpTokenScope): boolean {
   if (tokenScope === 'full') return true
   if (tokenScope === 'liaison') return LIAISON_TOOLS.has(name)
-  if (tokenScope === 'grok') return GROK_TOOLS.has(name)
   const tool = MCP_TOOLS.find(t => t.name === name)
   if (tokenScope === 'orchestrator') return tool?.scope === 'read' || ORCHESTRATOR_EXTRA_TOOLS.has(name)
   if (tokenScope === 'sync') return tool?.scope === 'read' || SYNC_EXTRA_TOOLS.has(name)
@@ -896,7 +875,8 @@ export async function callTool(name: string, args: ToolArgs, actor = 'system'): 
     const parsedLimit = limit ? Math.min(parseInt(limit, 10), 20) : 8
     const results = await queryVaultContext(query, parsedLimit)
     return JSON.stringify(
-      results.map(r => ({
+      // match_vault_items drops encrypted and personal rows but not a credential saved in plain text.
+      results.filter(r => r.type !== 'credential').map(r => ({
         id: r.id,
         type: r.type,
         title: r.title,

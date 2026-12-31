@@ -1169,12 +1169,12 @@ The owner still approves every plan. A machine plan (`plan_by = 'mc-planner'`) c
 
 ## 2026-12-31 Grok Bot gets its own read-only connector
 
-**Decision:** Grok signs in through the existing OAuth endpoint with a dedicated `grok` scope: 14 read tools, FlipRadar only, status-level fields only, no vault. Its handlers live in `lib/grok-tools.ts`, not `callTool`. Refresh tokens are on. Spec and field contract: `specs/2026-12-31-grok-readonly-connector.md`.
+**Decision:** Grok signs in through the existing OAuth endpoint with a dedicated `grok` scope: every read tool, every project, vault knowledge included; no writes, no credentials. Refresh tokens are on. Spec: `specs/2026-12-31-grok-readonly-connector.md`.
 
 **Reasoning:**
-- No existing scope fits: `liaison` and `sync` can write, `read` includes the vault, and the shared handlers return full specs, plans and results for every project.
-- All 16 Grok bots share one connection, so whatever one can read, all can.
+- The Grok team will run shipped businesses day to day, so it needs to know how they work end to end.
+- `liaison` and `sync` can write, so neither fits. A first version limited to FlipRadar and status fields was dropped as more restriction than the job needs.
 
-**Trade-off:** Grok cannot see why a request is blocked or what it produced; Rio supplies that in packets. Project fields are free text, so they must stay free of client data.
+**Trade-off:** all 16 Grok bots, and xAI as the provider, can see everything in Mission Control except credentials and personal entries.
 
-**Made by:** David and Rio's brief; project limit, hidden fields and refresh recommended by Claude, pending David's confirmation before release.
+**Made by:** David; built by Claude.

@@ -47,8 +47,8 @@ const CONSENT_COPY: Record<OAuthTokenScope, { title: string; can: string[] }> = 
   grok: {
     title: 'Authorize Grok Bot (read-only)',
     can: [
-      'Read status, next step and blockers for the projects you have approved for Grok',
-      'Read request and task titles, status and dates for those projects. It cannot change anything or read the vault',
+      'Read Mission Control: every project, task, request and result, plus vault knowledge and skills',
+      'Read only. It cannot change anything',
       'The sign-in returns to cursor.com, which other apps also use. Approve only if you just started this from Grok',
     ],
   },

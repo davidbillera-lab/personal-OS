@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import { callTool, toolsForScope, isToolAllowed } from '@/lib/mcp-tools'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { getOAuthConfig, verifyAccessToken, isOAuthConfigured, isTokenRevoked, checkRateLimit, rateKey } from '@/lib/oauth'
-import { callGrokTool } from '@/lib/grok-tools'
 import { LIAISON_INSTRUCTIONS } from '@/lib/liaison-workflows'
 
 export const runtime = 'nodejs'
@@ -11,9 +10,9 @@ export const dynamic = 'force-dynamic'
 // OAuth-gated MCP endpoint for the ChatGPT liaison and the claude.ai connector.
 // A valid access token (JWT minted by /oauth/token, aud = this resource) carries
 // its scope and actor: 'liaison' / 'chatgpt-liaison', 'sync' / 'claude-ai' or
-// 'grok' / 'grok-bot'. All share the isToolAllowed / audit path; 'grok' runs
-// callGrokTool (approved projects and fields only) instead of callTool.
-// Credential tools are invisible and forbidden to every scope here.
+// 'grok' / 'grok-bot' (every read tool, no writes). All dispatch through the SAME
+// isToolAllowed / callTool / audit path as the bearer endpoint. Credential tools
+// are invisible and forbidden to every scope here.
 // The bearer worker endpoint (/api/mcp) and the no-auth probe are untouched.
 
 const FALLBACK_PROTOCOL = '2025-06-18'
@@ -22,8 +21,8 @@ const SYNC_INSTRUCTIONS =
   'The only writes are the session bookends: claim a task, complete it, update project status.'
 
 const GROK_INSTRUCTIONS =
-  'Read-only Mission Control status for the Grok team, limited to approved projects. ' +
-  'Specs, request text, plans, progress notes and results are withheld. Nothing here can be changed; report to Rio.'
+  'Read-only Mission Control for the Grok team: projects, tasks, requests, results, vault knowledge and skills. ' +
+  'Search the vault for how a business works before acting on it. Nothing here can be changed; report to Rio.'
 
 const SERVER_INFO = {
   liaison: { name: 'mission-control-liaison', instructions: LIAISON_INSTRUCTIONS },
@@ -176,7 +175,7 @@ export async function POST(req: NextRequest) {
     }
 
     try {
-      const text = scope === 'grok' ? await callGrokTool(toolName, toolArgs) : await callTool(toolName, toolArgs, actor)
+      const text = await callTool(toolName, toolArgs, actor)
       await logAudit(actor, toolName, true, undefined, requestId)
       return jsonrpcResult(id, { content: [{ type: 'text', text }] }, version)
     } catch (err) {
