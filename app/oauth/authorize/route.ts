@@ -92,6 +92,20 @@ function fatalPage(message: string): NextResponse {
   )
 }
 
+// Grok's callback forwards through hosts we don't control, and form-action blocks a form
+// redirect silently at the first unlisted one. A page that navigates on its own is not a
+// form redirect, so the rule doesn't apply; the link covers a browser that ignores refresh.
+function approvedPage(callbackUrl: string): NextResponse {
+  const href = esc(callbackUrl)
+  return new NextResponse(
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+     <meta http-equiv="refresh" content="0;url=${href}"><title>Approved</title></head>
+     <body style="font-family:system-ui;max-width:32rem;margin:4rem auto;padding:0 1rem">
+     <h1 style="font-size:1.1rem">Approved</h1><p>Returning to Grok. If nothing happens, <a href="${href}">continue to Grok</a>.</p></body></html>`,
+    { status: 200, headers: { ...SECURITY_HEADERS, 'Referrer-Policy': 'no-referrer' } }
+  )
+}
+
 // A recoverable error → redirect back to the client with OAuth error params.
 // `iss` (RFC 9207) rides on EVERY authorization response, success or error —
 // strict clients (ChatGPT's connector) abort a response that omits it.
@@ -237,5 +251,6 @@ export async function POST(req: NextRequest) {
   u.searchParams.set('code', code)
   if (p.state) u.searchParams.set('state', p.state)
   u.searchParams.set('iss', cfg.issuer) // RFC 9207 — ChatGPT's connector requires it
+  if (clientScope === 'grok') return approvedPage(u.toString())
   return NextResponse.redirect(u.toString(), { status: 302 })
 }

@@ -92,7 +92,12 @@ async function signIn(redirect_uri = GROK_REDIRECT_URI) {
   const form = new FormData()
   for (const [k, v] of Object.entries({ ...authParams(client_id, redirect_uri), passcode: PASS })) form.set(k, v)
   const res = await authorize(new NextRequest(`${ISSUER}/oauth/authorize`, { method: 'POST', body: form }))
-  const code = new URL(res.headers.get('location')!).searchParams.get('code')!
+  // A page that navigates by itself, not a form redirect (form-action would block it).
+  expect(res.status).toBe(200)
+  const next = new URL((await res.text()).match(/http-equiv="refresh" content="0;url=([^"]+)"/)![1].replace(/&amp;/g, '&'))
+  expect(next.origin + next.pathname).toBe(redirect_uri)
+  expect([next.searchParams.get('state'), next.searchParams.get('iss')]).toEqual(['s', ISSUER])
+  const code = next.searchParams.get('code')!
   const tokens = await (await tokenWith({
     grant_type: 'authorization_code', code, client_id, redirect_uri, code_verifier: VERIFIER,
   })).json()
