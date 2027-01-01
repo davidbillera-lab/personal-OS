@@ -12,13 +12,15 @@ It cannot write anything or read credentials. The server never returns vault ent
 
 ## Decisions beyond the Hermes draft
 - **Refresh tokens are on.** Access tokens last 15 minutes, so without refresh David would re-enter the passcode each time. Sliding 90 days, one-year cap, same as the other connectors.
-- **Old deployments cannot upgrade Grok.** Pre-grok code reads an unknown client scope as `liaison`, which can write, and shares this database. Grok's redirect_uris are stored marked and its codes and refresh tokens use a separate hash domain, so that code refuses them.
+- **Old deployments cannot upgrade Grok.** Pre-grok code reads an unknown client scope as `liaison`, which can write, and shares this database. Grok's redirect_uris are stored marked and its codes and refresh tokens are stored as marked hashes (`grok:` + hex), which that code can never compute, so it refuses them.
 - **Consent page CSP** allows the form to return to `https://www.cursor.com`, `https://cursor.com` (the first forwards to the second) and `http://localhost:8787`. Grok's approval no longer relies on it: the server answers with an "Approved" page that navigates to the callback, because `form-action` silently blocks a form redirect at any unlisted forward.
 
 ## Turning Grok off
 Stops new access tokens at once; one already issued lasts up to 15 minutes. ChatGPT and Claude are unaffected.
 
     update oauth_refresh_tokens set revoked_at = now() where scope = 'grok' and revoked_at is null;
+
+A sign-in already approved can still finish for up to 5 minutes and gets a new refresh token. Run the statement again after 5 minutes to catch it.
 
 ## Launch order
 1. CodexQC on the exact commit, then David approves push, merge and deploy (merging to main deploys).

@@ -157,8 +157,19 @@ describe('sign-in', () => {
   it('stores nothing that pre-grok code could match and turn into a liaison token', async () => {
     const { code, tokens } = await signIn()
     expect(db.oauth_clients[0].redirect_uris).not.toContain(GROK_REDIRECT_URI)
-    expect(db.oauth_auth_codes[0].code).not.toBe(sha256(code))
-    expect(db.oauth_refresh_tokens[0].token_hash).not.toBe(sha256(tokens.refresh_token))
+    // Pre-grok code looks up sha256 hex of whatever it is sent, so a marked value is out of reach.
+    expect(db.oauth_auth_codes[0].code).toBe(`grok:${sha256(`grok-v1:${code}`)}`)
+    expect(db.oauth_refresh_tokens[0].token_hash).toBe(`grok:${sha256(`grok-v1:${tokens.refresh_token}`)}`)
+  })
+
+  it('keeps an unmarked sign-in working and marks it on the next refresh', async () => {
+    const { client_id, tokens } = await signIn()
+    const marked = db.oauth_refresh_tokens[0].token_hash as string
+    db.oauth_refresh_tokens[0].token_hash = marked.slice('grok:'.length)
+    const refresh = { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id }
+    expect((await tokenWith(refresh)).status).toBe(200)
+    expect(db.oauth_refresh_tokens[0].token_hash).toBe(marked)
+    expect((await tokenWith(refresh)).status).toBe(200)
   })
 
   it('stops refreshing once Grok refresh tokens are revoked', async () => {
